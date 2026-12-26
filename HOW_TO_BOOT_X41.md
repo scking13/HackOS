@@ -1,4 +1,4 @@
-# Booting & Installing HackOS 95 (v0.13.5 — SMB2/Samba LAN Client + AC'97 Audio + MP3/MOD/QOA/ADPCM/WAV) on an IBM ThinkPad X41 Tablet
+# Booting & Installing HackOS 95 (v0.13.6 — Intelligent SMB2 LAN Discovery & Share Enumeration + AC'97 Audio) on an IBM ThinkPad X41 Tablet
 
 HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% standalone on the **IBM ThinkPad X41 Tablet**:
 - Dual-theme **Cyber 3.11 / Classic 3.11** desktop (9 apps + featured Gemini AI bar in Program Manager)
@@ -14,7 +14,15 @@ HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% stan
 
 ---
 
-## 1. What's New in v0.13.5 (Native SMB2 / Samba LAN Client)
+## 1. What's New in v0.13.6 (Intelligent SMB2 LAN Discovery & Share Enumeration)
+
+- **Fast LAN SMB Server Scanner (`smb_scan_lan` in `src/kernel/smb2.asm`):** Broadcasts a NetBIOS-NS (`UDP 137`) wildcard query and runs a paced `/24` ARP sweep (~1.6 s) followed by fast non-blocking TCP `SYN` probes on port `445` (or custom port) with unicast NBNS Node Status name lookup and NTLMSSP `MsvAvNbComputerName` extraction.
+- **Automatic Share Enumeration (`smb_enum_shares` in `src/kernel/smb2.asm`):** Connects to `\\<host>\IPC$`, opens named pipe **`srvsvc`**, performs a DCE/RPC **`Bind`** (SRVSVC UUID `4b324fc8-1670-01d3-1278-5a47bf6ee188` v3.0) + **`NetrShareEnum` (Opnum 15, Level 1)** over `SMB2 IOCTL` (`FSCTL_PIPE_TRANSCEIVE = 0x0011C017`), parses NDR `SHARE_INFO_1` entries into high-RAM `SMB_SHARE_TABLE`, and floats browsable `[DISK]` shares ahead of `[IPC]`/`[PRN]`/`[HID]`.
+- **3-View Smart SMB Browser in File Manager (`src/kernel/app_files.asm`):** `[Scan]`, `[Shares]`, `[Conn]` (auto-enumerates shares when `Share` is blank), `[Up]`, `[Open]`, `[->FS]`, `[Save]` with clickable **LAN Hosts → Shares → Files** drill-down.
+- **Terminal CLI (`src/kernel/app_term.asm`):** `smb scan [port]` and `smb shares [host[:port]] [user] [pass]`.
+- `kernel.bin` = **`302,905 / 311,296` B** (`8,391` B free on disk; `mbr.asm` untouched!).
+
+## 2. Previous Milestone: v0.13.5 (Native SMB2 / Samba LAN Client)
 
 - **Pure-Assembly SMB2 + NTLMv2 Stack (`src/kernel/smb2.asm`):** RFC 1320 MD4, RFC 1321 MD5, RFC 2104 HMAC-MD5 (all verified at boot!), genuine NTLMv2 authentication + Guest/Anonymous login, SMB 2.0.2/2.1.0 over NetBIOS-TCP (port 445 or `host:port`): `NEGOTIATE`, `SESSION_SETUP`, `TREE_CONNECT`, `CREATE`, `QUERY_DIRECTORY`, `READ` (32 KB chunks), `CLOSE`, `TREE_DISCONNECT`, `LOGOFF`. High-RAM arena at `SMB_RAM_BASE` (`0x01780000`, 512 KB).
 - **File Manager `[Local]` / `[SMB LAN]` Tab (`src/kernel/app_files.asm`):** Focusable `Host`, `Share`, `User`, `Pass` boxes (with `Ctrl+C/X/V` + `Tab` + `Enter`), **`[Connect]`**, **`[UpDir]`**, **`[Open/Play]`**, **`[->HackFS]`**, **`[SaveCfg]`** (persisted to HackFS `smb.cfg`). Clicking `.mp3`/`.wav`/`.qoa`/`.mod`/`.adp` streams straight into **Media Player 95** over AC'97!

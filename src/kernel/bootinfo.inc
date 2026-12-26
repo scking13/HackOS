@@ -156,6 +156,8 @@ SMB_TX_BUF         equ (SMB_RAM_BASE + 0x00000)
 SMB_RX_BUF         equ (SMB_RAM_BASE + 0x10000)
 SMB_DIR_TABLE      equ (SMB_RAM_BASE + 0x20000)
 SMB_WORK_BUF       equ (SMB_RAM_BASE + 0x28000)
+SMB_HOST_TABLE     equ (SMB_RAM_BASE + 0x38000)
+SMB_SHARE_TABLE    equ (SMB_RAM_BASE + 0x3A000)
 
 ; BootInfo field offsets (all dwords, 32-bit)
 BI_FB_ADDR      equ 0x00    ; physical linear framebuffer pointer

@@ -4587,6 +4587,16 @@ cmd_smb:
     call str_icmp_eq
     jc .status
 
+    ; "scan [port]"
+    mov edi, str_smbc_scan
+    call str_icmp_eq
+    jc .scan
+
+    ; "shares [host[:port]] [user] [pass]"
+    mov edi, str_smbc_shares
+    call str_icmp_eq
+    jc .shares
+
     ; "connect <host[:port]> <share> [user] [pass]"
     mov edi, str_smbc_conn
     call str_icmp_eq
@@ -4627,8 +4637,221 @@ cmd_smb:
     mov esi, [smb_status_ptr]
     mov al, 0
     call term_print
+    mov esi, str_smbc_usage
+    mov al, 3
+    call term_print
     popad
     ret
+
+.scan:
+    mov esi, [smb_cli_arg]
+    mov edi, smb_cli_tok
+    mov ecx, 31
+    call smb_tok                        ; skip "scan"
+    mov edi, smb_cli_tok
+    mov ecx, 15
+    call smb_tok                        ; optional port
+    xor eax, eax
+    cmp byte [smb_cli_tok], 0
+    je .sc_go
+    mov esi, smb_cli_tok
+.sc_pd:
+    mov bl, [esi]
+    cmp bl, '0'
+    jb .sc_go
+    cmp bl, '9'
+    ja .sc_go
+    imul eax, 10
+    sub bl, '0'
+    movzx ebx, bl
+    add eax, ebx
+    inc esi
+    jmp .sc_pd
+.sc_go:
+    push eax
+    mov esi, str_smbc_scanning
+    mov al, 3
+    call term_print
+    call term_live_flush
+    pop eax
+    call smb_scan_lan
+    jnc .sc_err
+    cmp dword [smb_host_count], 0
+    je .sc_none
+    xor ecx, ecx
+.sc_l:
+    cmp ecx, [smb_host_count]
+    jae .done
+    cmp ecx, 24
+    jae .done
+    imul esi, ecx, SMB_HOST_ENT_SZ
+    add esi, SMB_HOST_TABLE
+    push esi
+    mov edi, term_tmp_line
+    mov byte [edi], ' '
+    mov byte [edi + 1], ' '
+    add edi, 2
+    add esi, 36                         ; ip_str
+    call copy_z_adv
+    pop esi
+    push esi
+    movzx eax, word [esi + 54]          ; port
+    cmp eax, 445
+    je .sc_np
+    test eax, eax
+    jz .sc_np
+    mov byte [edi], ':'
+    inc edi
+    call fmt_dec
+    push esi
+    mov esi, edi
+    call str_len
+    add edi, eax
+    pop esi
+.sc_np:
+    mov byte [edi], ' '
+    mov byte [edi + 1], ' '
+    add edi, 2
+    pop esi
+    add esi, 4                          ; name
+    cmp byte [esi], 0
+    je .sc_def
+    call copy_z_adv
+    jmp .sc_p
+.sc_def:
+    mov esi, str_smb_srv_d
+    call copy_z_adv
+.sc_p:
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    mov al, 2
+    call term_print
+    inc ecx
+    jmp .sc_l
+.sc_none:
+    mov esi, str_smb_st_sc0
+    mov al, 3
+    call term_print
+    jmp .done
+.sc_err:
+    mov esi, [smb_status_ptr]
+    mov al, 4
+    call term_print
+    jmp .done
+
+.shares:
+    mov esi, [smb_cli_arg]
+    mov edi, smb_cli_tok
+    mov ecx, 31
+    call smb_tok                        ; skip "shares"
+    mov edi, smb_cli_tok
+    mov ecx, 62
+    call smb_tok                        ; optional host[:port]
+    cmp byte [smb_cli_tok], 0
+    je .sh_run
+    push esi
+    mov esi, smb_cli_tok
+    mov edi, smb_host
+    call copy_z_adv
+    mov byte [edi], 0
+    pop esi
+    mov edi, smb_cli_tok
+    mov ecx, 46
+    call smb_tok                        ; optional user
+    cmp byte [smb_cli_tok], 0
+    je .sh_run
+    push esi
+    mov esi, smb_cli_tok
+    mov edi, smb_user
+    call copy_z_adv
+    mov byte [edi], 0
+    pop esi
+    mov edi, smb_cli_tok
+    mov ecx, 46
+    call smb_tok                        ; optional pass
+    mov esi, smb_cli_tok
+    mov edi, smb_pass
+    call copy_z_adv
+    mov byte [edi], 0
+.sh_run:
+    mov esi, str_smbc_enum
+    mov al, 3
+    call term_print
+    call term_live_flush
+    call smb_enum_shares
+    jnc .sh_err
+    cmp dword [smb_share_count], 0
+    je .sh_none
+    xor ecx, ecx
+.sh_l:
+    cmp ecx, [smb_share_count]
+    jae .done
+    cmp ecx, 24
+    jae .done
+    imul esi, ecx, SMB_SHARE_ENT_SZ
+    add esi, SMB_SHARE_TABLE
+    mov edi, term_tmp_line
+    mov byte [edi], ' '
+    mov byte [edi + 1], ' '
+    add edi, 2
+    mov eax, [esi + 88]                 ; type
+    push esi
+    mov esi, str_smb_t_dsk
+    mov bl, 2
+    test eax, eax
+    jz .sh_tg
+    test eax, 0x80000000
+    jnz .sh_hid
+    cmp eax, 1
+    jne .sh_ip
+    mov esi, str_smb_t_prn
+    mov bl, 0
+    jmp .sh_tg
+.sh_ip:
+    mov esi, str_smb_t_ipc
+    mov bl, 0
+    jmp .sh_tg
+.sh_hid:
+    mov esi, str_smb_t_hid
+    mov bl, 3
+    and eax, 0x7FFFFFFF
+    cmp eax, 3
+    jne .sh_tg
+    mov esi, str_smb_t_ipc
+    mov bl, 0
+.sh_tg:
+    call copy_z_adv
+    mov byte [edi], ' '
+    inc edi
+    pop esi
+    push esi
+    call copy_z_adv
+    pop esi
+    cmp byte [esi + 48], 0
+    je .sh_end
+    mov byte [edi], ' '
+    mov byte [edi + 1], '-'
+    mov byte [edi + 2], ' '
+    add edi, 3
+    add esi, 48
+    call copy_z_adv
+.sh_end:
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    mov al, bl
+    call term_print
+    inc ecx
+    jmp .sh_l
+.sh_none:
+    mov esi, str_smb_no_s
+    mov al, 3
+    call term_print
+    jmp .done
+.sh_err:
+    mov esi, [smb_status_ptr]
+    mov al, 4
+    call term_print
+    jmp .done
 
 .connect:
     mov esi, [smb_cli_arg]
@@ -4801,12 +5024,17 @@ cmd_smb:
 smb_cli_arg:    dd 0
 smb_cli_tok:    times 96 db 0
 str_smbc_stat:  db "status", 0
+str_smbc_scan:  db "scan", 0
+str_smbc_shares: db "shares", 0
 str_smbc_conn:  db "connect", 0
 str_smbc_ls:    db "ls", 0
 str_smbc_cd:    db "cd", 0
 str_smbc_play:  db "play", 0
 str_smbc_get:   db "get", 0
 str_smbc_hdr:   db "SMB2 / Samba LAN Client (NTLMv2)", 0
+str_smbc_usage: db "Usage: smb scan|shares|connect|ls|cd|play|get", 0
+str_smbc_scanning: db "Scanning LAN for SMB/Samba servers...", 0
+str_smbc_enum:  db "Enumerating SMB shares via IPC$/srvsvc...", 0
 str_smbc_cr_ok: db "Crypto: MD4/MD5/HMAC-MD5 PASS", 0
 str_smbc_cr_no: db "Crypto: SELF-TEST FAIL", 0
 str_smbc_auth_ok: db "SMB2 AUTH OK! Share mounted.", 0

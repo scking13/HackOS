@@ -16,6 +16,12 @@
 SMB_MAX_DIR_ENTS    equ 256
 SMB_DIR_ENT_SZ      equ 128             ; +0:name[96], +96:sz_lo, +100:sz_hi, +104:attrs, +108:is_dir
 SMB_READ_CHUNK      equ 32768
+SMB_MAX_HOSTS       equ 32
+SMB_HOST_ENT_SZ     equ 64              ; +0:ip, +4:name[32], +36:ip_str[16], +52:flags, +54:port
+SMB_MAX_SHARES      equ 64
+SMB_SHARE_ENT_SZ    equ 96              ; +0:name[48], +48:comment[40], +88:type
+SMB_MAX_CANDS       equ 64
+SMB_CAND_ENT_SZ     equ 12              ; +0:ip(4B), +4:mac(6B), +10:flags, +11:pad
 
 ; Scratch offsets inside SMB_WORK_BUF (64 KB)
 SMBW_PAD            equ 0x0000          ; 2 KB hash padding buffer
@@ -27,6 +33,9 @@ SMBW_TINFO          equ 0x2800          ; 2 KB Server TargetInfo copy
 SMBW_NTLMSSP        equ 0x3000          ; 4 KB NTLMSSP Type 1/3 staging
 SMBW_PATH_REL       equ 0x4000          ; 256 B ASCII relative path
 SMBW_UNC_ASC        equ 0x4100          ; 256 B ASCII \\host\share
+SMBW_CANDS          equ 0x5000          ; 64 x 12 B ARP/NBNS scan candidates
+SMBW_NBNS_TX        equ 0x5400          ; 64 B NBNS query packet
+SMBW_RPC_TX         equ 0x5500          ; 512 B DCE/RPC request staging
 
 ; ----------------------------------------------------------------------------
 ; smb_init: clears state & seeds defaults
@@ -46,6 +55,14 @@ smb_init:
     mov dword [smb_dir_count], 0
     mov dword [smb_dir_scroll], 0
     mov dword [smb_dir_sel], 0
+    mov dword [smb_host_count], 0
+    mov dword [smb_host_scroll], 0
+    mov dword [smb_host_sel], 0
+    mov dword [smb_share_count], 0
+    mov dword [smb_share_scroll], 0
+    mov dword [smb_share_sel], 0
+    mov byte [smb_ui_view], 0
+    mov byte [smb_srv_name], 0
     mov byte [smb_cwd], 0
     mov byte [smb_host], 0
     mov byte [smb_share], 0
@@ -694,7 +711,9 @@ smb_xchg:
     call tcp_send
     jnc .fail
 
-    ; Receive 4-byte NBSS length header
+    ; Receive 4-byte NBSS length header (loop past STATUS_PENDING up to 4x)
+    mov dword [smb_pend_tries], 4
+.rx_hdr:
     mov edi, SMB_RX_BUF
     mov ecx, 4
     mov edx, 400
@@ -718,6 +737,12 @@ smb_xchg:
     jne .fail
     mov eax, [SMB_RX_BUF + 0x08]        ; NTSTATUS
     mov [smb_last_nt], eax
+    cmp eax, 0x00000103                 ; STATUS_PENDING?
+    jne .got_resp
+    dec dword [smb_pend_tries]
+    jnz .rx_hdr
+    jmp .fail
+.got_resp:
     pop edi
     pop esi
     pop edx
@@ -760,20 +785,12 @@ smb_find_ntlmssp:
     ret
 
 ; ----------------------------------------------------------------------------
-; smb_connect_share: TCP -> NEGOTIATE -> SESSION_SETUP (NTLMv2) -> TREE_CONNECT
+; smb_open_session: TCP -> NEGOTIATE -> SESSION_SETUP (NTLMv2 / Guest)
+;   Also extracts MsvAvNbComputerName (AvId=1) into smb_srv_name.
+;   Output: CF=1 on authenticated SMB2 session
 ; ----------------------------------------------------------------------------
-smb_connect_share:
+smb_open_session:
     pushad
-    cmp byte [smb_connected], 1
-    jne .go
-    call smb_disconnect
-.go:
-    cmp byte [smb_host], 0
-    je .bad_cfg
-    cmp byte [smb_share], 0
-    je .bad_cfg
-
-    mov dword [smb_status_ptr], str_smb_st_conn
     call smb_parse_host_port
     mov esi, smb_host_clean
     call smb_parse_ip
@@ -793,7 +810,7 @@ smb_connect_share:
     mov dword [smb_session_lo], 0
     mov dword [smb_session_hi], 0
     mov dword [smb_tree_id], 0
-    mov byte [smb_cwd], 0
+    mov byte [smb_srv_name], 0
 
     ; --- 1. SMB2 NEGOTIATE (0x0000) ---
     mov ax, 0x0000
@@ -805,7 +822,6 @@ smb_connect_share:
     mov word  [edi + 4], 1              ; SecurityMode = Signing Enabled
     mov word  [edi + 6], 0
     mov dword [edi + 8], 0              ; Capabilities
-    ; 16-byte ClientGuid (offset 12..27) = zeroed
     mov dword [edi + 12], 0x4B434148
     mov dword [edi + 16], 0x3539534F
     mov dword [edi + 20], 0
@@ -837,28 +853,25 @@ smb_connect_share:
     mov dword [edi + 0], "NTLM"
     mov dword [edi + 4], 0x00505353     ; "SSP\0"
     mov dword [edi + 8], 1              ; Type 1
-    ; Flags: Unicode | OEM | RequestTarget | NTLM | ExtendedSessionSecurity | AlwaysSign | 128bit
     mov dword [edi + 12], 0xA2088207
-    mov dword [edi + 16], 0             ; DomainLen/Max
-    mov dword [edi + 20], 0             ; DomainOff
-    mov dword [edi + 24], 0             ; WsLen/Max
-    mov dword [edi + 28], 0             ; WsOff
-    ; 32-byte raw NTLMSSP Type 1 wrapped in minimal SPNEGO NegTokenInit?
-    ; Note: Samba 4 & our server accept both raw NTLMSSP and SPNEGO! Use raw NTLMSSP for compactness.
+    mov dword [edi + 16], 0
+    mov dword [edi + 20], 0
+    mov dword [edi + 24], 0
+    mov dword [edi + 28], 0
     mov ax, 0x0001
     mov ecx, 1
     call smb_init_hdr
     mov edi, SMB_TX_BUF + 68
-    mov byte  [edi + 0], 25             ; StructureSize
+    mov byte  [edi + 0], 25
     mov byte  [edi + 1], 0
-    mov byte  [edi + 2], 0              ; Flags
-    mov byte  [edi + 3], 1              ; SecurityMode
-    mov dword [edi + 4], 0              ; Capabilities
-    mov dword [edi + 8], 0              ; Channel
-    mov word  [edi + 12], 64 + 24       ; SecurityBufferOffset
-    mov word  [edi + 14], 32            ; SecurityBufferLength
-    mov dword [edi + 16], 0             ; PreviousSessionId lo
-    mov dword [edi + 20], 0             ; PreviousSessionId hi
+    mov byte  [edi + 2], 0
+    mov byte  [edi + 3], 1
+    mov dword [edi + 4], 0
+    mov dword [edi + 8], 0
+    mov word  [edi + 12], 64 + 24
+    mov word  [edi + 14], 32
+    mov dword [edi + 16], 0
+    mov dword [edi + 20], 0
     push esi
     mov esi, SMB_WORK_BUF + SMBW_NTLMSSP
     add edi, 24
@@ -904,9 +917,36 @@ smb_connect_share:
     mov edi, SMB_WORK_BUF + SMBW_TINFO
     rep movsb
 
+    ; Parse AV_PAIR list for MsvAvNbComputerName (AvId = 1)
+    mov esi, SMB_WORK_BUF + SMBW_TINFO
+    mov edx, esi
+    add edx, [smb_ti_len]
+.av_loop:
+    lea eax, [esi + 4]
+    cmp eax, edx
+    ja .build_type3
+    movzx eax, word [esi + 0]           ; AvId
+    movzx ecx, word [esi + 2]           ; AvLen
+    add esi, 4
+    test eax, eax                       ; MsvAvEOL (0)
+    jz .build_type3
+    lea ebx, [esi + ecx]
+    cmp ebx, edx
+    ja .build_type3
+    cmp eax, 1                          ; MsvAvNbComputerName
+    jne .av_next
+    mov edi, smb_srv_name
+    push edx
+    mov edx, 31
+    call smb_u16_to_ascii
+    pop edx
+    call smb_backfill_host_name
+.av_next:
+    add esi, ecx
+    jmp .av_loop
+
     ; --- 3. Build & Send NTLMSSP Type 3 (NTLMv2 Auth) ---
 .build_type3:
-    ; User UTF-16LE -> SMBW_U16_A (exact case for Type 3 UserName)
     mov esi, smb_user
     mov edi, SMB_WORK_BUF + SMBW_U16_A
     xor bl, bl
@@ -918,40 +958,38 @@ smb_connect_share:
     cmp byte [smb_user], 0
     je .pack_t3                         ; Guest/Anonymous: empty NT response
 
-    ; Compute NT_Hash = MD4(UTF16LE(pass))
+    ; NT_Hash = MD4(UTF16LE(pass))
     mov esi, smb_pass
     mov edi, SMB_WORK_BUF + SMBW_U16_B
     xor bl, bl
-    call smb_ascii_to_u16               ; EAX = pass u16 len
+    call smb_ascii_to_u16
     mov esi, SMB_WORK_BUF + SMBW_U16_B
     mov ecx, eax
     mov edi, smb_nt_hash
     call md4_hash
 
-    ; Compute ResponseKeyNT = HMAC_MD5(NT_Hash, UTF16LE(UPPER(user)))
+    ; ResponseKeyNT = HMAC_MD5(NT_Hash, UTF16LE(UPPER(user)))
     mov esi, smb_user
     mov edi, SMB_WORK_BUF + SMBW_U16_B
-    mov bl, 1                           ; UPPER(user)
+    mov bl, 1
     call smb_ascii_to_u16
-    mov ecx, eax                        ; mlen = UTF-16LE(UPPER(user)) bytes
-    mov eax, 16                         ; klen = 16
+    mov ecx, eax
+    mov eax, 16
     mov esi, smb_nt_hash
     mov edx, SMB_WORK_BUF + SMBW_U16_B
     mov edi, smb_resp_key
     call hmac_md5
 
-    ; Build temp blob at SMBW_BLOB:
-    ;   01 01 00 00 | 00 00 00 00 | Timestamp(8) | ClientChal(8) | 00 00 00 00 | TargetInfo | 00 00 00 00
+    ; Build temp blob at SMBW_BLOB
     mov edi, SMB_WORK_BUF + SMBW_BLOB
-    mov dword [edi + 0],  0x00000101    ; RespType=1, HiRespType=1
+    mov dword [edi + 0],  0x00000101
     mov dword [edi + 4],  0
-    ; Timestamp (copy from TargetInfo MsvAvTimestamp id=7 if found, else fixed non-zero)
     mov dword [edi + 8],  0x12345678
     mov dword [edi + 12], 0x01DB5000
     mov eax, [pit_ticks]
     xor eax, 0xA5C39E17
-    mov [edi + 16], eax                 ; ClientChallenge lo
-    mov dword [edi + 20], 0x4841434B    ; ClientChallenge hi ("HACK")
+    mov [edi + 16], eax
+    mov dword [edi + 20], 0x4841434B
     mov dword [edi + 24], 0
     add edi, 28
     mov ecx, [smb_ti_len]
@@ -965,7 +1003,7 @@ smb_connect_share:
     sub edi, SMB_WORK_BUF + SMBW_BLOB
     mov [smb_blob_len], edi
 
-    ; Compute NTProofStr = HMAC_MD5(ResponseKeyNT, ServerChallenge(8) || temp)
+    ; NTProofStr = HMAC_MD5(ResponseKeyNT, ServerChallenge(8) || temp)
     mov esi, smb_srv_chal
     mov edi, SMB_WORK_BUF + SMBW_U16_B
     mov ecx, 8
@@ -986,7 +1024,6 @@ smb_connect_share:
     mov [smb_nt_len], eax
 
 .pack_t3:
-    ; Pack 64-byte NTLMSSP Type 3 header + UserName + NtResp into SMBW_NTLMSSP
     mov edi, SMB_WORK_BUF + SMBW_NTLMSSP
     push edi
     xor eax, eax
@@ -995,29 +1032,22 @@ smb_connect_share:
     pop edi
     mov dword [edi + 0],  "NTLM"
     mov dword [edi + 4],  0x00505353
-    mov dword [edi + 8],  3             ; Type 3
-    ; LMResp (empty, offset 64)
+    mov dword [edi + 8],  3
     mov dword [edi + 16], 64
-    ; NTResp (offset 64 + smb_u_len)
     mov eax, [smb_nt_len]
     mov [edi + 20], ax
     mov [edi + 22], ax
     mov eax, 64
     add eax, [smb_u_len]
     mov [edi + 24], eax
-    ; Domain (empty)
     mov dword [edi + 32], 64
-    ; UserName (offset 64)
     mov eax, [smb_u_len]
     mov [edi + 36], ax
     mov [edi + 38], ax
     mov dword [edi + 40], 64
-    ; Workstation (empty)
     mov dword [edi + 48], 64
-    ; Flags
     mov dword [edi + 60], 0xA2088205
 
-    ; Copy UserName + NTProofStr + Blob
     add edi, 64
     mov esi, SMB_WORK_BUF + SMBW_U16_A
     mov ecx, [smb_u_len]
@@ -1034,7 +1064,7 @@ smb_connect_share:
 
 .t3_send:
     sub edi, SMB_WORK_BUF + SMBW_NTLMSSP
-    mov ebx, edi                        ; ebx = Type 3 length
+    mov ebx, edi
 
     mov ax, 0x0001
     mov ecx, 1
@@ -1061,7 +1091,54 @@ smb_connect_share:
     test eax, eax
     jnz .auth_err
 
-    ; --- 4. SMB2 TREE_CONNECT (0x0003) for \\host\share ---
+    popad
+    stc
+    ret
+
+.dns_err:  mov dword [smb_status_ptr], str_smb_st_dns
+           jmp .fail
+.tcp_err:  mov dword [smb_status_ptr], str_smb_st_tcp
+           jmp .fail
+.neg_err:  mov dword [smb_status_ptr], str_smb_st_neg
+           jmp .fail_cls
+.auth_err: mov dword [smb_status_ptr], str_smb_st_auth
+.fail_cls: call tcp_close
+.fail:     popad
+           clc
+           ret
+
+; Copies smb_srv_name into matching SMB_HOST_TABLE entry if its name is empty
+smb_backfill_host_name:
+    pushad
+    cmp byte [smb_srv_name], 0
+    je .done
+    xor ecx, ecx
+.l:
+    cmp ecx, [smb_host_count]
+    jae .done
+    imul edi, ecx, SMB_HOST_ENT_SZ
+    add edi, SMB_HOST_TABLE
+    mov eax, [edi + 0]
+    cmp eax, [smb_ip]
+    jne .nx
+    cmp byte [edi + 4], 0
+    jne .done
+    mov esi, smb_srv_name
+    add edi, 4
+    call copy_z_adv
+    mov byte [edi], 0
+    jmp .done
+.nx:
+    inc ecx
+    jmp .l
+.done:
+    popad
+    ret
+
+; smb_tree_connect_name: ESI = NUL-terminated share name -> CF=1, sets smb_tree_id
+smb_tree_connect_name:
+    pushad
+    push esi
     mov edi, SMB_WORK_BUF + SMBW_UNC_ASC
     mov byte [edi], '\'
     inc edi
@@ -1071,7 +1148,7 @@ smb_connect_share:
     call copy_z_adv
     mov byte [edi], '\'
     inc edi
-    mov esi, smb_share
+    pop esi
     call copy_z_adv
     mov byte [edi], 0
 
@@ -1079,16 +1156,16 @@ smb_connect_share:
     mov edi, SMB_WORK_BUF + SMBW_U16_A
     xor bl, bl
     call smb_ascii_to_u16
-    mov ebx, eax                        ; UTF-16LE byte len
+    mov ebx, eax
 
-    mov ax, 0x0003
+    mov ax, 0x0003                      ; SMB2 TREE_CONNECT
     mov ecx, 1
     call smb_init_hdr
     mov edi, SMB_TX_BUF + 68
-    mov word [edi + 0], 9               ; StructureSize
-    mov word [edi + 2], 0               ; Reserved
-    mov word [edi + 4], 64 + 8          ; PathOffset
-    mov word [edi + 6], bx              ; PathLength
+    mov word [edi + 0], 9
+    mov word [edi + 2], 0
+    mov word [edi + 4], 64 + 8
+    mov word [edi + 6], bx
     add edi, 8
     mov esi, SMB_WORK_BUF + SMBW_U16_A
     mov ecx, ebx
@@ -1096,13 +1173,69 @@ smb_connect_share:
     mov ecx, 64 + 8
     add ecx, ebx
     call smb_xchg
-    jnc .tree_err
+    jnc .fail
     test eax, eax
-    jnz .tree_err
-
-    mov eax, [SMB_RX_BUF + 0x24]        ; TreeId
+    jnz .fail
+    mov eax, [SMB_RX_BUF + 0x24]
     mov [smb_tree_id], eax
+    popad
+    stc
+    ret
+.fail:
+    popad
+    clc
+    ret
+
+; smb_close_session_only: best-effort TREE_DISCONNECT + LOGOFF + tcp_close
+smb_close_session_only:
+    pushad
+    cmp dword [smb_tree_id], 0
+    je .logoff
+    mov ax, 0x0004
+    mov ecx, 1
+    call smb_init_hdr
+    mov word [SMB_TX_BUF + 68], 4
+    mov word [SMB_TX_BUF + 70], 0
+    mov ecx, 68
+    call smb_xchg
+    mov dword [smb_tree_id], 0
+.logoff:
+    mov ax, 0x0002
+    mov ecx, 1
+    call smb_init_hdr
+    mov word [SMB_TX_BUF + 68], 4
+    mov word [SMB_TX_BUF + 70], 0
+    mov ecx, 68
+    call smb_xchg
+    call tcp_close
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; smb_connect_share: open session -> TREE_CONNECT \\host\share -> list root
+; ----------------------------------------------------------------------------
+smb_connect_share:
+    pushad
+    cmp byte [smb_connected], 1
+    jne .go
+    call smb_disconnect
+.go:
+    cmp byte [smb_host], 0
+    je .bad_cfg
+    cmp byte [smb_share], 0
+    je .bad_cfg
+
+    mov dword [smb_status_ptr], str_smb_st_conn
+    call smb_open_session
+    jnc .fail
+
+    mov esi, smb_share
+    call smb_tree_connect_name
+    jnc .tree_err
+
     mov byte [smb_connected], 1
+    mov byte [smb_cwd], 0
+    mov byte [smb_ui_view], 0
     mov dword [smb_status_ptr], str_smb_st_ok
 
     ; Auto-list root directory
@@ -1113,16 +1246,8 @@ smb_connect_share:
 
 .bad_cfg:  mov dword [smb_status_ptr], str_smb_st_cfg
            jmp .fail
-.dns_err:  mov dword [smb_status_ptr], str_smb_st_dns
-           jmp .fail
-.tcp_err:  mov dword [smb_status_ptr], str_smb_st_tcp
-           jmp .fail
-.neg_err:  mov dword [smb_status_ptr], str_smb_st_neg
-           jmp .fail_cls
-.auth_err: mov dword [smb_status_ptr], str_smb_st_auth
-           jmp .fail_cls
 .tree_err: mov dword [smb_status_ptr], str_smb_st_tree
-.fail_cls: call tcp_close
+           call smb_close_session_only
 .fail:     mov byte [smb_connected], 0
            popad
            clc
@@ -1132,29 +1257,955 @@ smb_disconnect:
     pushad
     cmp byte [smb_connected], 1
     jne .cls
-    ; Best-effort TREE_DISCONNECT
-    mov ax, 0x0004
-    mov ecx, 1
-    call smb_init_hdr
-    mov word [SMB_TX_BUF + 68], 4
-    mov word [SMB_TX_BUF + 70], 0
-    mov ecx, 68
-    call smb_xchg
-    ; Best-effort LOGOFF
-    mov ax, 0x0002
-    mov ecx, 1
-    call smb_init_hdr
-    mov word [SMB_TX_BUF + 68], 4
-    mov word [SMB_TX_BUF + 70], 0
-    mov ecx, 68
-    call smb_xchg
+    call smb_close_session_only
+    jmp .rst
 .cls:
     call tcp_close
+.rst:
     mov byte [smb_connected], 0
     mov dword [smb_dir_count], 0
     mov dword [smb_status_ptr], str_smb_st_idle
     popad
     ret
+
+; ----------------------------------------------------------------------------
+; LAN Discovery: ARP Sweep + NetBIOS-NS (UDP 137) + Fast TCP Port Probe
+; ----------------------------------------------------------------------------
+; smb_add_cand: EAX = IPv4 BE, ESI = MAC6 (deduplicates, skips 0 and my_ip)
+smb_add_cand:
+    pushad
+    test eax, eax
+    jz .done
+    cmp eax, [net_my_ip]
+    je .done
+    mov ecx, [smb_cand_count]
+    xor ebx, ebx
+.dup:
+    cmp ebx, ecx
+    jae .ins
+    imul edi, ebx, SMB_CAND_ENT_SZ
+    add edi, SMB_WORK_BUF + SMBW_CANDS
+    cmp [edi + 0], eax
+    je .done
+    inc ebx
+    jmp .dup
+.ins:
+    cmp ecx, SMB_MAX_CANDS
+    jae .done
+    imul edi, ecx, SMB_CAND_ENT_SZ
+    add edi, SMB_WORK_BUF + SMBW_CANDS
+    mov [edi + 0], eax
+    push esi
+    add edi, 4
+    mov ecx, 6
+    rep movsb
+    pop esi
+    mov word [edi], 0
+    inc dword [smb_cand_count]
+.done:
+    popad
+    ret
+
+; smb_nbns_send: EAX=dst_ip_be, EDI=dst_mac6, CL=flags_lo (0x10 bcast, 0x00 unicast)
+smb_nbns_send:
+    pushad
+    push eax
+    push edi
+    push ecx
+    mov edi, SMB_WORK_BUF + SMBW_NBNS_TX
+    push edi
+    xor eax, eax
+    mov ecx, 16                         ; 64 bytes
+    rep stosd
+    pop edi
+    mov word [edi + 0], 0x4F48          ; TxID "HO"
+    pop ecx
+    mov byte [edi + 2], 0x00            ; Flags hi
+    mov byte [edi + 3], cl              ; Flags lo (0x10=Bcast, 0x00=Unicast)
+    mov word [edi + 4], 0x0100          ; QDCOUNT = 1 (BE)
+    ; Question name: 0x20, 'C', 'K', 30 x 'A', 0x00
+    mov byte [edi + 12], 0x20
+    mov byte [edi + 13], 'C'
+    mov byte [edi + 14], 'K'
+    push edi
+    add edi, 15
+    mov al, 'A'
+    mov ecx, 30
+    rep stosb
+    pop edi
+    mov byte [edi + 45], 0x00
+    mov word [edi + 46], 0x2100         ; QTYPE = NBSTAT (0x0021 BE)
+    mov word [edi + 48], 0x0100         ; QCLASS = IN (0x0001 BE)
+
+    pop edi                             ; dst_mac6
+    pop eax                             ; dst_ip_be
+    mov bx, 13700                       ; src port
+    mov dx, 137                         ; dst port
+    mov esi, SMB_WORK_BUF + SMBW_NBNS_TX
+    mov ecx, 50
+    call udp_send
+    popad
+    ret
+
+; smb_tcp_probe_fast: EAX=ip_be, BX=port_ho, ESI=mac6 -> CF=1 if SYN|ACK
+smb_tcp_probe_fast:
+    pushad
+    mov [tcp_dst_ip], eax
+    mov [tcp_dst_port], bx
+    mov edi, net_dst_mac
+    mov ecx, 6
+    rep movsb
+
+    inc word [tcp_ephem_port]
+    mov ax, [tcp_ephem_port]
+    cmp ax, 49152
+    jae .p_ok
+    mov ax, 49152
+    mov [tcp_ephem_port], ax
+.p_ok:
+    mov [tcp_src_port], ax
+    mov eax, [pit_ticks]
+    shl eax, 16
+    xor eax, 0x51A2B3C4
+    mov [tcp_seq], eax
+    mov dword [tcp_ack], 0
+
+    mov bl, 0x02                        ; SYN
+    xor esi, esi
+    xor ecx, ecx
+    call tcp_send_pkt
+    inc dword [tcp_seq]
+
+    mov ebp, [pit_ticks]
+    add ebp, 30                         ; 300 ms fast timeout
+.wait:
+    mov edi, NET_RX_BUF
+    call net_rx_frame
+    test ecx, ecx
+    jz .chk_t
+    mov esi, NET_RX_BUF
+    call net_handle_arp_req
+    cmp word [esi + 12], 0x0008         ; IPv4
+    jne .wait
+    cmp byte [esi + 23], 6              ; TCP
+    jne .wait
+    mov eax, [esi + 26]                 ; src IP
+    cmp eax, [tcp_dst_ip]
+    jne .wait
+    movzx eax, byte [esi + 14]
+    and eax, 0x0F
+    shl eax, 2
+    lea ebx, [esi + 14 + eax]           ; TCP header
+    mov ax, [tcp_dst_port]
+    call htons
+    cmp word [ebx + 0], ax
+    jne .wait
+    mov ax, [tcp_src_port]
+    call htons
+    cmp word [ebx + 2], ax
+    jne .wait
+    mov al, [ebx + 13]
+    test al, 0x04                       ; RST -> closed immediately
+    jnz .closed
+    and al, 0x12                        ; SYN|ACK -> open!
+    cmp al, 0x12
+    jne .wait
+
+    ; Cleanly close half-open probe with RST
+    mov bl, 0x04
+    xor esi, esi
+    xor ecx, ecx
+    call tcp_send_pkt
+    mov byte [tcp_eof], 1
+    popad
+    stc
+    ret
+
+.chk_t:
+    cmp [pit_ticks], ebp
+    jae .closed
+    hlt
+    jmp .wait
+.closed:
+    mov byte [tcp_eof], 1
+    popad
+    clc
+    ret
+
+; smb_nbns_lookup_host: EDI=host entry in SMB_HOST_TABLE, ESI=mac6
+smb_nbns_lookup_host:
+    pushad
+    mov [smb_nl_ent], edi
+    mov eax, [edi + 0]                  ; host IP BE
+    mov [smb_nl_ip], eax
+    push edi
+    mov edi, esi                        ; dst_mac6
+    mov cl, 0x00                        ; unicast
+    call smb_nbns_send
+    pop edi
+
+    mov ebp, [pit_ticks]
+    add ebp, 20                         ; 200 ms timeout
+.wait:
+    mov edi, NET_RX_BUF
+    call net_rx_frame
+    test ecx, ecx
+    jz .chk_t
+    mov esi, NET_RX_BUF
+    call net_handle_arp_req
+    cmp ecx, 60
+    jb .wait
+    cmp word [esi + 12], 0x0008         ; IPv4
+    jne .wait
+    cmp byte [esi + 23], 17             ; UDP
+    jne .wait
+    mov eax, [esi + 26]
+    cmp eax, [smb_nl_ip]
+    jne .wait
+    cmp word [esi + 34], 0x8900         ; src port 137 (BE)
+    jne .wait
+    cmp word [esi + 36], 0x8435         ; dst port 13700 (0x3584 BE)
+    jne .wait
+
+    ; Parse NBSTAT answer starting at UDP payload (esi + 42)
+    lea edx, [esi + ecx]                ; frame end
+    add esi, 42                         ; DNS/NBNS header (12B)
+    movzx eax, word [esi + 6]           ; ANCOUNT (BE)
+    test ax, ax
+    jz .done
+    add esi, 12                         ; skip header -> Question or Answer
+    ; Skip QNAME if QDCOUNT != 0
+    cmp word [NET_RX_BUF + 42 + 4], 0
+    je .skip_aname
+.sk_qn:
+    cmp esi, edx
+    jae .done
+    movzx eax, byte [esi]
+    test al, al
+    jz .sk_qn_end
+    and al, 0xC0
+    cmp al, 0xC0
+    je .sk_qn_ptr
+    movzx eax, byte [esi]
+    lea esi, [esi + eax + 1]
+    jmp .sk_qn
+.sk_qn_ptr:
+    add esi, 2
+    jmp .sk_qtype
+.sk_qn_end:
+    inc esi
+.sk_qtype:
+    add esi, 4                          ; QTYPE + QCLASS
+.skip_aname:
+    cmp esi, edx
+    jae .done
+    movzx eax, byte [esi]
+    test al, al
+    jz .sk_an_end
+    and al, 0xC0
+    cmp al, 0xC0
+    je .sk_an_ptr
+    movzx eax, byte [esi]
+    lea esi, [esi + eax + 1]
+    jmp .skip_aname
+.sk_an_ptr:
+    add esi, 2
+    jmp .an_hdr
+.sk_an_end:
+    inc esi
+.an_hdr:
+    lea eax, [esi + 11]
+    cmp eax, edx
+    ja .done
+    cmp word [esi + 0], 0x2100          ; Type = NBSTAT (0x0021 BE)
+    jne .done
+    movzx ecx, byte [esi + 10]          ; NUMBER_OF_NAMES
+    add esi, 11                         ; array of 18-byte entries
+.nm_l:
+    test ecx, ecx
+    jz .done
+    lea eax, [esi + 18]
+    cmp eax, edx
+    ja .done
+    mov al, [esi + 16]                  ; flags hi byte (bit7 = group flag)
+    test al, 0x80
+    jnz .nm_nx                          ; skip group name
+    mov al, [esi + 15]                  ; suffix
+    cmp al, 0x20                        ; File Server Service
+    je .nm_take
+    cmp al, 0x00                        ; Workstation Service
+    je .nm_take
+.nm_nx:
+    add esi, 18
+    dec ecx
+    jmp .nm_l
+.nm_take:
+    mov edi, [smb_nl_ent]
+    add edi, 4
+    push ecx
+    mov ecx, 15
+    rep movsb
+    pop ecx
+    ; Trim trailing spaces
+    mov edi, [smb_nl_ent]
+    add edi, 4
+    mov ebx, 15
+.tr_l:
+    test ebx, ebx
+    jz .tr_d
+    cmp byte [edi + ebx - 1], ' '
+    jne .tr_d
+    dec ebx
+    jmp .tr_l
+.tr_d:
+    mov byte [edi + ebx], 0
+    mov edi, [smb_nl_ent]
+    or byte [edi + 52], 0x02            ; nbns_name_ok
+    jmp .done
+
+.chk_t:
+    cmp [pit_ticks], ebp
+    jae .done
+    hlt
+    jmp .wait
+.done:
+    popad
+    ret
+
+; smb_scan_lan: AX = explicit port (0 = 445 + custom smb_port if configured)
+; Output: CF=1 on success (populates SMB_HOST_TABLE & smb_host_count)
+smb_scan_lan:
+    pushad
+    mov [smb_scan_req_port], ax
+    call net_has_link
+    jnc .no_ip
+    cmp dword [net_my_ip], 0
+    je .no_ip
+
+    mov dword [smb_host_count], 0
+    mov dword [smb_host_sel], 0
+    mov dword [smb_host_scroll], 0
+    mov dword [smb_cand_count], 0
+    mov dword [smb_status_ptr], str_smb_st_scan
+    mov word [smb_scan_alt_port], 0
+
+    ; 1. Seed gateway IP
+    mov eax, [net_gw_ip]
+    test eax, eax
+    jz .seed_host
+    call net_arp_resolve
+    jnc .seed_host
+    mov esi, net_dst_mac
+    call smb_add_cand
+
+.seed_host:
+    ; 2. Seed currently typed smb_host (if dotted IP)
+    cmp byte [smb_host], 0
+    je .nbns_bc
+    call smb_parse_host_port
+    mov ax, [smb_port]
+    cmp ax, 445
+    je .sh_ip
+    mov [smb_scan_alt_port], ax
+.sh_ip:
+    mov esi, smb_host_clean
+    call smb_parse_ip
+    jnc .nbns_bc
+    call net_arp_resolve
+    jnc .nbns_bc
+    mov esi, net_dst_mac
+    call smb_add_cand
+
+.nbns_bc:
+    ; 3. Broadcast NBNS wildcard query on active subnet
+    mov eax, [net_mask]
+    mov ebx, [net_my_ip]
+    and ebx, eax
+    not eax
+    or eax, ebx                         ; subnet broadcast IP
+    mov edi, bcast_mac
+    mov cl, 0x10                        ; broadcast flag
+    call smb_nbns_send
+
+    ; 4. Fast paced /24 ARP sweep (batches of 16, 10-tick drain)
+    mov eax, [net_my_ip]
+    and eax, 0x00FFFFFF                 ; /24 prefix (BE)
+    mov [smb_scan_pfx], eax
+    mov dword [smb_scan_h], 1
+    mov dword [smb_scan_batch], 0
+.arp_loop:
+    mov ecx, [smb_scan_h]
+    cmp ecx, 254
+    ja .arp_final_drain
+    cmp cl, [net_my_ip + 3]             ; skip our own host octet
+    je .arp_next
+
+    ; Build 42-byte ARP request in NET_TX_BUF
+    mov edi, NET_TX_BUF
+    mov dword [edi + 0], 0xFFFFFFFF
+    mov word  [edi + 4], 0xFFFF
+    add edi, 6
+    mov esi, nic_mac
+    push ecx
+    mov ecx, 6
+    rep movsb
+    pop ecx
+    mov word [edi], 0x0608              ; ARP
+    add edi, 2
+    mov word [edi + 0], 0x0100          ; Ethernet
+    mov word [edi + 2], 0x0008          ; IPv4
+    mov byte [edi + 4], 6
+    mov byte [edi + 5], 4
+    mov word [edi + 6], 0x0100          ; Request
+    add edi, 8
+    mov esi, nic_mac
+    push ecx
+    mov ecx, 6
+    rep movsb
+    pop ecx
+    mov eax, [net_my_ip]
+    mov [edi], eax
+    add edi, 4
+    mov dword [edi], 0
+    mov word  [edi + 4], 0
+    add edi, 6
+    mov eax, ecx
+    shl eax, 24
+    or eax, [smb_scan_pfx]
+    mov [edi], eax
+
+    mov esi, NET_TX_BUF
+    mov ecx, 42
+    call net_tx_frame
+
+    inc dword [smb_scan_batch]
+    cmp dword [smb_scan_batch], 16
+    jb .arp_next
+    mov dword [smb_scan_batch], 0
+    call .drain_replies
+.arp_next:
+    inc dword [smb_scan_h]
+    jmp .arp_loop
+
+.arp_final_drain:
+    call .drain_replies
+
+    ; 5. Probe each live candidate on TCP port 445 (or requested port)
+    mov dword [smb_scan_idx], 0
+.probe_loop:
+    mov ecx, [smb_scan_idx]
+    cmp ecx, [smb_cand_count]
+    jae .scan_done
+    cmp dword [smb_host_count], SMB_MAX_HOSTS
+    jae .scan_done
+
+    imul esi, ecx, SMB_CAND_ENT_SZ
+    add esi, SMB_WORK_BUF + SMBW_CANDS
+    mov eax, [esi + 0]                  ; candidate IP BE
+    lea edx, [esi + 4]                  ; candidate MAC6
+
+    mov bx, [smb_scan_req_port]
+    test bx, bx
+    jnz .do_probe
+    mov bx, 445
+.do_probe:
+    push esi
+    mov esi, edx
+    call smb_tcp_probe_fast
+    pop esi
+    jc .add_host
+    ; If explicit port was 0 and smb_host had custom port != 445, probe that too
+    cmp word [smb_scan_req_port], 0
+    jne .probe_next
+    mov bx, [smb_scan_alt_port]
+    test bx, bx
+    jz .probe_next
+    push esi
+    mov esi, edx
+    call smb_tcp_probe_fast
+    pop esi
+    jnc .probe_next
+
+.add_host:
+    mov edi, [smb_host_count]
+    imul edi, SMB_HOST_ENT_SZ
+    add edi, SMB_HOST_TABLE
+    push edi
+    push eax
+    xor eax, eax
+    mov ecx, SMB_HOST_ENT_SZ / 4
+    rep stosd
+    pop eax
+    pop edi
+    mov [edi + 0], eax                  ; IP BE
+    mov byte [edi + 52], 0x01           ; smb_port_open
+    mov [edi + 54], bx                  ; port HO
+    push edi
+    add edi, 36
+    call net_fmt_ip
+    pop edi
+    ; Unicast NBNS Node Status lookup for friendly server name
+    push esi
+    lea esi, [esi + 4]
+    call smb_nbns_lookup_host
+    pop esi
+    inc dword [smb_host_count]
+
+.probe_next:
+    inc dword [smb_scan_idx]
+    jmp .probe_loop
+
+.scan_done:
+    mov dword [smb_status_ptr], str_smb_st_scok
+    cmp dword [smb_host_count], 0
+    jne .sc_ret
+    mov dword [smb_status_ptr], str_smb_st_sc0
+.sc_ret:
+    popad
+    stc
+    ret
+
+.no_ip:
+    mov dword [smb_status_ptr], str_smb_st_noip
+    popad
+    clc
+    ret
+
+; Helper sub-routine: drain ARP replies & NBNS responses for 10 PIT ticks (~100 ms)
+.drain_replies:
+    pushad
+    mov ebp, [pit_ticks]
+    add ebp, 10
+.dr_l:
+    mov edi, NET_RX_BUF
+    call net_rx_frame
+    test ecx, ecx
+    jz .dr_t
+    cmp ecx, 42
+    jb .dr_l
+    mov esi, NET_RX_BUF
+    call net_handle_arp_req
+    cmp word [esi + 12], 0x0608         ; ARP
+    jne .dr_udp
+    cmp word [esi + 20], 0x0200         ; Reply
+    jne .dr_l
+    mov eax, [esi + 28]                 ; SPA
+    add esi, 22                         ; SHA
+    call smb_add_cand
+    jmp .dr_l
+.dr_udp:
+    cmp word [esi + 12], 0x0008         ; IPv4
+    jne .dr_l
+    cmp byte [esi + 23], 17             ; UDP
+    jne .dr_l
+    cmp word [esi + 34], 0x8900         ; src port 137 (BE)
+    jne .dr_l
+    cmp word [esi + 36], 0x8435         ; dst port 13700 (BE)
+    jne .dr_l
+    mov eax, [esi + 26]                 ; src IP
+    add esi, 6                          ; src MAC
+    call smb_add_cand
+    jmp .dr_l
+.dr_t:
+    cmp [pit_ticks], ebp
+    jae .dr_done
+    hlt
+    jmp .dr_l
+.dr_done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; Automatic Share Enumeration: IPC$ + srvsvc + DCE/RPC NetrShareEnum (Opnum 15)
+; ----------------------------------------------------------------------------
+; smb_ioctl_transceive: ESI=in_pdu, ECX=in_len -> CF=1, ESI=out_pdu, ECX=out_len
+smb_ioctl_transceive:
+    push ebx
+    push edx
+    push edi
+    push esi
+    push ecx
+
+    mov ax, 0x000B                      ; SMB2 IOCTL
+    mov ecx, 1
+    call smb_init_hdr
+    mov edi, SMB_TX_BUF + 68
+    push edi
+    xor eax, eax
+    mov ecx, 14                         ; 56 bytes
+    rep stosd
+    pop edi
+    pop ecx                             ; in_len
+    pop esi                             ; in_pdu
+    mov word  [edi + 0], 57             ; StructureSize
+    mov dword [edi + 4], 0x0011C017     ; FSCTL_PIPE_TRANSCEIVE
+    push esi
+    push ecx
+    add edi, 8
+    mov esi, smb_cur_fid
+    mov ecx, 16
+    rep movsb
+    pop ecx
+    pop esi
+    mov edi, SMB_TX_BUF + 68
+    mov dword [edi + 24], 64 + 56       ; InputOffset
+    mov dword [edi + 28], ecx           ; InputCount
+    mov dword [edi + 44], 16384         ; MaxOutputResponse
+    mov dword [edi + 48], 1             ; SMB2_0_IOCTL_IS_FSCTL = 1
+    push ecx
+    add edi, 56
+    rep movsb
+    pop ecx
+    add ecx, 64 + 56
+    call smb_xchg
+    jnc .fail
+    test eax, eax
+    jz .ok_nt
+    cmp eax, 0x80000005                 ; STATUS_BUFFER_OVERFLOW (more data)
+    jne .fail
+.ok_nt:
+    mov eax, [SMB_RX_BUF + 64 + 32]     ; OutputOffset
+    mov ecx, [SMB_RX_BUF + 64 + 36]     ; OutputCount
+    cmp eax, 64
+    jb .fail
+    cmp ecx, 16
+    jb .fail
+    lea esi, [SMB_RX_BUF + eax]
+    pop edi
+    pop edx
+    pop ebx
+    stc
+    ret
+.fail:
+    pop edi
+    pop edx
+    pop ebx
+    clc
+    ret
+
+; smb_enum_shares: connects to \\host\IPC$, binds srvsvc, runs NetrShareEnum(1)
+; Output: CF=1 on success (populates SMB_SHARE_TABLE & smb_share_count)
+smb_enum_shares:
+    pushad
+    cmp byte [smb_connected], 1
+    jne .go
+    call smb_disconnect
+.go:
+    cmp byte [smb_host], 0
+    je .no_host
+
+    mov dword [smb_share_count], 0
+    mov dword [smb_share_sel], 0
+    mov dword [smb_share_scroll], 0
+    mov dword [smb_status_ptr], str_smb_st_enum
+
+    call smb_open_session
+    jnc .fail
+
+    mov esi, str_smb_ipc
+    call smb_tree_connect_name
+    jnc .tree_err
+
+    ; --- SMB2 CREATE named pipe "srvsvc" ---
+    mov esi, str_smb_srvsvc
+    mov edi, SMB_WORK_BUF + SMBW_U16_A
+    xor bl, bl
+    call smb_ascii_to_u16
+    mov ebx, eax                        ; 12 bytes
+
+    mov ax, 0x0005
+    mov ecx, 1
+    call smb_init_hdr
+    mov edi, SMB_TX_BUF + 68
+    push edi
+    xor eax, eax
+    mov ecx, 14
+    rep stosd
+    pop edi
+    mov word  [edi + 0], 57
+    mov dword [edi + 4], 2              ; Impersonation
+    mov dword [edi + 24], 0x0012019F    ; Pipe RW access
+    mov dword [edi + 32], 3             ; ShareAccess R|W
+    mov dword [edi + 36], 1             ; FILE_OPEN
+    mov dword [edi + 40], 0x00000040    ; FILE_NON_DIRECTORY_FILE
+    mov word  [edi + 44], 64 + 56
+    mov word  [edi + 46], bx
+    add edi, 56
+    mov esi, SMB_WORK_BUF + SMBW_U16_A
+    mov ecx, ebx
+    rep movsb
+    mov ecx, 64 + 56
+    add ecx, ebx
+    call smb_xchg
+    jnc .pipe_err
+    test eax, eax
+    jnz .pipe_err
+
+    mov esi, SMB_RX_BUF + 64 + 64
+    mov edi, smb_cur_fid
+    mov ecx, 16
+    rep movsb
+
+    ; --- DCE/RPC Bind SRVSVC v3.0 ---
+    mov esi, rpc_bind_srvsvc
+    mov ecx, 72
+    call smb_ioctl_transceive
+    jnc .rpc_err
+    cmp byte [esi + 0], 5               ; rpc_vers = 5
+    jne .rpc_err
+    cmp byte [esi + 2], 12              ; PTYPE = BindAck (12)
+    jne .rpc_err
+
+    ; --- Build DCE/RPC Request: NetrShareEnum (Opnum 15, Level 1) ---
+    mov edi, SMB_WORK_BUF + SMBW_UNC_ASC
+    mov byte [edi], '\'
+    inc edi
+    mov byte [edi], '\'
+    inc edi
+    mov esi, smb_host_clean
+    call copy_z_adv
+    mov byte [edi], 0
+
+    mov esi, SMB_WORK_BUF + SMBW_UNC_ASC
+    call str_len
+    inc eax                             ; include NUL terminator
+    mov [smb_rpc_chars], eax
+
+    ; Header placeholder (24 bytes) at SMBW_RPC_TX
+    mov edi, SMB_WORK_BUF + SMBW_RPC_TX
+    mov byte  [edi + 0], 5              ; rpc_vers
+    mov byte  [edi + 1], 0              ; rpc_vers_minor
+    mov byte  [edi + 2], 0              ; PTYPE = Request (0)
+    mov byte  [edi + 3], 0x03           ; PFC_FIRST_FRAG | PFC_LAST_FRAG
+    mov dword [edi + 4], 0x00000010     ; LE NDR data rep
+    mov word  [edi + 10], 0             ; auth_len
+    mov dword [edi + 12], 2             ; call_id = 2
+    mov word  [edi + 20], 0             ; p_cont_id = 0
+    mov word  [edi + 22], 15            ; opnum = NetrShareEnum (15)
+    add edi, 24
+
+    ; NDR Stub: ServerName unique ptr + conformant varying UTF-16LE string
+    mov dword [edi + 0], 0x00020000     ; referent ID
+    mov eax, [smb_rpc_chars]
+    mov [edi + 4], eax                  ; max_count
+    mov dword [edi + 8], 0              ; offset
+    mov [edi + 12], eax                 ; actual_count
+    add edi, 16
+    mov esi, SMB_WORK_BUF + SMBW_UNC_ASC
+    xor bl, bl
+    call smb_ascii_to_u16               ; EAX = non-NUL byte len
+    add edi, eax
+    mov word [edi], 0                   ; NUL UTF-16LE char
+    add edi, 2
+    ; Pad to 4-byte boundary
+    mov eax, edi
+    sub eax, SMB_WORK_BUF + SMBW_RPC_TX + 24
+    test eax, 3
+    jz .sn_aligned
+    mov word [edi], 0
+    add edi, 2
+.sn_aligned:
+    ; InfoStruct (Level 1, Switch 1, Container ptr -> EntriesRead=0, Buffer=NULL)
+    mov dword [edi + 0],  1             ; Level = 1
+    mov dword [edi + 4],  1             ; Switch = 1
+    mov dword [edi + 8],  0x00020004    ; Container ptr
+    mov dword [edi + 12], 0             ; EntriesRead = 0
+    mov dword [edi + 16], 0             ; Buffer = NULL
+    ; PreferedMaximumLength = 0xFFFFFFFF
+    mov dword [edi + 20], 0xFFFFFFFF
+    ; ResumeHandle unique ptr -> 0
+    mov dword [edi + 24], 0x00020008
+    mov dword [edi + 28], 0
+    add edi, 32
+
+    ; Back-patch frag_len and alloc_hint
+    mov ecx, edi
+    sub ecx, SMB_WORK_BUF + SMBW_RPC_TX ; total frag len
+    mov eax, ecx
+    sub eax, 24                         ; stub len
+    mov [SMB_WORK_BUF + SMBW_RPC_TX + 8], cx
+    mov [SMB_WORK_BUF + SMBW_RPC_TX + 16], eax
+
+    mov esi, SMB_WORK_BUF + SMBW_RPC_TX
+    call smb_ioctl_transceive
+    jnc .rpc_err
+    cmp ecx, 48
+    jb .rpc_err
+    cmp byte [esi + 0], 5
+    jne .rpc_err
+    cmp byte [esi + 2], 2               ; PTYPE = Response (2)
+    jne .rpc_err
+
+    ; --- Parse NDR SHARE_INFO_1 response ---
+    lea edx, [esi + ecx]                ; stub_end
+    add esi, 24                         ; stub = resp + 24
+    mov eax, [esi + 12]                 ; EntriesRead
+    cmp dword [esi + 16], 0             ; BufferPtr != NULL
+    je .enum_done
+    test eax, eax
+    jz .enum_done
+    cmp eax, SMB_MAX_SHARES
+    jbe .n_ok
+    mov eax, SMB_MAX_SHARES
+.n_ok:
+    mov [smb_enum_n], eax
+    lea ebx, [esi + 24]                 ; arr = SHARE_INFO_1[N] (after Level,Switch,ContPtr,Entries,BufPtr,MaxCnt)
+    imul eax, 12
+    lea esi, [ebx + eax]                ; str_ptr (deferred strings)
+    cmp esi, edx
+    ja .rpc_err
+
+    mov [smb_enum_arr], ebx
+    mov [smb_enum_str], esi
+    mov [smb_enum_end], edx
+    mov dword [smb_enum_i], 0
+.sh_loop:
+    mov eax, [smb_enum_i]
+    cmp eax, [smb_enum_n]
+    jae .sort_shares
+
+    ; Zero destination 96-byte slot
+    imul edi, eax, SMB_SHARE_ENT_SZ
+    add edi, SMB_SHARE_TABLE
+    push edi
+    xor eax, eax
+    mov ecx, SMB_SHARE_ENT_SZ / 4
+    rep stosd
+    pop edi
+
+    mov ebx, [smb_enum_arr]
+    mov eax, [ebx + 4]                  ; shi1_type
+    mov [edi + 88], eax
+    mov edx, [smb_enum_end]
+    mov esi, [smb_enum_str]
+
+    ; Share name string
+    cmp dword [ebx + 0], 0
+    je .sh_rem
+    lea eax, [esi + 12]
+    cmp eax, edx
+    ja .sort_shares
+    mov ecx, [esi + 8]                  ; actual_count (UTF-16 chars)
+    shl ecx, 1                          ; byte len
+    add esi, 12
+    mov eax, edx
+    sub eax, esi
+    cmp ecx, eax
+    jbe .nm_cl
+    mov ecx, eax
+.nm_cl:
+    push edi
+    push edx
+    mov edx, 47
+    call smb_u16_to_ascii
+    pop edx
+    pop edi
+    add ecx, 3
+    and ecx, ~3
+    add esi, ecx
+
+.sh_rem:
+    ; Share comment string
+    cmp dword [ebx + 8], 0
+    je .sh_next
+    lea eax, [esi + 12]
+    cmp eax, edx
+    ja .sort_shares
+    mov ecx, [esi + 8]                  ; actual_count
+    shl ecx, 1
+    add esi, 12
+    mov eax, edx
+    sub eax, esi
+    cmp ecx, eax
+    jbe .rm_cl
+    mov ecx, eax
+.rm_cl:
+    push edi
+    push edx
+    add edi, 48
+    mov edx, 39
+    call smb_u16_to_ascii
+    pop edx
+    pop edi
+    add ecx, 3
+    and ecx, ~3
+    add esi, ecx
+
+.sh_next:
+    mov [smb_enum_str], esi
+    add dword [smb_enum_arr], 12
+    inc dword [smb_share_count]
+    inc dword [smb_enum_i]
+    jmp .sh_loop
+
+.sort_shares:
+    ; Stable bubble sort: regular DISK shares (type == 0) float to top
+    mov eax, [smb_share_count]
+    cmp eax, 2
+    jb .enum_done
+    mov dword [smb_enum_i], 0
+.so_outer:
+    mov eax, [smb_enum_i]
+    inc eax
+    cmp eax, [smb_share_count]
+    jae .enum_done
+    xor ecx, ecx
+    mov ebx, [smb_share_count]
+    dec ebx
+    sub ebx, [smb_enum_i]
+.so_inner:
+    cmp ecx, ebx
+    jae .so_onx
+    imul esi, ecx, SMB_SHARE_ENT_SZ
+    add esi, SMB_SHARE_TABLE
+    lea edi, [esi + SMB_SHARE_ENT_SZ]
+    cmp dword [esi + 88], 0             ; left is already DISK?
+    je .so_inx
+    cmp dword [edi + 88], 0             ; right is DISK?
+    jne .so_inx
+    ; Swap 96 bytes (24 dwords)
+    push ecx
+    mov ecx, SMB_SHARE_ENT_SZ / 4
+.so_sw:
+    mov eax, [esi]
+    mov edx, [edi]
+    mov [esi], edx
+    mov [edi], eax
+    add esi, 4
+    add edi, 4
+    loop .so_sw
+    pop ecx
+.so_inx:
+    inc ecx
+    jmp .so_inner
+.so_onx:
+    inc dword [smb_enum_i]
+    jmp .so_outer
+
+.enum_done:
+    call smb_close_fid
+    call smb_close_session_only
+    mov byte [smb_connected], 0
+    mov dword [smb_status_ptr], str_smb_st_shok
+    popad
+    stc
+    ret
+
+.no_host:  mov dword [smb_status_ptr], str_smb_st_nohost
+           jmp .fail
+.tree_err: mov dword [smb_status_ptr], str_smb_st_ipc
+           call smb_close_session_only
+           jmp .fail
+.pipe_err: mov dword [smb_status_ptr], str_smb_st_pipe
+           call smb_close_session_only
+           jmp .fail
+.rpc_err:  call smb_close_fid
+           call smb_close_session_only
+           mov dword [smb_status_ptr], str_smb_st_rpc
+.fail:     mov byte [smb_connected], 0
+           popad
+           clc
+           ret
 
 ; ----------------------------------------------------------------------------
 ; smb_create_open: ESI = ASCII rel path, AL = is_dir(0|1)
@@ -1623,3 +2674,59 @@ str_smb_st_tcp:     db "SMB2: TCP connect failed", 0
 str_smb_st_neg:     db "SMB2: Negotiate failed", 0
 str_smb_st_auth:    db "SMB2: Auth failed", 0
 str_smb_st_tree:    db "SMB2: Share connect failed", 0
+str_smb_st_noip:    db "SMB2: No LAN link / IP", 0
+str_smb_st_scan:    db "SMB2: Scanning LAN...", 0
+str_smb_st_scok:    db "SMB2: Scan done! Click host.", 0
+str_smb_st_sc0:     db "SMB2: No SMB servers found.", 0
+str_smb_st_nohost:  db "SMB2: Enter or scan a Host", 0
+str_smb_st_enum:    db "SMB2: Enumerating shares...", 0
+str_smb_st_ipc:     db "SMB2: IPC$ connect failed", 0
+str_smb_st_pipe:    db "SMB2: srvsvc pipe failed", 0
+str_smb_st_rpc:     db "SMB2: SRVSVC RPC failed", 0
+str_smb_st_shok:    db "SMB2: Shares ready! Click one.", 0
+str_smb_ipc:        db "IPC$", 0
+str_smb_srvsvc:     db "srvsvc", 0
+
+; 72-byte DCE/RPC Bind PDU for SRVSVC 4b324fc8-1670-01d3-1278-5a47bf6ee188 v3.0
+rpc_bind_srvsvc:
+    db 5, 0, 11, 0x03, 0x10, 0, 0, 0
+    dw 72, 0
+    dd 1
+    dw 4280, 4280
+    dd 0
+    db 1, 0, 0, 0
+    dw 0
+    db 1, 0
+    dd 0x4B324FC8
+    dw 0x1670, 0x01D3
+    db 0x12, 0x78, 0x5A, 0x47, 0xBF, 0x6E, 0xE1, 0x88
+    dd 3
+    dd 0x8A885D04
+    dw 0x1CEB, 0x11C9
+    db 0x9F, 0xE8, 0x08, 0x00, 0x2B, 0x10, 0x48, 0x60
+    dd 2
+
+smb_ui_view:        db 0
+smb_pend_tries:     dd 0
+smb_host_count:     dd 0
+smb_host_scroll:    dd 0
+smb_host_sel:       dd 0
+smb_share_count:    dd 0
+smb_share_scroll:   dd 0
+smb_share_sel:      dd 0
+smb_cand_count:     dd 0
+smb_scan_req_port:  dw 0
+smb_scan_alt_port:  dw 0
+smb_scan_pfx:       dd 0
+smb_scan_h:         dd 0
+smb_scan_batch:     dd 0
+smb_scan_idx:       dd 0
+smb_nl_ent:         dd 0
+smb_nl_ip:          dd 0
+smb_rpc_chars:      dd 0
+smb_enum_n:         dd 0
+smb_enum_i:         dd 0
+smb_enum_arr:       dd 0
+smb_enum_str:       dd 0
+smb_enum_end:       dd 0
+smb_srv_name:       times 32 db 0
