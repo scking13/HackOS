@@ -216,6 +216,269 @@ gfx_draw_string:
     ret
 
 ; ----------------------------------------------------------------------------
+; Viewport Clipping & Styled Typography / ARGB Image Blitter (v0.9)
+; ----------------------------------------------------------------------------
+GFX_ST_BOLD     equ 1
+GFX_ST_ITALIC   equ 2
+GFX_ST_2X       equ 4
+GFX_ST_CLIP     equ 8
+
+; gfx_set_clip: EAX=x1, EBX=y1, ECX=x2, EDX=y2
+gfx_set_clip:
+    mov [gfx_clip_x1], eax
+    mov [gfx_clip_y1], ebx
+    mov [gfx_clip_x2], ecx
+    mov [gfx_clip_y2], edx
+    ret
+
+; gfx_draw_char_styled: EAX=x, EBX=y, CL=char, ESI=fg, EDX=style_flags
+gfx_draw_char_styled:
+    pushad
+    mov [st_cx], eax
+    mov [st_cy], ebx
+    mov [st_fg], esi
+    mov [st_flags], edx
+    movzx eax, cl
+    shl eax, 4
+    add eax, [font_addr]
+    mov [st_glyph], eax
+
+    ; Active clip bounds
+    xor eax, eax
+    xor ebx, ebx
+    mov ecx, [screen_w]
+    mov edx, [screen_h]
+    test dword [st_flags], GFX_ST_CLIP
+    jz .clip_ok
+    cmp eax, [gfx_clip_x1]
+    jge .cx1
+    mov eax, [gfx_clip_x1]
+.cx1:
+    cmp ebx, [gfx_clip_y1]
+    jge .cy1
+    mov ebx, [gfx_clip_y1]
+.cy1:
+    cmp ecx, [gfx_clip_x2]
+    jle .cx2
+    mov ecx, [gfx_clip_x2]
+.cx2:
+    cmp edx, [gfx_clip_y2]
+    jle .clip_ok
+    mov edx, [gfx_clip_y2]
+.clip_ok:
+    mov [st_c_x1], eax
+    mov [st_c_y1], ebx
+    mov [st_c_x2], ecx
+    mov [st_c_y2], edx
+
+    ; Scale factor: 1 (8x16) or 2 (16x32)
+    mov dword [st_scale], 1
+    test dword [st_flags], GFX_ST_2X
+    jz .sc_ok
+    mov dword [st_scale], 2
+.sc_ok:
+    xor ebp, ebp                        ; glyph row 0..15
+.row_l:
+    mov esi, [st_glyph]
+    movzx eax, byte [esi + ebp]
+    test al, al
+    jz .next_r
+    mov [st_bits], al
+
+    ; Italic shear offset
+    xor eax, eax
+    test dword [st_flags], GFX_ST_ITALIC
+    jz .it_ok
+    cmp ebp, 5
+    jae .it_m
+    mov eax, 2
+    jmp .it_ok
+.it_m:
+    cmp ebp, 11
+    jae .it_ok
+    mov eax, 1
+.it_ok:
+    mov [st_shear], eax
+
+    xor ecx, ecx                        ; glyph col 0..7
+.col_l:
+    test byte [st_bits], 0x80
+    jz .next_c
+
+    ; Pixel coords: px = st_cx + (col * scale) + shear, py = st_cy + (row * scale)
+    mov eax, ecx
+    mov ebx, ebp
+    cmp dword [st_scale], 2
+    jne .s1_p
+    shl eax, 1
+    shl ebx, 1
+.s1_p:
+    add eax, [st_cx]
+    add eax, [st_shear]
+    add ebx, [st_cy]
+
+    ; Plot (scale x scale) plus +1px right if BOLD
+    mov esi, [st_scale]
+    test dword [st_flags], GFX_ST_BOLD
+    jz .plot_sz
+    inc esi                             ; bold adds 1px horizontal weight
+.plot_sz:
+    push ecx
+    push eax
+    push ebx
+    mov ecx, esi                        ; width
+    mov edx, [st_scale]                 ; height
+    call gfx_plot_clipped_box
+    pop ebx
+    pop eax
+    pop ecx
+
+.next_c:
+    shl byte [st_bits], 1
+    inc ecx
+    cmp ecx, 8
+    jb .col_l
+.next_r:
+    inc ebp
+    cmp ebp, 16
+    jb .row_l
+    popad
+    ret
+
+; Internal: EAX=x, EBX=y, ECX=w, EDX=h, uses [st_fg] and [st_c_x1..y2]
+gfx_plot_clipped_box:
+    pushad
+    add ecx, eax
+    add edx, ebx
+    cmp eax, [st_c_x1]
+    jge .a
+    mov eax, [st_c_x1]
+.a:
+    cmp ebx, [st_c_y1]
+    jge .b
+    mov ebx, [st_c_y1]
+.b:
+    cmp ecx, [st_c_x2]
+    jle .c
+    mov ecx, [st_c_x2]
+.c:
+    cmp edx, [st_c_y2]
+    jle .d
+    mov edx, [st_c_y2]
+.d:
+    sub ecx, eax
+    jle .done
+    sub edx, ebx
+    jle .done
+    mov edi, ebx
+    imul edi, [bb_pitch]
+    lea edi, [edi + eax*4 + BACKBUF_ADDR]
+    mov eax, [st_fg]
+    mov esi, [bb_pitch]
+.ry:
+    push edi
+    push ecx
+    rep stosd
+    pop ecx
+    pop edi
+    add edi, esi
+    dec edx
+    jnz .ry
+.done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; gfx_blit_argb_clipped: draws 32bpp ARGB image (0xFF000000 = transparent)
+; Input: EAX=dst_x, EBX=dst_y, ECX=w, EDX=h, ESI=src_argb_ptr
+; Clips strictly against [gfx_clip_x1..x2, gfx_clip_y1..y2] and screen bounds
+; ----------------------------------------------------------------------------
+gfx_blit_argb_clipped:
+    pushad
+    mov [bl_src], esi
+    mov [bl_w], ecx
+    mov [bl_stride], ecx
+    shl dword [bl_stride], 2
+
+    ; Effective clip rect
+    mov edi, [gfx_clip_x1]
+    test edi, edi
+    jge .cx1_ok
+    xor edi, edi
+.cx1_ok:
+    mov [bl_cx1], edi
+    mov edi, [gfx_clip_y1]
+    test edi, edi
+    jge .cy1_ok
+    xor edi, edi
+.cy1_ok:
+    mov [bl_cy1], edi
+    mov edi, [gfx_clip_x2]
+    cmp edi, [screen_w]
+    jle .cx2_ok
+    mov edi, [screen_w]
+.cx2_ok:
+    mov [bl_cx2], edi
+    mov edi, [gfx_clip_y2]
+    cmp edi, [screen_h]
+    jle .cy2_ok
+    mov edi, [screen_h]
+.cy2_ok:
+    mov [bl_cy2], edi
+
+    ; Row loop y = 0..h-1
+    mov ebp, edx                        ; remaining rows
+    xor edx, edx                        ; row index
+.ry:
+    test ebp, ebp
+    jz .done
+    mov edi, ebx
+    add edi, edx                        ; screen_y
+    cmp edi, [bl_cy1]
+    jl .next_r
+    cmp edi, [bl_cy2]
+    jge .done
+
+    ; Compute dst row ptr and src row ptr
+    imul edi, [bb_pitch]
+    add edi, BACKBUF_ADDR
+    push eax
+    push edx
+    imul edx, [bl_stride]
+    mov esi, [bl_src]
+    add esi, edx
+    xor ecx, ecx                        ; col index
+.rx:
+    cmp ecx, [bl_w]
+    jae .row_end
+    mov edx, eax
+    add edx, ecx                        ; screen_x
+    cmp edx, [bl_cx1]
+    jl .next_c
+    cmp edx, [bl_cx2]
+    jge .row_end
+    push eax
+    mov eax, [esi + ecx*4]
+    cmp eax, 0xFF000000                 ; transparent sentinel
+    je .skip_px
+    mov [edi + edx*4], eax
+.skip_px:
+    pop eax
+.next_c:
+    inc ecx
+    jmp .rx
+.row_end:
+    pop edx
+    pop eax
+.next_r:
+    inc edx
+    dec ebp
+    jmp .ry
+.done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
 ; gfx_present_rect: blit arbitrary 32-bit ARGB source rect to fb_addr
 ; Input: EAX=dst_x, EBX=dst_y, ECX=w, EDX=h, ESI=src_ptr, EDI=src_stride
 ; ----------------------------------------------------------------------------
@@ -677,6 +940,30 @@ pr_src:     dd 0
 pr_stride:  dd 0
 pr_w:       dd 0
 pr_h:       dd 0
+
+gfx_clip_x1: dd 0
+gfx_clip_y1: dd 0
+gfx_clip_x2: dd 1024
+gfx_clip_y2: dd 768
+st_cx:       dd 0
+st_cy:       dd 0
+st_fg:       dd 0
+st_flags:    dd 0
+st_glyph:    dd 0
+st_scale:    dd 1
+st_shear:    dd 0
+st_bits:     db 0
+st_c_x1:     dd 0
+st_c_y1:     dd 0
+st_c_x2:     dd 1024
+st_c_y2:     dd 768
+bl_src:      dd 0
+bl_w:        dd 0
+bl_stride:   dd 0
+bl_cx1:      dd 0
+bl_cy1:      dd 0
+bl_cx2:      dd 1024
+bl_cy2:      dd 768
 
 hex_chars:  db "0123456789ABCDEF"
 

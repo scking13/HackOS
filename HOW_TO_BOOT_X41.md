@@ -19,6 +19,9 @@ HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% stan
 - **v0.7 — Pure-Assembly TLS 1.3 + Rich Browser:**
   - Verified live `https://example.com` (`HTTP/1.1 200 OK`, `[TLS1.3]`) and all 6 RFC/NIST crypto self-tests (`SHA-256`, `HMAC-SHA256`, `AES-128-GCM`, `X25519`).
   - Terminal `tls [host]` checks crypto self-test and probes live port-443 TLS 1.3 handshakes.
+- **v0.9 — Rich "Crunchy" Cyber Browser (`680×500`):**
+  - **Pure-Assembly Inline Image Decoders:** Native **GIF87a/89a** (LZW, transparency, interlacing — renders live `http://frogfind.com/img/frogfind.gif`!), **BMP** (8/24/32-bit), and **PNG** (8-bit color types 0/2/3/4/6, all 5 filters, full RFC 1951 Inflate). Toggle with **`[Img]`/`[NoI]`**.
+  - **Styled Typography & Layout:** 2× crunchy `<h1>`/`<font size=6|7>`, faux-bold, sheared italic, underline, strikethrough, `<mark>`, `<small>`, `<font color>` (with dark-theme luminance lift!), `<center>` alignment, aligned multi-column `<table>`, `<blockquote>` neon accent bars, `<ol>`/`<ul>`, real `<input type="submit" value="...">` labels, word-boundary wrapping, UTF-8 transliteration, multi-line clickable links, and proportional clickable scrollbar.
 - **v0.8 — Cyberpunk Gemini AI + HDD Installer:**
   - Open **`[Gem]`** in the Top Deck (or the featured neon bar in **Program Manager**).
   - Click **`[Key]`** (or run `gemini key <AIza...>` in Terminal) to save your Gemini API key to HackFS `gemini.key`.

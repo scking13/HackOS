@@ -2115,8 +2115,8 @@ win_table:
     dd 44, 180, 520, 396
     db 0, 0, 0, 0
     dd str_title_term, 0, 0
-    ; 6: Cyber Browser
-    dd 376, 86, 620, 450
+    ; 6: Cyber Browser (v0.9 Rich Crunchy)
+    dd 290, 56, 680, 500
     db 0, 0, 0, 0
     dd str_title_web, 0, 0
     ; 7: File Manager
@@ -2145,7 +2145,7 @@ str_title_web:    db "Cyber Browser", 0
 str_title_files:  db "File Manager", 0
 str_title_gemini: db "GEMINI // NEURAL LINK", 0
 str_menubar:      db "File  Options  Window  Help", 0
-str_corner_badge: db "HackOS v0.8 // X41T", 0
+str_corner_badge: db "HackOS v0.9 // X41T", 0
 
 str_dk_pm:        db "Prog", 0
 str_dk_cal:       db "Cal", 0

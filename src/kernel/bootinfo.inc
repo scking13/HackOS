@@ -43,6 +43,10 @@
 ;   0x00840000 - 0x0087FFFF  (256 KB) Decoded HTML body / edit buffer
 ;   0x00880000 - 0x0089FFFF  (128 KB) Gemini AI chat transcript & JSON buffer
 ;   0x00900000 - 0x0093FFFF  (256 KB) Pristine kernel snapshot for HDD installer
+;   0x00980000 - 0x009BFFFF  (256 KB) Raw HTTP/HTTPS inline image download buffer
+;   0x009C0000 - 0x009FFFFF  (256 KB) De-chunked inline image file buffer
+;   0x00A00000 - 0x00A3FFFF  (256 KB) GIF LZW / PNG inflate & scanline workspace
+;   0x00A40000 - 0x00C3FFFF  (2 MB)   8-slot decoded ARGB image cache (8 x 256 KB)
 ; ============================================================================
 
 FONT_ADDR       equ 0x00005000
@@ -86,6 +90,11 @@ HTML_BUF_ADDR   equ 0x00800000
 HTML_BODY_BUF   equ 0x00840000
 GEMINI_BUF_ADDR equ 0x00880000
 KERNEL_CLEAN_COPY equ 0x00900000
+
+IMG_RAW_BUF     equ 0x00980000
+IMG_BODY_BUF    equ 0x009C0000
+IMG_WORK_BUF    equ 0x00A00000
+IMG_CACHE_PIXELS equ 0x00A40000
 
 ; BootInfo field offsets (all dwords, 32-bit)
 BI_FB_ADDR      equ 0x00    ; physical linear framebuffer pointer

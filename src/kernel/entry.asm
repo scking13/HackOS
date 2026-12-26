@@ -32,6 +32,7 @@ kernel_entry:
     call ps2_init
     call wacom_init
     call detect_cpu
+    call img_selftest
     call term_init
     call web_init
     call files_init
@@ -127,6 +128,7 @@ main_loop:
 %include "src/kernel/app_cal.asm"
 %include "src/kernel/app_diag.asm"
 %include "src/kernel/app_term.asm"
+%include "src/kernel/img.asm"
 %include "src/kernel/app_web.asm"
 %include "src/kernel/ata.asm"
 %include "src/kernel/fs.asm"

@@ -1372,11 +1372,25 @@ http_decode_chunked:
 ; ----------------------------------------------------------------------------
 net_http_request:
     pushad
+    cmp dword [http_raw_dst], 0
+    jne .rd_ok
+    mov dword [http_raw_dst], HTML_BUF_ADDR
+.rd_ok:
+    cmp dword [http_body_dst], 0
+    jne .bd_ok
+    mov dword [http_body_dst], HTML_BODY_BUF
+.bd_ok:
     mov dword [html_raw_len], 0
+    mov dword [http_last_body_len], 0
+    mov eax, [http_raw_dst]
+    mov byte [eax], 0
+    mov eax, [http_body_dst]
+    mov byte [eax], 0
+    cmp eax, HTML_BODY_BUF
+    jne .skip_rst_html
     mov dword [html_body_len], 0
     mov dword [html_body_ptr], HTML_BODY_BUF
-    mov byte [HTML_BUF_ADDR], 0
-    mov byte [HTML_BODY_BUF], 0
+.skip_rst_html:
     mov byte [http_status_str], 0
     mov dword [http_status_code], 0
     mov dword [http_is_chunked], 0
@@ -1482,7 +1496,8 @@ net_http_request:
     jbe .rc_sz
     mov ecx, 16384
 .rc_sz:
-    lea edi, [HTML_BUF_ADDR + eax]
+    mov edi, [http_raw_dst]
+    add edi, eax
     cmp byte [http_req_use_tls], 1
     jne .rx_plain
     call tls_recv
@@ -1513,10 +1528,11 @@ net_http_request:
     mov ecx, [html_raw_len]
     test ecx, ecx
     jz .err_empty
-    mov byte [HTML_BUF_ADDR + ecx], 0
+    mov eax, [http_raw_dst]
+    mov byte [eax + ecx], 0
 
     ; Extract status line (max 40 chars) & numeric status code
-    mov esi, HTML_BUF_ADDR
+    mov esi, [http_raw_dst]
     mov edi, http_status_str
     mov ebx, 40
 .st_cp:
@@ -1560,7 +1576,7 @@ net_http_request:
 .sc_done:
 
     ; Scan headers for end (\r\n\r\n or \n\n) and "Transfer-Encoding: chunked"
-    mov esi, HTML_BUF_ADDR
+    mov esi, [http_raw_dst]
 .find_b:
     cmp byte [esi], 0
     je .no_sep
@@ -1582,13 +1598,16 @@ net_http_request:
     inc esi
     jmp .find_b
 .no_sep:
-    mov esi, HTML_BUF_ADDR
+    mov esi, [http_raw_dst]
 .got_b:
     cmp dword [http_is_chunked], 1
     jne .copy_plain_body
-    mov edi, HTML_BODY_BUF
+    mov edi, [http_body_dst]
     mov ecx, 260000
     call http_decode_chunked
+    mov [http_last_body_len], eax
+    cmp dword [http_body_dst], HTML_BODY_BUF
+    jne .ok_ret
     mov [html_body_len], eax
     mov dword [html_body_ptr], HTML_BODY_BUF
     jmp .ok_ret
@@ -1596,27 +1615,36 @@ net_http_request:
 .copy_plain_body:
     mov eax, [html_raw_len]
     mov edx, esi
-    sub edx, HTML_BUF_ADDR
+    sub edx, [http_raw_dst]
     sub eax, edx
     jb .empty_b
     cmp eax, 260000
     jbe .cp_ok
     mov eax, 260000
 .cp_ok:
-    mov [html_body_len], eax
-    mov edi, HTML_BODY_BUF
+    mov [http_last_body_len], eax
+    mov edi, [http_body_dst]
     mov ecx, eax
     rep movsb
     mov byte [edi], 0
+    cmp dword [http_body_dst], HTML_BODY_BUF
+    jne .ok_ret
+    mov [html_body_len], eax
     mov dword [html_body_ptr], HTML_BODY_BUF
     jmp .ok_ret
 .empty_b:
+    mov dword [http_last_body_len], 0
+    mov eax, [http_body_dst]
+    mov byte [eax], 0
+    cmp dword [http_body_dst], HTML_BODY_BUF
+    jne .ok_ret
     mov dword [html_body_len], 0
-    mov byte [HTML_BODY_BUF], 0
     mov dword [html_body_ptr], HTML_BODY_BUF
 .ok_ret:
+    mov dword [http_raw_dst], HTML_BUF_ADDR
+    mov dword [http_body_dst], HTML_BODY_BUF
     popad
-    mov ecx, [html_body_len]
+    mov ecx, [http_last_body_len]
     stc
     ret
 
@@ -1636,6 +1664,8 @@ net_http_request:
 .err_empty:
     mov esi, str_err_empty
 .err_set:
+    mov dword [http_raw_dst], HTML_BUF_ADDR
+    mov dword [http_body_dst], HTML_BODY_BUF
     mov edi, http_status_str
     call copy_z_adv
     mov byte [edi], 0
@@ -2458,6 +2488,9 @@ http_req_body_len:  dd 0
 http_req_timeout:   dd 600
 http_status_code:   dd 0
 http_is_chunked:    dd 0
+http_raw_dst:       dd HTML_BUF_ADDR
+http_body_dst:      dd HTML_BODY_BUF
+http_last_body_len: dd 0
 
 str_alias_local:    db "localhost", 0
 str_alias_gw:       db "gateway", 0
