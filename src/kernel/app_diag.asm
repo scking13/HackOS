@@ -354,6 +354,11 @@ draw_diag_tab:
     call gfx_fill_rect
     mov esi, [thm_accent]
     call gfx_rect_outline
+    push edx
+    mov edx, 2
+    mov esi, [thm_accent]
+    call gfx_fill_rect
+    pop edx
     mov edi, [thm_accent]
     jmp .txt
 .inactive:
@@ -363,7 +368,7 @@ draw_diag_tab:
     xor edi, edi
     call gfx_bevel_rect
     pop edi
-    mov edi, COL_BLACK
+    mov edi, [thm_btn_fg]
 .txt:
     pop esi
     add eax, 10
@@ -386,7 +391,7 @@ diag_draw_btn:
     pop esi
     add eax, 8
     add ebx, 4
-    mov edi, COL_BLACK
+    mov edi, [thm_btn_fg]
     call gfx_draw_string
     popad
     ret
@@ -437,6 +442,7 @@ draw_diag_overview:
     call fmt_dec
     pop eax
     mov esi, num_buf
+    mov esi, num_buf
     mov edi, [thm_panel_fg]
     call gfx_draw_string
     push eax
@@ -452,6 +458,7 @@ draw_diag_overview:
     call fmt_dec
     pop eax
     mov esi, num_buf
+    mov edi, [thm_panel_fg]
     call gfx_draw_string
     push eax
     call str_len
@@ -466,6 +473,7 @@ draw_diag_overview:
     call fmt_dec
     pop eax
     mov esi, num_buf
+    mov edi, [thm_panel_fg]
     call gfx_draw_string
     push eax
     call str_len
@@ -488,6 +496,7 @@ draw_diag_overview:
     call fmt_hex32
     pop eax
     mov esi, num_buf
+    mov edi, [thm_panel_fg]
     call gfx_draw_string
     add eax, 96
     mov esi, str_do_vbe
@@ -499,6 +508,7 @@ draw_diag_overview:
     call fmt_hex16
     pop eax
     mov esi, num_buf
+    mov edi, [thm_panel_fg]
     call gfx_draw_string
     pop eax
 
@@ -530,6 +540,7 @@ draw_diag_overview:
     call fmt_dec
     pop eax
     mov esi, num_buf
+    mov edi, [thm_panel_fg]
     call gfx_draw_string
     push eax
     call str_len
@@ -547,6 +558,7 @@ draw_diag_overview:
     call fmt_dec
     pop eax
     mov esi, num_buf
+    mov edi, [thm_panel_fg]
     call gfx_draw_string
     pop eax
 
@@ -567,6 +579,7 @@ draw_diag_overview:
     call fmt_dec
     pop eax
     mov esi, num_buf
+    mov edi, [thm_panel_fg]
     call gfx_draw_string
     add eax, 64
     mov esi, str_do_kbd
@@ -578,6 +591,7 @@ draw_diag_overview:
     call fmt_dec
     pop eax
     mov esi, num_buf
+    mov edi, [thm_panel_fg]
     call gfx_draw_string
     pop eax
 
@@ -593,6 +607,7 @@ draw_diag_overview:
     call fmt_dec
     pop eax
     mov esi, num_buf
+    mov edi, [thm_panel_fg]
     call gfx_draw_string
     add eax, 64
     mov esi, str_do_pen
@@ -604,6 +619,7 @@ draw_diag_overview:
     call fmt_dec
     pop eax
     mov esi, num_buf
+    mov edi, [thm_panel_fg]
     call gfx_draw_string
     pop eax
 

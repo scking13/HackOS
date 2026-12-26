@@ -1,19 +1,58 @@
 ; ============================================================================
-; HackOS Kernel - Extensible Terminal App (v0.3)
+; HackOS Kernel - Upgraded Terminal & SSH/SFTP/SCP Shell (v0.11)
 ; ============================================================================
-; Scrollback at TERM_BUF_ADDR: 32 lines x 64 bytes
-;   byte 0:    color index (0=white, 1=cyan, 2=green, 3=amber, 4=red)
-;   bytes 1..63: NUL-terminated text
-; Extensible commands live in term_cmd_table: { name_ptr, handler_ptr, help_ptr }
+; Scrollback at TERM_BUF_ADDR: 256 lines x 128 bytes (32 KB)
+;   byte 0:      color index (0=wht,1=cyn,2=grn,3=amb,4=red,5=mag,6=blu,7=gry)
+;   bytes 1..127: NUL-terminated text
+; History at TERM_HIST_ADDR: 16 entries x 128 bytes (2 KB)
+; Output redirection buffer at TERM_REDIR_BUF (32 KB)
 ; ============================================================================
 
-TERM_MAX_LINES  equ 32
-TERM_LINE_SZ    equ 64
-TERM_VISIBLE    equ 17
-TERM_IN_MAX     equ 52
+TERM_MAX_LINES      equ 256
+TERM_LINE_SZ        equ 128
+TERM_IN_MAX         equ 120
+TERM_HIST_MAX       equ 16
+TERM_HIST_SZ        equ 128
+TERM_STATUS_H       equ 22
+TERM_REDIR_CAP      equ 32700
+
+; Pending SSH password action codes
+TERM_PW_NONE        equ 0
+TERM_PW_SSH_SHELL   equ 1
+TERM_PW_SSH_EXEC    equ 2
+TERM_PW_SCP_PUT     equ 3
+TERM_PW_SCP_GET     equ 4
+TERM_PW_SFTP_LS     equ 5
+TERM_PW_SFTP_GET    equ 6
+TERM_PW_SFTP_PUT    equ 7
+TERM_PW_SFTP_RM     equ 8
 
 term_init:
     pushad
+    mov dword [term_cols], 74
+    mov dword [term_rows], 19
+    mov byte [term_cur_attr], 0
+    mov dword [term_cur_len], 0
+    mov dword [term_cur_col], 0
+    mov byte [term_esc_state], 0
+    mov dword [term_scroll_off], 0
+    mov byte [term_in_buf], 0
+    mov dword [term_in_len], 0
+    mov dword [term_in_cur], 0
+    mov byte [term_last_cmd], 0
+    mov dword [term_hist_cnt], 0
+    mov dword [term_hist_pos], 0
+    mov byte [term_pw_mode], 0
+    mov byte [term_pw_action], 0
+    mov byte [term_redir_active], 0
+    mov dword [term_redir_len], 0
+    mov byte [term_redir_append], 0
+
+    mov edi, TERM_HIST_ADDR
+    xor eax, eax
+    mov ecx, (TERM_HIST_MAX * TERM_HIST_SZ) / 4
+    rep stosd
+
     call term_clear
     mov esi, str_tm_ban1
     mov al, 1
@@ -24,9 +63,6 @@ term_init:
     mov esi, str_tm_ban3
     mov al, 0
     call term_print
-    mov byte [term_in_buf], 0
-    mov dword [term_in_len], 0
-    mov byte [term_last_cmd], 0
     popad
     ret
 
@@ -37,12 +73,81 @@ term_clear:
     mov ecx, (TERM_MAX_LINES * TERM_LINE_SZ) / 4
     rep stosd
     mov dword [term_line_cnt], 0
+    mov dword [term_scroll_off], 0
+    mov dword [term_cur_len], 0
+    mov dword [term_cur_col], 0
+    mov byte [term_cur_line], 0
     popad
     ret
 
-; Append line ESI with color AL (0..4) to scrollback
+term_set_attr:
+    and al, 7
+    mov [term_cur_attr], al
+    ret
+
+term_scroll_up:
+    pushad
+    mov eax, [term_line_cnt]
+    mov ebx, [term_rows]
+    sub eax, ebx
+    jle .done
+    mov ecx, [term_scroll_off]
+    add ecx, 5
+    cmp ecx, eax
+    jbe .ok
+    mov ecx, eax
+.ok:
+    mov [term_scroll_off], ecx
+    mov byte [gui_full_dirty], 1
+.done:
+    popad
+    ret
+
+term_scroll_dn:
+    pushad
+    mov ecx, [term_scroll_off]
+    cmp ecx, 5
+    jbe .zero
+    sub ecx, 5
+    mov [term_scroll_off], ecx
+    jmp .d
+.zero:
+    mov dword [term_scroll_off], 0
+.d:
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+
+; Append line ESI with color AL (0..7) to scrollback (and redir buffer if active)
 term_print:
     pushad
+    ; If redirection active, append line + LF to TERM_REDIR_BUF
+    cmp byte [term_redir_active], 1
+    jne .no_redir
+    push esi
+    push eax
+    mov edx, [term_redir_len]
+    lea edi, [TERM_REDIR_BUF + edx]
+.rd_cp:
+    lodsb
+    test al, al
+    jz .rd_nl
+    cmp edx, TERM_REDIR_CAP
+    jae .rd_end
+    mov [edi], al
+    inc edi
+    inc edx
+    jmp .rd_cp
+.rd_nl:
+    cmp edx, TERM_REDIR_CAP
+    jae .rd_end
+    mov byte [edi], 10
+    inc edx
+.rd_end:
+    mov [term_redir_len], edx
+    pop eax
+    pop esi
+.no_redir:
     mov ecx, [term_line_cnt]
     cmp ecx, TERM_MAX_LINES
     jb .write
@@ -62,6 +167,7 @@ term_print:
     mov edi, ecx
     imul edi, TERM_LINE_SZ
     add edi, TERM_BUF_ADDR
+    and al, 7
     mov [edi], al
     inc edi
     mov edx, TERM_LINE_SZ - 2
@@ -76,10 +182,269 @@ term_print:
 .end:
     mov byte [edi], 0
     inc dword [term_line_cnt]
+    mov dword [term_scroll_off], 0
     popad
     ret
 
-; Live repaint during blocking ping probes
+; Flush current partial streaming line (if non-empty) to scrollback
+term_flush_cur:
+    pushad
+    cmp dword [term_cur_len], 0
+    je .d
+    mov ecx, [term_cur_len]
+    mov byte [term_cur_line + ecx], 0
+    mov esi, term_cur_line
+    mov al, [term_cur_attr]
+    call term_print
+    mov dword [term_cur_len], 0
+    mov dword [term_cur_col], 0
+    mov byte [term_cur_line], 0
+.d:
+    popad
+    ret
+
+; ANSI/VT100 streaming character output (AL = byte)
+term_put_char:
+    pushad
+    mov bl, [term_esc_state]
+    cmp bl, 1
+    je .esc_after
+    cmp bl, 2
+    je .esc_csi
+    cmp bl, 3
+    je .esc_osc
+    cmp bl, 4
+    je .esc_osc_esc
+
+    ; Normal state
+    cmp al, 27                          ; ESC
+    je .start_esc
+    cmp al, 13                          ; CR -> reset col
+    je .do_cr
+    cmp al, 10                          ; LF -> flush line
+    je .do_lf
+    cmp al, 8                           ; BS
+    je .do_bs
+    cmp al, 9                           ; TAB
+    je .do_tab
+    cmp al, 7                           ; BEL
+    je .do_bel
+    cmp al, 32
+    jb .done
+    cmp al, 126
+    ja .done
+
+    ; Printable char at term_cur_col
+    mov ecx, [term_cur_col]
+    mov edx, [term_cols]
+    cmp edx, TERM_LINE_SZ - 2
+    jbe .cw_ok
+    mov edx, TERM_LINE_SZ - 2
+.cw_ok:
+    cmp ecx, edx
+    jb .store_ch
+    ; Wrap line
+    call term_flush_cur
+    xor ecx, ecx
+.store_ch:
+    mov [term_cur_line + ecx], al
+    inc ecx
+    mov [term_cur_col], ecx
+    cmp ecx, [term_cur_len]
+    jbe .nul_ch
+    mov [term_cur_len], ecx
+.nul_ch:
+    mov edx, [term_cur_len]
+    mov byte [term_cur_line + edx], 0
+    jmp .done
+
+.do_cr:
+    mov dword [term_cur_col], 0
+    jmp .done
+.do_lf:
+    mov ecx, [term_cur_len]
+    mov byte [term_cur_line + ecx], 0
+    mov esi, term_cur_line
+    mov al, [term_cur_attr]
+    call term_print
+    mov dword [term_cur_len], 0
+    mov dword [term_cur_col], 0
+    mov byte [term_cur_line], 0
+    jmp .done
+.do_bs:
+    cmp dword [term_cur_col], 0
+    je .done
+    dec dword [term_cur_col]
+    jmp .done
+.do_tab:
+    mov eax, [term_cur_col]
+    add eax, 8
+    and eax, ~7
+    mov edx, [term_cols]
+    cmp eax, edx
+    jbe .tb_ok
+    mov eax, edx
+.tb_ok:
+    mov ecx, [term_cur_col]
+.tb_l:
+    cmp ecx, eax
+    jae .tb_d
+    mov byte [term_cur_line + ecx], ' '
+    inc ecx
+    cmp ecx, [term_cur_len]
+    jbe .tb_l
+    mov [term_cur_len], ecx
+    jmp .tb_l
+.tb_d:
+    mov [term_cur_col], eax
+    mov edx, [term_cur_len]
+    mov byte [term_cur_line + edx], 0
+    jmp .done
+.do_bel:
+    mov esi, melody_beep
+    call sound_play_melody
+    jmp .done
+
+.start_esc:
+    mov byte [term_esc_state], 1
+    jmp .done
+.esc_after:
+    cmp al, '['
+    jne .ea_osc
+    mov byte [term_esc_state], 2
+    mov dword [term_csi_len], 0
+    mov byte [term_csi_buf], 0
+    jmp .done
+.ea_osc:
+    cmp al, ']'
+    jne .ea_rst
+    mov byte [term_esc_state], 3
+    jmp .done
+.ea_rst:
+    mov byte [term_esc_state], 0
+    jmp .done
+
+.esc_osc:
+    cmp al, 7                           ; BEL ends OSC
+    je .ea_rst
+    cmp al, 27
+    jne .done
+    mov byte [term_esc_state], 4
+    jmp .done
+.esc_osc_esc:
+    mov byte [term_esc_state], 0
+    jmp .done
+
+.esc_csi:
+    ; Final byte in 0x40..0x7E
+    cmp al, 0x40
+    jb .csi_acc
+    cmp al, 0x7E
+    ja .csi_acc
+    mov byte [term_esc_state], 0
+    mov ecx, [term_csi_len]
+    mov byte [term_csi_buf + ecx], 0
+    cmp al, 'm'
+    je .csi_sgr
+    cmp al, 'J'
+    je .csi_ed
+    cmp al, 'K'
+    je .csi_el
+    cmp al, 'H'
+    je .csi_home
+    cmp al, 'C'
+    je .csi_right
+    cmp al, 'D'
+    je .csi_left
+    jmp .done
+.csi_acc:
+    mov ecx, [term_csi_len]
+    cmp ecx, 30
+    jae .done
+    mov [term_csi_buf + ecx], al
+    inc ecx
+    mov [term_csi_len], ecx
+    jmp .done
+
+.csi_ed:
+    cmp byte [term_csi_buf], '2'
+    jne .done
+    call term_clear
+    jmp .done
+.csi_el:
+    mov ecx, [term_cur_col]
+    mov [term_cur_len], ecx
+    mov byte [term_cur_line + ecx], 0
+    jmp .done
+.csi_home:
+    mov dword [term_cur_col], 0
+    jmp .done
+.csi_right:
+    mov eax, [term_cur_col]
+    inc eax
+    cmp eax, [term_cols]
+    jae .done
+    mov [term_cur_col], eax
+    jmp .done
+.csi_left:
+    cmp dword [term_cur_col], 0
+    je .done
+    dec dword [term_cur_col]
+    jmp .done
+
+.csi_sgr:
+    ; Parse semicolon-separated SGR numeric params
+    mov esi, term_csi_buf
+    cmp byte [esi], 0
+    jne .sgr_l
+    mov byte [term_cur_attr], 0
+    jmp .done
+.sgr_l:
+    xor eax, eax
+    xor ebx, ebx
+.sgr_d:
+    mov cl, [esi]
+    cmp cl, '0'
+    jb .sgr_apply
+    cmp cl, '9'
+    ja .sgr_apply
+    imul eax, 10
+    sub cl, '0'
+    movzx ecx, cl
+    add eax, ecx
+    inc ebx
+    inc esi
+    jmp .sgr_d
+.sgr_apply:
+    cmp eax, 0
+    jne .sg1
+    mov byte [term_cur_attr], 0
+    jmp .sg_nx
+.sg1:
+    cmp eax, 30
+    jb .sg_nx
+    cmp eax, 37
+    jbe .sg_fg
+    cmp eax, 90
+    jb .sg_nx
+    cmp eax, 97
+    ja .sg_nx
+    sub eax, 60
+.sg_fg:
+    sub eax, 30
+    movzx eax, al
+    mov al, [term_ansi_map + eax]
+    mov [term_cur_attr], al
+.sg_nx:
+    cmp byte [esi], ';'
+    jne .done
+    inc esi
+    jmp .sgr_l
+.done:
+    popad
+    ret
+
+; Live repaint during blocking probes / transfers
 term_live_flush:
     pushad
     call gui_render_scene
@@ -87,55 +452,515 @@ term_live_flush:
     popad
     ret
 
-; Handle keyboard char in AL
+; ----------------------------------------------------------------------------
+; Command History Ring (16 x 128 bytes at TERM_HIST_ADDR)
+; ----------------------------------------------------------------------------
+term_hist_push:
+    pushad
+    cmp byte [esi], 0
+    je .done
+    mov ecx, [term_hist_cnt]
+    cmp ecx, TERM_HIST_MAX
+    jb .put
+    ; Shift older entries down
+    push esi
+    mov esi, TERM_HIST_ADDR + TERM_HIST_SZ
+    mov edi, TERM_HIST_ADDR
+    mov ecx, ((TERM_HIST_MAX - 1) * TERM_HIST_SZ) / 4
+    rep movsd
+    pop esi
+    mov ecx, TERM_HIST_MAX - 1
+    mov [term_hist_cnt], ecx
+.put:
+    imul edi, ecx, TERM_HIST_SZ
+    add edi, TERM_HIST_ADDR
+    mov ecx, TERM_IN_MAX
+.cp:
+    lodsb
+    test al, al
+    jz .end
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .cp
+.end:
+    mov byte [edi], 0
+    inc dword [term_hist_cnt]
+    mov eax, [term_hist_cnt]
+    mov [term_hist_pos], eax
+.done:
+    popad
+    ret
+
+term_hist_load_cur:
+    pushad
+    mov eax, [term_hist_pos]
+    cmp eax, [term_hist_cnt]
+    jae .clr
+    imul esi, eax, TERM_HIST_SZ
+    add esi, TERM_HIST_ADDR
+    mov edi, term_in_buf
+    xor ecx, ecx
+.cp:
+    lodsb
+    mov [edi], al
+    inc edi
+    test al, al
+    jz .done
+    inc ecx
+    jmp .cp
+.clr:
+    mov byte [term_in_buf], 0
+    xor ecx, ecx
+.done:
+    mov [term_in_len], ecx
+    mov [term_in_cur], ecx
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; Tab Completion (word 1 = command name, later words = HackFS files / hosts)
+; ----------------------------------------------------------------------------
+term_tab_complete:
+    pushad
+    ; Locate start of current word (last space before term_in_cur)
+    mov eax, [term_in_len]
+    test eax, eax
+    jz .done
+    mov ebx, eax
+.fw:
+    test ebx, ebx
+    jz .word_start
+    cmp byte [term_in_buf + ebx - 1], ' '
+    je .word_start
+    dec ebx
+    jmp .fw
+.word_start:
+    lea esi, [term_in_buf + ebx]       ; prefix ptr
+    mov ecx, eax
+    sub ecx, ebx                        ; prefix len
+    test ecx, ecx
+    jz .done
+    mov [tc_pfx_ptr], esi
+    mov [tc_pfx_len], ecx
+    mov [tc_word_off], ebx
+
+    test ebx, ebx
+    jnz .match_files_or_hosts
+
+    ; Match command table names
+    mov edx, term_cmd_table
+.ct_l:
+    mov edi, [edx]
+    test edi, edi
+    jz .done
+    call tc_prefix_ci
+    jc .tc_apply
+    add edx, 12
+    jmp .ct_l
+
+.match_files_or_hosts:
+    ; Match HackFS directory entries first
+    cmp byte [fs_mounted], 1
+    jne .match_hosts
+    xor edx, edx
+.fs_l:
+    cmp edx, FS_MAX_FILES
+    jae .match_hosts
+    imul edi, edx, FS_ENTRY_SZ
+    add edi, FS_DIR_BUF
+    cmp byte [edi + FSE_FLAGS], 0
+    je .fs_nx
+    call tc_prefix_ci
+    jc .tc_apply
+.fs_nx:
+    inc edx
+    jmp .fs_l
+
+.match_hosts:
+    xor edx, edx
+.hs_l:
+    cmp edx, SSH_MAX_HOSTS
+    jae .done
+    imul edi, edx, SSH_HOST_ENTRY_SZ
+    add edi, SSH_HOSTS_BUF
+    cmp byte [edi], 1
+    jne .hs_nx
+    inc edi
+    call tc_prefix_ci
+    jc .tc_apply
+.hs_nx:
+    inc edx
+    jmp .hs_l
+
+.tc_apply:
+    ; Replace suffix from tc_word_off with matched EDI
+    mov ebx, [tc_word_off]
+    lea esi, [edi]
+    lea edi, [term_in_buf + ebx]
+.acp:
+    lodsb
+    test al, al
+    jz .ad
+    cmp ebx, TERM_IN_MAX - 1
+    jae .ad
+    mov [edi], al
+    inc edi
+    inc ebx
+    jmp .acp
+.ad:
+    mov byte [edi], 0
+    mov [term_in_len], ebx
+    mov [term_in_cur], ebx
+    mov byte [gui_full_dirty], 1
+.done:
+    popad
+    ret
+
+; Case-insensitive prefix match: [tc_pfx_ptr]/[tc_pfx_len] vs NUL-term EDI -> CF=1
+tc_prefix_ci:
+    push eax
+    push ebx
+    push ecx
+    push esi
+    push edi
+    mov esi, [tc_pfx_ptr]
+    mov ecx, [tc_pfx_len]
+.l:
+    test ecx, ecx
+    jz .yes
+    mov al, [esi]
+    mov bl, [edi]
+    test bl, bl
+    jz .no
+    cmp al, 'A'
+    jb .a1
+    cmp al, 'Z'
+    ja .a1
+    add al, 32
+.a1:
+    cmp bl, 'A'
+    jb .b1
+    cmp bl, 'Z'
+    ja .b1
+    add bl, 32
+.b1:
+    cmp al, bl
+    jne .no
+    inc esi
+    inc edi
+    dec ecx
+    jmp .l
+.yes:
+    pop edi
+    pop esi
+    pop ecx
+    pop ebx
+    pop eax
+    stc
+    ret
+.no:
+    pop edi
+    pop esi
+    pop ecx
+    pop ebx
+    pop eax
+    clc
+    ret
+
+; ----------------------------------------------------------------------------
+; Mouse Click Handler (Status Bar buttons & Scrollbar)
+; ----------------------------------------------------------------------------
+term_handle_click:
+    pushad
+    ; Check bottom status bar (y >= cli_h - TERM_STATUS_H)
+    mov ecx, [cli_h]
+    sub ecx, TERM_STATUS_H
+    cmp ebx, ecx
+    jl .chk_scrollbar
+
+    ; Button hitboxes relative to right edge of status bar:
+    ;   [Clr]  : [w-48 .. w-4)
+    ;   [Dn]   : [w-88 .. w-52)
+    ;   [Up]   : [w-128 .. w-92)
+    ;   [Disc] : [w-184 .. w-132) (only when SSH active)
+    mov edx, [cli_w]
+    sub edx, eax                        ; dist from right edge
+    cmp edx, 4
+    jb .done
+    cmp edx, 48
+    jbe .btn_clr
+    cmp edx, 52
+    jb .done
+    cmp edx, 88
+    jbe .btn_dn
+    cmp edx, 92
+    jb .done
+    cmp edx, 128
+    jbe .btn_up
+    cmp byte [ssh_tcp_open], 1
+    jne .done
+    cmp edx, 132
+    jb .done
+    cmp edx, 184
+    jbe .btn_disc
+    jmp .done
+
+.btn_clr:
+    call term_clear
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.btn_dn:
+    call term_scroll_dn
+    jmp .done
+.btn_up:
+    call term_scroll_up
+    jmp .done
+.btn_disc:
+    call ssh_disconnect
+    mov esi, str_ssh_closed
+    mov al, 3
+    call term_print
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.chk_scrollbar:
+    mov edx, [cli_w]
+    sub edx, 10
+    cmp eax, edx
+    jl .done
+    shr ecx, 1
+    cmp ebx, ecx
+    jl .btn_up
+    jmp .btn_dn
+.done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; Keyboard Input Handler (Password Mode, SSH Shell Mode, Local Line Editor)
+; ----------------------------------------------------------------------------
 term_handle_key:
     pushad
+    ; 1. If live SSH interactive shell -> forward straight to SSH
+    cmp byte [ssh_state], SSH_ST_SHELL
+    jne .chk_pw
+    call ssh_shell_send_key
+    jmp .done
+
+    ; 2. Masked password prompt mode
+.chk_pw:
+    cmp byte [term_pw_mode], 1
+    je .pw_key
+
+    ; 3. Local shell shortcuts & line editing
+    cmp al, 0x03                        ; Ctrl+C -> cancel line
+    je .ctrl_c
+    cmp al, 0x0C                        ; Ctrl+L -> clear screen
+    je .ctrl_l
+    cmp al, 0x15                        ; Ctrl+U -> clear input
+    je .ctrl_u
+    cmp al, 9                           ; Tab -> autocomplete
+    je .tab
     cmp al, 8                           ; Backspace
     je .bs
+    cmp al, 0x86                        ; Delete
+    je .del
     cmp al, 10                          ; Enter
     je .exec
-    cmp al, 0x83                        ; Up Arrow -> recall last command
-    je .recall
+    cmp al, 0x81                        ; Left Arrow
+    je .cur_l
+    cmp al, 0x82                        ; Right Arrow
+    je .cur_r
+    cmp al, 0x89                        ; Home
+    je .cur_home
+    cmp al, 0x8A                        ; End
+    je .cur_end
+    cmp al, 0x83                        ; Up Arrow (history prev)
+    je .hist_prev
+    cmp al, 0x84                        ; Down Arrow (history next)
+    je .hist_next
+    cmp al, 0x87                        ; Page Up (scrollback up)
+    je .pgup
+    cmp al, 0x88                        ; Page Down (scrollback down)
+    je .pgdn
     cmp al, 32
     jb .done
     cmp al, 126
     ja .done
 
+    ; Insert char at term_in_cur
     mov ecx, [term_in_len]
     cmp ecx, TERM_IN_MAX - 1
     jae .done
-    mov [term_in_buf + ecx], al
+    mov ebx, [term_in_cur]
+    cmp ebx, ecx
+    je .append_ch
+    ; Shift tail right by 1
+    push eax
+    mov edx, ecx
+.shr_l:
+    mov al, [term_in_buf + edx - 1]
+    mov [term_in_buf + edx], al
+    dec edx
+    cmp edx, ebx
+    ja .shr_l
+    pop eax
+.append_ch:
+    mov [term_in_buf + ebx], al
+    inc ebx
     inc ecx
     mov byte [term_in_buf + ecx], 0
+    mov [term_in_cur], ebx
     mov [term_in_len], ecx
     mov byte [gui_full_dirty], 1
     jmp .done
 
-.bs:
-    mov ecx, [term_in_len]
+.pw_key:
+    cmp al, 27                          ; Esc cancels
+    je .pw_cancel
+    cmp al, 0x03                        ; Ctrl+C cancels
+    je .pw_cancel
+    cmp al, 8                           ; Backspace
+    je .pw_bs
+    cmp al, 10                          ; Enter launches pending SSH action
+    je .pw_submit
+    cmp al, 32
+    jb .done
+    cmp al, 126
+    ja .done
+    mov ecx, [term_pw_len]
+    cmp ecx, 63
+    jae .done
+    mov [term_pw_buf + ecx], al
+    inc ecx
+    mov byte [term_pw_buf + ecx], 0
+    mov [term_pw_len], ecx
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.pw_bs:
+    mov ecx, [term_pw_len]
     test ecx, ecx
     jz .done
     dec ecx
-    mov byte [term_in_buf + ecx], 0
+    mov byte [term_pw_buf + ecx], 0
+    mov [term_pw_len], ecx
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.pw_cancel:
+    mov byte [term_pw_mode], 0
+    mov byte [term_pw_action], 0
+    mov byte [term_pw_buf], 0
+    mov dword [term_pw_len], 0
+    mov esi, str_tm_cancel
+    mov al, 3
+    call term_print
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.pw_submit:
+    mov byte [term_pw_mode], 0
+    mov byte [gui_full_dirty], 1
+    call term_live_flush
+    call ssh_exec_pending_action
+    mov byte [term_pw_buf], 0
+    mov dword [term_pw_len], 0
+    mov byte [term_pw_action], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.ctrl_c:
+    mov esi, term_in_buf
+    mov byte [term_in_buf], 0
+    mov dword [term_in_len], 0
+    mov dword [term_in_cur], 0
+    mov esi, str_tm_caret_c
+    mov al, 3
+    call term_print
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.ctrl_l:
+    call term_clear
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.ctrl_u:
+    mov byte [term_in_buf], 0
+    mov dword [term_in_len], 0
+    mov dword [term_in_cur], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.tab:
+    call term_tab_complete
+    jmp .done
+.pgup:
+    call term_scroll_up
+    jmp .done
+.pgdn:
+    call term_scroll_dn
+    jmp .done
+.cur_l:
+    cmp dword [term_in_cur], 0
+    je .done
+    dec dword [term_in_cur]
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.cur_r:
+    mov eax, [term_in_cur]
+    cmp eax, [term_in_len]
+    jae .done
+    inc dword [term_in_cur]
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.cur_home:
+    mov dword [term_in_cur], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.cur_end:
+    mov eax, [term_in_len]
+    mov [term_in_cur], eax
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.bs:
+    mov ebx, [term_in_cur]
+    test ebx, ebx
+    jz .done
+    mov ecx, [term_in_len]
+    dec ebx
+    mov [term_in_cur], ebx
+    jmp .del_at_ebx
+.del:
+    mov ebx, [term_in_cur]
+    mov ecx, [term_in_len]
+    cmp ebx, ecx
+    jae .done
+.del_at_ebx:
+    mov edx, ebx
+.shl_l:
+    mov al, [term_in_buf + edx + 1]
+    mov [term_in_buf + edx], al
+    inc edx
+    cmp edx, ecx
+    jb .shl_l
+    dec ecx
     mov [term_in_len], ecx
     mov byte [gui_full_dirty], 1
     jmp .done
 
-.recall:
-    mov esi, term_last_cmd
-    mov edi, term_in_buf
-    xor ecx, ecx
-.rc:
-    lodsb
-    mov [edi], al
-    inc edi
-    test al, al
-    jz .rc_done
-    inc ecx
-    jmp .rc
-.rc_done:
-    mov [term_in_len], ecx
-    mov byte [gui_full_dirty], 1
+.hist_prev:
+    cmp dword [term_hist_cnt], 0
+    je .done
+    cmp dword [term_hist_pos], 0
+    je .done
+    dec dword [term_hist_pos]
+    call term_hist_load_cur
+    jmp .done
+.hist_next:
+    mov eax, [term_hist_pos]
+    cmp eax, [term_hist_cnt]
+    jae .done
+    inc eax
+    mov [term_hist_pos], eax
+    call term_hist_load_cur
     jmp .done
 
 .exec:
@@ -150,28 +975,108 @@ term_handle_key:
     mov al, 1
     call term_print
 
-    ; Save last non-empty command
     cmp dword [term_in_len], 0
     je .clr_in
     mov esi, term_in_buf
     mov edi, term_last_cmd
     call copy_z_adv
     mov byte [edi], 0
+    mov esi, term_in_buf
+    call term_hist_push
 
     call term_dispatch
 
 .clr_in:
     mov byte [term_in_buf], 0
     mov dword [term_in_len], 0
+    mov dword [term_in_cur], 0
     mov byte [gui_full_dirty], 1
 .done:
     popad
     ret
 
-; Match command word against extensible term_cmd_table
+; ----------------------------------------------------------------------------
+; Command Dispatcher with Output Redirection (> and >>)
+; ----------------------------------------------------------------------------
 term_dispatch:
     pushad
+    mov byte [term_redir_active], 0
+    mov byte [term_redir_append], 0
+    mov dword [term_redir_len], 0
+    mov byte [term_redir_file], 0
+
+    ; Copy term_in_buf -> term_cmd_work and check for trailing > or >>
     mov esi, term_in_buf
+    mov edi, term_cmd_work
+    call copy_z_adv
+    mov byte [edi], 0
+
+    ; Scan for '>'
+    mov esi, term_cmd_work
+.scan_gt:
+    mov al, [esi]
+    test al, al
+    jz .no_gt
+    cmp al, '>'
+    je .found_gt
+    inc esi
+    jmp .scan_gt
+.found_gt:
+    mov byte [esi], 0
+    inc esi
+    cmp byte [esi], '>'
+    jne .gt_ovw
+    mov byte [term_redir_append], 1
+    inc esi
+.gt_ovw:
+    cmp byte [esi], ' '
+    jne .gt_fn
+    inc esi
+    jmp .gt_ovw
+.gt_fn:
+    cmp byte [esi], 0
+    je .no_gt
+    mov edi, term_redir_file
+    mov ecx, 31
+.gf_cp:
+    lodsb
+    test al, al
+    jz .gf_d
+    cmp al, ' '
+    je .gf_d
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .gf_cp
+.gf_d:
+    mov byte [edi], 0
+    ; Preload existing file if >> append
+    cmp byte [term_redir_append], 1
+    jne .arm_gt
+    cmp byte [fs_mounted], 1
+    jne .arm_gt
+    mov esi, term_redir_file
+    mov edi, TERM_REDIR_BUF
+    mov ecx, TERM_REDIR_CAP
+    call fs_read_file
+    jnc .arm_gt
+    mov [term_redir_len], eax
+.arm_gt:
+    mov byte [term_redir_active], 1
+    ; Trim trailing spaces on term_cmd_work
+    mov esi, term_cmd_work
+    call str_len
+.trim_w:
+    test eax, eax
+    jz .no_gt
+    cmp byte [term_cmd_work + eax - 1], ' '
+    jne .no_gt
+    dec eax
+    mov byte [term_cmd_work + eax], 0
+    jmp .trim_w
+
+.no_gt:
+    mov esi, term_cmd_work
 .skip_sp:
     cmp byte [esi], ' '
     jne .got_cmd
@@ -179,9 +1084,7 @@ term_dispatch:
     jmp .skip_sp
 .got_cmd:
     cmp byte [esi], 0
-    je .done
-
-    ; Split arg pointer
+    je .finish_redir
     mov [term_arg_ptr], esi
 .find_sp:
     mov al, [esi]
@@ -203,10 +1106,10 @@ term_dispatch:
 .search:
     mov ebx, term_cmd_table
 .tbl_loop:
-    mov edi, [ebx + 0]                  ; name_ptr
+    mov edi, [ebx + 0]
     test edi, edi
     jz .unknown
-    mov esi, term_in_buf
+    mov esi, term_cmd_work
 .sk2:
     cmp byte [esi], ' '
     jne .cmp_start
@@ -215,10 +1118,9 @@ term_dispatch:
 .cmp_start:
     call str_icmp_eq
     jnc .next_cmd
-    ; Found! Call handler
     mov esi, [term_arg_ptr]
     call [ebx + 4]
-    jmp .done
+    jmp .finish_redir
 .next_cmd:
     add ebx, 12
     jmp .tbl_loop
@@ -227,51 +1129,935 @@ term_dispatch:
     mov esi, str_tm_unk
     mov al, 4
     call term_print
+
+.finish_redir:
+    cmp byte [term_redir_active], 1
+    jne .done
+    ; Only flush immediately if we did NOT defer into password prompt!
+    cmp byte [term_pw_mode], 1
+    je .done
+    call term_flush_redir
 .done:
     popad
     ret
 
-; ----------------------------------------------------------------------------
-; Built-in Terminal Commands
-; ----------------------------------------------------------------------------
-cmd_help:
-    mov esi, str_tm_help_hdr
+term_flush_redir:
+    pushad
+    cmp byte [term_redir_active], 1
+    jne .d
+    mov byte [term_redir_active], 0
+    cmp byte [fs_mounted], 1
+    jne .nofs
+    mov esi, term_redir_file
+    mov edx, TERM_REDIR_BUF
+    mov ecx, [term_redir_len]
+    mov bl, 1
+    call fs_write_file
+    jnc .nofs
+    jmp .d
+.nofs:
+    mov esi, str_wr_err
+    mov al, 4
+    call term_print
+.d:
+    popad
+    ret
+
+; ============================================================================
+; SSH / SCP / SFTP / Hosts Commands
+; ============================================================================
+; Helper: parse target "[user@]host[:port]" from ESI -> ssh_p_user, ssh_p_host, ssh_p_port
+; Resolves saved alias from SSH_HOSTS_BUF if present.
+ssh_parse_target:
+    pushad
+    mov byte [ssh_p_user], 0
+    mov byte [ssh_p_host], 0
+    mov word [ssh_p_port], 22
+    ; Check if explicit port override was already set via -p/-P
+    cmp word [ssh_opt_port], 0
+    je .no_ov
+    mov ax, [ssh_opt_port]
+    mov [ssh_p_port], ax
+.no_ov:
+    ; Copy token (stops at NUL, space, or ':') into ssh_p_raw
+    mov edi, ssh_p_raw
+    mov ecx, 94
+.cp_raw:
+    lodsb
+    test al, al
+    jz .cr_d
+    cmp al, ' '
+    je .cr_d
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .cp_raw
+.cr_d:
+    mov byte [edi], 0
+
+    ; Check if token (without '@') matches a saved host alias
+    mov esi, ssh_p_raw
+    call ssh_lookup_host
+    jnc .parse_raw
+    mov esi, edi
+    mov edi, ssh_p_raw
+    call copy_z_lim64
+
+.parse_raw:
+    mov esi, ssh_p_raw
+    ; Scan for '@'
+.fa:
+    lodsb
+    test al, al
+    jz .no_at
+    cmp al, '@'
+    jne .fa
+    ; Found '@' -> user is before '@'
+    mov edx, esi
+    dec edx
+    mov byte [edx], 0
+    push esi
+    mov esi, ssh_p_raw
+    mov edi, ssh_p_user
+    call copy_z_lim32
+    pop esi
+    jmp .parse_hp
+.no_at:
+    ; Default user = "root"
+    mov edi, ssh_p_user
+    mov esi, str_ssh_def_user
+    call copy_z_lim32
+    mov esi, ssh_p_raw
+.parse_hp:
+    mov edi, ssh_p_host
+    mov ecx, 60
+.hp_l:
+    lodsb
+    test al, al
+    jz .hp_d
+    cmp al, ':'
+    je .hp_port
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .hp_l
+.hp_d:
+    mov byte [edi], 0
+    jmp .done
+.hp_port:
+    mov byte [edi], 0
+    xor eax, eax
+.pp:
+    mov bl, [esi]
+    cmp bl, '0'
+    jb .pp_d
+    cmp bl, '9'
+    ja .pp_d
+    imul eax, 10
+    sub bl, '0'
+    movzx ebx, bl
+    add eax, ebx
+    inc esi
+    jmp .pp
+.pp_d:
+    test eax, eax
+    jz .done
+    mov [ssh_p_port], ax
+.done:
+    popad
+    ret
+
+; Helper: read optional "-p <port>" or "-P <port>" from ESI, advance ESI past it
+ssh_parse_port_flag:
+    mov word [ssh_opt_port], 0
+.sk0:
+    cmp byte [esi], ' '
+    jne .chk
+    inc esi
+    jmp .sk0
+.chk:
+    cmp byte [esi], '-'
+    jne .done
+    mov al, [esi + 1]
+    cmp al, 'p'
+    je .got_p
+    cmp al, 'P'
+    jne .done
+.got_p:
+    cmp byte [esi + 2], ' '
+    jne .done
+    add esi, 3
+.sk1:
+    cmp byte [esi], ' '
+    jne .num
+    inc esi
+    jmp .sk1
+.num:
+    xor eax, eax
+.nl:
+    mov bl, [esi]
+    cmp bl, '0'
+    jb .nd
+    cmp bl, '9'
+    ja .nd
+    imul eax, 10
+    sub bl, '0'
+    movzx ebx, bl
+    add eax, ebx
+    inc esi
+    jmp .nl
+.nd:
+    mov [ssh_opt_port], ax
+.sk2:
+    cmp byte [esi], ' '
+    jne .done
+    inc esi
+    jmp .sk2
+.done:
+    ret
+
+; Helper: copy next whitespace-delimited token from ESI -> EDI (max ECX)
+term_next_tok:
+    push eax
+    push ecx
+.sk:
+    cmp byte [esi], ' '
+    jne .cp
+    inc esi
+    jmp .sk
+.cp:
+    lodsb
+    test al, al
+    jz .end_nul
+    cmp al, ' '
+    je .end_sp
+    test ecx, ecx
+    jz .cp
+    mov [edi], al
+    inc edi
+    dec ecx
+    jmp .cp
+.end_nul:
+    dec esi
+.end_sp:
+    mov byte [edi], 0
+    pop ecx
+    pop eax
+    ret
+
+; Prompt user for password (masked) before executing BL action code
+term_arm_password:
+    mov [term_pw_action], bl
+    mov byte [term_pw_mode], 1
+    mov byte [term_pw_buf], 0
+    mov dword [term_pw_len], 0
+    mov byte [gui_full_dirty], 1
+    ret
+
+; Execute queued SSH/SCP/SFTP action after password submitted
+ssh_exec_pending_action:
+    pushad
+    mov esi, ssh_p_host
+    call net_parse_ipv4
+    jc .got_ip
+    mov esi, ssh_p_host
+    call net_dns_resolve
+    jnc .err_dns
+.got_ip:
+    mov [ssh_pend_ip], eax
+    mov esi, str_ssh_connecting
     mov al, 1
     call term_print
-    mov ebx, term_cmd_table
-.l:
-    cmp dword [ebx + 0], 0
-    je .d
+    call term_live_flush
+
+    mov eax, [ssh_pend_ip]
+    mov bx, [ssh_p_port]
+    mov esi, ssh_p_host
+    mov edi, ssh_p_user
+    mov edx, term_pw_buf
+    call ssh_connect
+    jnc .err_conn
+
+    mov al, [term_pw_action]
+    cmp al, TERM_PW_SSH_SHELL
+    je .do_shell
+    cmp al, TERM_PW_SSH_EXEC
+    je .do_exec
+    cmp al, TERM_PW_SCP_PUT
+    je .do_scp_put
+    cmp al, TERM_PW_SCP_GET
+    je .do_scp_get
+    cmp al, TERM_PW_SFTP_LS
+    je .do_sftp_ls
+    cmp al, TERM_PW_SFTP_GET
+    je .do_sftp_get
+    cmp al, TERM_PW_SFTP_PUT
+    je .do_sftp_put
+    cmp al, TERM_PW_SFTP_RM
+    je .do_sftp_rm
+    call ssh_disconnect
+    jmp .done
+
+.do_shell:
+    call ssh_start_shell
+    jnc .err_conn
+    mov esi, str_ssh_sh_ok
+    mov al, 2
+    call term_print
+    jmp .done
+
+.do_exec:
+    mov esi, ssh_p_arg1
+    call ssh_run_exec
+    call term_flush_redir
+    jmp .done
+
+.do_scp_put:
+    call sftp_open
+    jnc .scp_put_fb
+    mov esi, ssh_p_arg1
+    mov edx, ssh_p_arg2
+    call sftp_put
+    call ssh_disconnect
+    jmp .done
+.scp_put_fb:
+    mov esi, str_scp_fallback
+    mov al, 3
+    call term_print
+    mov esi, ssh_p_arg1
+    mov edx, ssh_p_arg2
+    call scp_put_legacy
+    call ssh_disconnect
+    jmp .done
+
+.do_scp_get:
+    call sftp_open
+    jnc .scp_get_fb
+    mov esi, ssh_p_arg1
+    mov edx, ssh_p_arg2
+    call sftp_get
+    call ssh_disconnect
+    jmp .done
+.scp_get_fb:
+    mov esi, str_scp_fallback
+    mov al, 3
+    call term_print
+    mov esi, ssh_p_arg1
+    mov edx, ssh_p_arg2
+    call scp_get_legacy
+    call ssh_disconnect
+    jmp .done
+
+.do_sftp_ls:
+    call sftp_open
+    jnc .err_sftp
+    mov esi, ssh_p_arg1
+    call sftp_ls
+    call ssh_disconnect
+    jmp .done
+.do_sftp_get:
+    call sftp_open
+    jnc .err_sftp
+    mov esi, ssh_p_arg1
+    mov edx, ssh_p_arg2
+    call sftp_get
+    call ssh_disconnect
+    jmp .done
+.do_sftp_put:
+    call sftp_open
+    jnc .err_sftp
+    mov esi, ssh_p_arg1
+    mov edx, ssh_p_arg2
+    call sftp_put
+    call ssh_disconnect
+    jmp .done
+.do_sftp_rm:
+    call sftp_open
+    jnc .err_sftp
+    mov esi, ssh_p_arg1
+    call sftp_rm
+    call ssh_disconnect
+    jmp .done
+
+.err_dns:
+    mov esi, str_ns_fail
+    mov al, 4
+    call term_print
+    jmp .flush_r
+.err_sftp:
+    call ssh_disconnect
+    mov esi, str_sftp_fail
+    mov al, 4
+    call term_print
+    jmp .flush_r
+.err_conn:
+    mov esi, [ssh_err_ptr]
+    mov al, 4
+    call term_print
+.flush_r:
+    call term_flush_redir
+.done:
+    popad
+    ret
+
+cmd_ssh:
+    cmp byte [esi], 0
+    je .show_status
+    call ssh_parse_port_flag
+    mov edi, ssh_p_tok1
+    mov ecx, 94
+    call term_next_tok
+    cmp byte [ssh_p_tok1], 0
+    je .usage
+    ; Copy optional remote command into ssh_p_arg1
+    mov edi, ssh_p_arg1
+.skc:
+    cmp byte [esi], ' '
+    jne .cpc
+    inc esi
+    jmp .skc
+.cpc:
+    call copy_z_lim120
+    push esi
+    mov esi, ssh_p_tok1
+    call ssh_parse_target
+    pop esi
+    cmp byte [ssh_p_arg1], 0
+    je .arm_sh
+    mov bl, TERM_PW_SSH_EXEC
+    call term_arm_password
+    ret
+.arm_sh:
+    mov bl, TERM_PW_SSH_SHELL
+    call term_arm_password
+    ret
+.show_status:
+    mov esi, str_ssh_st_ok
+    mov al, 2
+    cmp byte [ssh_selftest_ok], 1
+    je .st_p
+    mov esi, str_ssh_st_no
+    mov al, 4
+.st_p:
+    call term_print
+.usage:
+    mov esi, str_ssh_usage
+    mov al, 3
+    call term_print
+    ret
+
+; Split "<target>[:<port>]:<path>" -> ssh_p_tok1 = target, ssh_p_tok2 = path
+; Returns CF=1 if ':' found (remote spec)
+ssh_split_remote_spec:
+    push eax
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+    mov ebx, esi
+.sc:
+    lodsb
+    test al, al
+    jz .local
+    cmp al, ':'
+    jne .sc
+    ; Copy target before ':'
+    mov edx, esi
+    dec edx
+    push esi
+    mov esi, ebx
+    mov edi, ssh_p_tok1
+.ct:
+    cmp esi, edx
+    jae .ctd
+    mov al, [esi]
+    mov [edi], al
+    inc esi
+    inc edi
+    jmp .ct
+.ctd:
+    mov byte [edi], 0
+    pop esi
+    ; Check optional ":<port>:/path"
+    mov edi, ssh_p_tok2
+    call copy_z_lim120
+    ; If ssh_p_tok2 starts with decimal digits followed by ':', treat as port
+    mov esi, ssh_p_tok2
+    xor eax, eax
+    xor ecx, ecx
+.sp_p:
+    mov bl, [esi]
+    cmp bl, '0'
+    jb .sp_end
+    cmp bl, '9'
+    ja .sp_end
+    imul eax, 10
+    sub bl, '0'
+    movzx ebx, bl
+    add eax, ebx
+    inc ecx
+    inc esi
+    jmp .sp_p
+.sp_end:
+    test ecx, ecx
+    jz .sp_ok
+    cmp byte [esi], ':'
+    jne .sp_ok
+    cmp word [ssh_opt_port], 0
+    jne .sp_shift
+    mov [ssh_opt_port], ax
+.sp_shift:
+    inc esi
+    mov edi, ssh_p_tok2
+.sp_cp:
+    lodsb
+    mov [edi], al
+    inc edi
+    test al, al
+    jnz .sp_cp
+.sp_ok:
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    pop eax
+    stc
+    ret
+.local:
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    pop eax
+    clc
+    ret
+
+cmd_scp:
+    call ssh_parse_port_flag
+    mov edi, scp_a1
+    mov ecx, 94
+    call term_next_tok
+    mov edi, scp_a2
+    mov ecx, 94
+    call term_next_tok
+    mov edi, scp_a3
+    mov ecx, 94
+    call term_next_tok
+
+    cmp byte [scp_a1], 0
+    je .usage
+    cmp byte [scp_a2], 0
+    je .usage
+
+    ; Check "scp put <local> <target:remote>"
+    mov esi, scp_a1
+    mov edi, str_ws_put
+    call str_icmp_eq
+    jc .do_put_kw
+    ; Check "scp get <target:remote> [local]"
+    mov esi, scp_a1
+    mov edi, str_ws_get
+    call str_icmp_eq
+    jc .do_get_kw
+
+    ; Auto-detect upload vs download by ':'
+    mov esi, scp_a1
+    call ssh_split_remote_spec
+    jc .auto_get
+    mov esi, scp_a2
+    call ssh_split_remote_spec
+    jc .auto_put
+    jmp .usage
+
+.do_put_kw:
+    mov esi, scp_a2
+    mov edi, ssh_p_arg1
+    call copy_z_lim64
+    mov esi, scp_a3
+    call ssh_split_remote_spec
+    jnc .usage
+    jmp .arm_put
+.do_get_kw:
+    mov esi, scp_a2
+    call ssh_split_remote_spec
+    jnc .usage
+    mov esi, scp_a3
+    cmp byte [esi], 0
+    jne .gk_loc
+    mov esi, ssh_p_tok2
+    call ssh_basename_to_arg2
+    jmp .arm_get
+.gk_loc:
+    mov edi, ssh_p_arg2
+    call copy_z_lim64
+    jmp .arm_get
+
+.auto_put:
+    mov esi, scp_a1
+    mov edi, ssh_p_arg1
+    call copy_z_lim64
+.arm_put:
+    mov esi, ssh_p_tok2
+    mov edi, ssh_p_arg2
+    call copy_z_lim120
+    mov esi, ssh_p_tok1
+    call ssh_parse_target
+    mov bl, TERM_PW_SCP_PUT
+    call term_arm_password
+    ret
+
+.auto_get:
+    mov esi, scp_a2
+    cmp byte [esi], 0
+    jne .ag_loc
+    mov esi, ssh_p_tok2
+    call ssh_basename_to_arg2
+    jmp .arm_get
+.ag_loc:
+    mov edi, ssh_p_arg2
+    call copy_z_lim64
+.arm_get:
+    mov esi, ssh_p_tok2
+    mov edi, ssh_p_arg1
+    call copy_z_lim120
+    mov esi, ssh_p_tok1
+    call ssh_parse_target
+    mov bl, TERM_PW_SCP_GET
+    call term_arm_password
+    ret
+
+.usage:
+    mov esi, str_scp_usage
+    mov al, 3
+    call term_print
+    ret
+
+ssh_basename_to_arg2:
+    pushad
+    mov ebx, esi
+.f:
+    lodsb
+    test al, al
+    jz .cp
+    cmp al, '/'
+    jne .f
+    mov ebx, esi
+    jmp .f
+.cp:
+    mov esi, ebx
+    mov edi, ssh_p_arg2
+    call copy_z_lim32
+    popad
+    ret
+
+cmd_sftp:
+    call ssh_parse_port_flag
+    mov edi, scp_a1                     ; subcmd: ls/get/put/rm
+    mov ecx, 16
+    call term_next_tok
+    mov edi, scp_a2                     ; target or target:path
+    mov ecx, 94
+    call term_next_tok
+    mov edi, scp_a3                     ; optional local file
+    mov ecx, 94
+    call term_next_tok
+
+    cmp byte [scp_a1], 0
+    je .usage
+    cmp byte [scp_a2], 0
+    je .usage
+
+    mov esi, scp_a1
+    mov edi, str_ws_ls
+    call str_icmp_eq
+    jc .do_ls
+    mov esi, scp_a1
+    mov edi, str_ws_get
+    call str_icmp_eq
+    jc .do_get
+    mov esi, scp_a1
+    mov edi, str_ws_put
+    call str_icmp_eq
+    jc .do_put
+    mov esi, scp_a1
+    mov edi, str_ws_rm
+    call str_icmp_eq
+    jc .do_rm
+    jmp .usage
+
+.do_ls:
+    mov esi, scp_a2
+    call ssh_split_remote_spec
+    jc .ls_hp
+    mov esi, scp_a2
+    call ssh_parse_target
+    mov edi, ssh_p_arg1
+    mov byte [edi], '.'
+    mov byte [edi + 1], 0
+    jmp .ls_go
+.ls_hp:
+    mov esi, ssh_p_tok1
+    call ssh_parse_target
+    mov esi, ssh_p_tok2
+    mov edi, ssh_p_arg1
+    call copy_z_lim120
+.ls_go:
+    mov bl, TERM_PW_SFTP_LS
+    call term_arm_password
+    ret
+.do_get:
+    mov esi, scp_a2
+    call ssh_split_remote_spec
+    jnc .usage
+    mov esi, ssh_p_tok2
+    mov edi, ssh_p_arg1
+    call copy_z_lim120
+    cmp byte [scp_a3], 0
+    jne .sg_l
+    mov esi, ssh_p_tok2
+    call ssh_basename_to_arg2
+    jmp .sg_go
+.sg_l:
+    mov esi, scp_a3
+    mov edi, ssh_p_arg2
+    call copy_z_lim32
+.sg_go:
+    mov esi, ssh_p_tok1
+    call ssh_parse_target
+    mov bl, TERM_PW_SFTP_GET
+    call term_arm_password
+    ret
+.do_put:
+    mov esi, scp_a2
+    mov edi, ssh_p_arg1
+    call copy_z_lim32
+    mov esi, scp_a3
+    call ssh_split_remote_spec
+    jnc .usage
+    mov esi, ssh_p_tok2
+    mov edi, ssh_p_arg2
+    call copy_z_lim120
+    mov esi, ssh_p_tok1
+    call ssh_parse_target
+    mov bl, TERM_PW_SFTP_PUT
+    call term_arm_password
+    ret
+.do_rm:
+    mov esi, scp_a2
+    call ssh_split_remote_spec
+    jnc .usage
+    mov esi, ssh_p_tok2
+    mov edi, ssh_p_arg1
+    call copy_z_lim120
+    mov esi, ssh_p_tok1
+    call ssh_parse_target
+    mov bl, TERM_PW_SFTP_RM
+    call term_arm_password
+    ret
+.usage:
+    mov esi, str_sftp_usage
+    mov al, 3
+    call term_print
+    ret
+
+cmd_hosts:
+    mov edi, scp_a1
+    mov ecx, 16
+    call term_next_tok
+    cmp byte [scp_a1], 0
+    je .list
+    push esi
+    mov esi, scp_a1
+    mov edi, str_ws_ls
+    call str_icmp_eq
+    pop esi
+    jc .list
+    push esi
+    mov esi, scp_a1
+    mov edi, str_ws_add
+    call str_icmp_eq
+    pop esi
+    jc .add
+    push esi
+    mov esi, scp_a1
+    mov edi, str_ws_rm
+    call str_icmp_eq
+    pop esi
+    jc .rm
+    mov esi, str_hosts_use
+    mov al, 3
+    call term_print
+    ret
+.list:
+    xor ecx, ecx
+    xor ebx, ebx
+.ll:
+    cmp ecx, SSH_MAX_HOSTS
+    jae .ld
+    imul edx, ecx, SSH_HOST_ENTRY_SZ
+    add edx, SSH_HOSTS_BUF
+    cmp byte [edx], 1
+    jne .lnx
+    inc ebx
+    push ecx
+    push ebx
     mov edi, term_tmp_line
     mov byte [edi], ' '
     mov byte [edi + 1], ' '
     add edi, 2
-    mov esi, [ebx + 0]
+    lea esi, [edx + 1]
     call copy_z_adv
-    mov byte [edi], ' '
-    mov byte [edi + 1], '-'
-    mov byte [edi + 2], ' '
-    add edi, 3
-    mov esi, [ebx + 8]
+    mov word [edi], ' -'
+    mov word [edi + 2], '> '
+    add edi, 4
+    lea esi, [edx + 24]
     call copy_z_adv
     mov byte [edi], 0
     mov esi, term_tmp_line
+    mov al, 2
+    call term_print
+    pop ebx
+    pop ecx
+.lnx:
+    inc ecx
+    jmp .ll
+.ld:
+    test ebx, ebx
+    jnz .ret
+    mov esi, str_hosts_empty
+    mov al, 0
+    call term_print
+.ret:
+    ret
+.add:
+    mov edi, scp_a2
+    mov ecx, 22
+    call term_next_tok
+    mov edi, scp_a3
+    mov ecx, 70
+    call term_next_tok
+    cmp byte [scp_a2], 0
+    je .bad
+    cmp byte [scp_a3], 0
+    je .bad
+    mov esi, scp_a2
+    mov edx, scp_a3
+    call ssh_add_host_mem
+    call ssh_save_hosts
+    mov esi, str_hosts_ok
+    mov al, 2
+    call term_print
+    ret
+.rm:
+    mov edi, scp_a2
+    mov ecx, 22
+    call term_next_tok
+    cmp byte [scp_a2], 0
+    je .bad
+    mov esi, scp_a2
+    call ssh_rm_host
+    jnc .nf
+    mov esi, str_rm_ok
+    mov al, 2
+    call term_print
+    ret
+.nf:
+    mov esi, str_cat_nf
+    mov al, 4
+    call term_print
+    ret
+.bad:
+    mov esi, str_hosts_use
+    mov al, 3
+    call term_print
+    ret
+
+; ============================================================================
+; Built-in & Upgraded Local Commands
+; ============================================================================
+cmd_help:
+    ; Optional category: ssh | fs | net | all
+    cmp byte [esi], 0
+    je .hdr
+    mov edi, str_hc_ssh
+    call str_icmp_eq
+    jc .cat_ssh
+    mov edi, str_hc_fs
+    call str_icmp_eq
+    jc .cat_fs
+    mov edi, str_hc_net
+    call str_icmp_eq
+    jc .cat_net
+.hdr:
+    mov esi, str_tm_help_hdr
+    mov al, 1
+    call term_print
+    mov esi, str_hsum_1
     xor al, al
     call term_print
-    add ebx, 12
-    jmp .l
-.d:
+    mov esi, str_hsum_2
+    xor al, al
+    call term_print
+    mov esi, str_hsum_3
+    xor al, al
+    call term_print
+    mov esi, str_hsum_4
+    xor al, al
+    call term_print
+    mov esi, str_hsum_5
+    mov al, 7
+    call term_print
+    ret
+.cat_ssh:
+    mov esi, str_hs_1
+    mov al, 1
+    call term_print
+    mov esi, str_hs_2
+    xor al, al
+    call term_print
+    mov esi, str_hs_3
+    xor al, al
+    call term_print
+    mov esi, str_hs_4
+    xor al, al
+    call term_print
+    ret
+.cat_fs:
+    mov esi, str_hf_1
+    mov al, 1
+    call term_print
+    mov esi, str_hf_2
+    xor al, al
+    call term_print
+    mov esi, str_hf_3
+    xor al, al
+    call term_print
+    mov esi, str_hf_4
+    xor al, al
+    call term_print
+    ret
+.cat_net:
+    mov esi, str_hn_1
+    mov al, 1
+    call term_print
+    mov esi, str_hn_2
+    xor al, al
+    call term_print
+    mov esi, str_hn_3
+    xor al, al
+    call term_print
     ret
 
 cmd_clear:
     call term_clear
     ret
-
 cmd_echo:
     mov al, 0
     call term_print
     ret
-
 cmd_chime:
     mov esi, melody_wifi_ok
     call sound_play_melody
@@ -279,16 +2065,118 @@ cmd_chime:
     mov al, 2
     call term_print
     ret
-
 cmd_calibrate:
     call wacom_start_calibrate
     ret
-
 cmd_reboot:
     cli
     mov al, 0xFE
     out 0x64, al
     hlt
+    ret
+
+cmd_history:
+    xor ecx, ecx
+.l:
+    cmp ecx, [term_hist_cnt]
+    jae .d
+    push ecx
+    mov edi, term_tmp_line
+    mov eax, ecx
+    inc eax
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov word [edi], ': '
+    add edi, 2
+    pop ecx
+    push ecx
+    imul esi, ecx, TERM_HIST_SZ
+    add esi, TERM_HIST_ADDR
+    call copy_z_adv
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    xor al, al
+    call term_print
+    pop ecx
+    inc ecx
+    jmp .l
+.d:
+    ret
+
+cmd_date:
+    mov edi, term_tmp_line
+    movzx eax, word [rtc_year]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov byte [edi], '-'
+    inc edi
+    movzx eax, byte [rtc_month]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov byte [edi], '-'
+    inc edi
+    movzx eax, byte [rtc_day]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov byte [edi], ' '
+    inc edi
+    movzx eax, byte [rtc_hour]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov byte [edi], ':'
+    inc edi
+    movzx eax, byte [rtc_min]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov byte [edi], ':'
+    inc edi
+    movzx eax, byte [rtc_sec]
+    call fmt_dec
+    mov esi, term_tmp_line
+    mov al, 1
+    call term_print
+    ret
+
+cmd_mem:
+    mov esi, str_mem_1
+    mov al, 1
+    call term_print
+    mov esi, str_mem_2
+    mov al, 2
+    cmp byte [ssh_selftest_ok], 1
+    je .m2
+    mov esi, str_ssh_st_no
+    mov al, 4
+.m2:
+    call term_print
+    mov esi, str_tls_st_ok
+    mov al, 2
+    cmp byte [tls_selftest_ok], 1
+    je .m3
+    mov esi, str_tls_st_no
+    mov al, 4
+.m3:
+    call term_print
+    mov esi, str_wf_c_ok
+    mov al, 2
+    cmp byte [wpa2_selftest_ok], 1
+    je .m4
+    mov esi, str_wf_c_no
+    mov al, 4
+.m4:
+    call term_print
     ret
 
 cmd_sysinfo:
@@ -324,7 +2212,7 @@ cmd_pci:
 .l:
     cmp edx, ecx
     jae .d
-    cmp edx, 12
+    cmp edx, 16
     jae .d
     mov ebp, edx
     imul ebp, PCI_ENTRY_SZ
@@ -374,7 +2262,6 @@ cmd_ifconfig:
 .ifc_hdr:
     mov al, 2
     call term_print
-
     mov edi, term_tmp_line
     mov esi, str_ifc_mac
     call copy_z_adv
@@ -383,7 +2270,6 @@ cmd_ifconfig:
     mov esi, term_tmp_line
     xor al, al
     call term_print
-
     mov edi, term_tmp_line
     mov esi, str_ifc_ip
     call copy_z_adv
@@ -392,7 +2278,6 @@ cmd_ifconfig:
     mov esi, term_tmp_line
     mov al, 1
     call term_print
-
     mov edi, term_tmp_line
     mov esi, str_ifc_gw
     call copy_z_adv
@@ -401,7 +2286,6 @@ cmd_ifconfig:
     mov esi, term_tmp_line
     xor al, al
     call term_print
-
     mov edi, term_tmp_line
     mov esi, str_ifc_mask
     call copy_z_adv
@@ -410,7 +2294,6 @@ cmd_ifconfig:
     mov esi, term_tmp_line
     xor al, al
     call term_print
-
     mov edi, term_tmp_line
     mov esi, str_ifc_dns
     call copy_z_adv
@@ -419,7 +2302,6 @@ cmd_ifconfig:
     mov esi, term_tmp_line
     xor al, al
     call term_print
-
     mov esi, str_ifc_dh_ok
     cmp byte [dhcp_ok], 1
     je .ifc_dh
@@ -427,7 +2309,6 @@ cmd_ifconfig:
 .ifc_dh:
     mov al, 3
     call term_print
-
     mov edi, term_tmp_line
     mov esi, str_ifc_txrx
     call copy_z_adv
@@ -490,7 +2371,6 @@ cmd_ping:
     call net_dns_resolve
     pop esi
     jc .ip_ok
-    ; Distinguish DNS failure (contains letter) from malformed IPv4
     push esi
 .chk_alpha:
     mov al, [esi]
@@ -517,8 +2397,6 @@ cmd_ping:
 .ip_ok:
     mov [ping_target], eax
     mov dword [ping_recv_cnt], 0
-
-    ; Header: "PING x.x.x.x: 32 bytes"
     mov edi, term_tmp_line
     mov esi, str_ping_hdr
     call copy_z_adv
@@ -529,15 +2407,12 @@ cmd_ping:
     call term_print
     call term_live_flush
 
-    ; Send 4 ICMP Echo probes
     mov dx, 1
 .probe:
-    push dx
+    push edx
     mov eax, [ping_target]
     call net_ping_once
     jnc .tout
-
-    ; Reply received! EAX=rtt_ms, BL=ttl
     inc dword [ping_recv_cnt]
     push eax
     push ebx
@@ -578,7 +2453,6 @@ cmd_ping:
     mov al, 2
     call term_print
     jmp .next
-
 .tout:
     mov esi, str_ping_tout
     cmp byte [ping_err_code], 2
@@ -589,12 +2463,10 @@ cmd_ping:
     call term_print
 .next:
     call term_live_flush
-    pop dx
+    pop edx
     inc dx
     cmp dx, 4
     jbe .probe
-
-    ; Summary line: "4 sent, X recv"
     mov edi, term_tmp_line
     mov esi, str_ping_sum1
     call copy_z_adv
@@ -612,10 +2484,8 @@ cmd_ping:
     ret
 
 cmd_wifi:
-    ; Subcommands: (empty)=status, set <ssid> <pass>, scan, connect
     cmp byte [esi], 0
     je .status
-
     mov edi, str_ws_set
     call str_icmp_eq
     jc .do_set
@@ -625,14 +2495,11 @@ cmd_wifi:
     mov edi, str_ws_conn
     call str_icmp_eq
     jc .do_conn
-
     mov esi, str_wf_usage
     mov al, 3
     call term_print
     ret
-
 .do_set:
-    ; Advance past "set "
     add esi, 3
 .sk_s1:
     cmp byte [esi], ' '
@@ -661,7 +2528,6 @@ cmd_wifi:
 .ss_end:
     mov byte [edi], 0
     mov [wifi_ssid_len], ecx
-    ; Advance past spaces to password (allows spaces inside password!)
 .sk_s2:
     cmp byte [esi], ' '
     jne .read_pw
@@ -686,20 +2552,17 @@ cmd_wifi:
 .pw_end:
     mov byte [edi], 0
     mov [wifi_pass_len], ecx
-
     mov esi, str_wf_pbkdf
     mov al, 1
     call term_print
     call term_live_flush
     call wifi_apply_and_connect
     jmp .status
-
 .set_usage:
     mov esi, str_wf_usage
     mov al, 3
     call term_print
     ret
-
 .do_scan:
     mov esi, str_wf_scn
     mov al, 1
@@ -760,14 +2623,12 @@ cmd_wifi:
     jmp .al
 .al_done:
     ret
-
 .do_conn:
     mov esi, str_wf_conn
     mov al, 1
     call term_print
     call term_live_flush
     call wifi_apply_and_connect
-
 .status:
     mov edi, term_tmp_line
     mov esi, str_wf_ssid_l
@@ -878,7 +2739,6 @@ cmd_dns:
     mov al, 2
     call term_print
     ret
-
 .dns_list:
     mov edi, term_tmp_line
     mov esi, str_dns_srv_lbl
@@ -888,7 +2748,6 @@ cmd_dns:
     mov esi, term_tmp_line
     mov al, 1
     call term_print
-
     xor ecx, ecx
     xor ebx, ebx
 .dl_l:
@@ -929,7 +2788,6 @@ cmd_dns:
     call term_print
 .dl_ret:
     ret
-
 .dns_query:
     call net_dns_resolve
     jnc .dq_fail
@@ -981,8 +2839,33 @@ cmd_browse:
     mov byte [gui_full_dirty], 1
     ret
 
+cmd_paint:
+    cmp byte [esi], 0
+    je .open_only
+    call paint_load_named
+.open_only:
+    mov edi, WIN_PAINT
+    call win_restore_and_focus
+    mov byte [gui_full_dirty], 1
+    ret
+
+cmd_edit:
+    cmp byte [esi], 0
+    je .ed_open_only
+    call note_open_file
+    jc .ed_open_only
+    call note_new_named
+.ed_open_only:
+    mov edi, WIN_NOTEPAD
+    call win_restore_and_focus
+    mov byte [gui_full_dirty], 1
+    mov esi, str_edit_ok
+    mov al, 2
+    call term_print
+    ret
+
 ; ----------------------------------------------------------------------------
-; HackFS Disk & File Commands (v0.6)
+; HackFS Disk & File Commands (upgraded for v0.11)
 ; ----------------------------------------------------------------------------
 cmd_diskinfo:
     mov edi, term_tmp_line
@@ -994,7 +2877,6 @@ cmd_diskinfo:
     mov esi, term_tmp_line
     mov al, 1
     call term_print
-
     mov edi, term_tmp_line
     mov esi, str_dk_sz_l
     call copy_z_adv
@@ -1009,7 +2891,6 @@ cmd_diskinfo:
     mov esi, term_tmp_line
     xor al, al
     call term_print
-
     mov esi, str_dk_mnt_y
     mov al, 2
     cmp byte [fs_mounted], 1
@@ -1097,6 +2978,7 @@ cmd_ls:
     call term_print
     ret
 
+; Upgraded cat: reads up to 64 KB and wraps cleanly into 256-line scrollback
 cmd_cat:
     cmp byte [esi], 0
     jne .cat_go
@@ -1106,41 +2988,45 @@ cmd_cat:
     ret
 .cat_go:
     mov edi, FS_IO_BUF
-    mov ecx, 255
+    mov ecx, FS_MAX_SIZE - 1
     call fs_read_file
     jnc .cat_nf
-    ; Print up to 6 lines splitting on CR/LF
     mov esi, FS_IO_BUF
+    mov ecx, eax
+    mov edx, [term_cols]
+    cmp edx, TERM_LINE_SZ - 2
+    jbe .cw
+    mov edx, TERM_LINE_SZ - 2
+.cw:
 .cat_l:
     mov edi, term_tmp_line
-    xor ecx, ecx
+    xor ebx, ebx
 .cat_c:
-    lodsb
-    test al, al
+    test ecx, ecx
     jz .cat_flush
+    lodsb
+    dec ecx
     cmp al, 13
     je .cat_c
     cmp al, 10
     je .cat_flush
-    cmp ecx, 58
-    jae .cat_flush
     mov [edi], al
     inc edi
-    inc ecx
-    jmp .cat_c
+    inc ebx
+    cmp ebx, edx
+    jb .cat_c
 .cat_flush:
     mov byte [edi], 0
-    test ecx, ecx
-    jz .cat_chk
     push esi
-    push eax
+    push ecx
+    push edx
     mov esi, term_tmp_line
     xor al, al
     call term_print
-    pop eax
+    pop edx
+    pop ecx
     pop esi
-.cat_chk:
-    test al, al
+    test ecx, ecx
     jnz .cat_l
     ret
 .cat_nf:
@@ -1150,7 +3036,6 @@ cmd_cat:
     ret
 
 cmd_write:
-    ; Parse "<filename> <text>"
     cmp byte [esi], 0
     je .wr_use
     mov edi, term_tmp_name
@@ -1199,6 +3084,381 @@ cmd_write:
     call term_print
     ret
 
+cmd_append:
+    mov edi, term_tmp_name
+    mov ecx, 31
+    call term_next_tok
+    cmp byte [term_tmp_name], 0
+    je .ap_use
+.ap_sp:
+    cmp byte [esi], ' '
+    jne .ap_go
+    inc esi
+    jmp .ap_sp
+.ap_go:
+    push esi
+    mov esi, term_tmp_name
+    mov edi, SSH_XFER_BUF
+    mov ecx, FS_MAX_SIZE - 512
+    call fs_read_file
+    jc .ap_had
+    xor eax, eax
+.ap_had:
+    pop esi
+    lea edi, [SSH_XFER_BUF + eax]
+    call copy_z_adv
+    mov byte [edi], 10
+    inc edi
+    mov ecx, edi
+    sub ecx, SSH_XFER_BUF
+    mov esi, term_tmp_name
+    mov edx, SSH_XFER_BUF
+    mov bl, 1
+    call fs_write_file
+    jnc .ap_err
+    mov esi, str_wr_ok
+    mov al, 2
+    call term_print
+    ret
+.ap_use:
+    mov esi, str_ap_use
+    mov al, 3
+    call term_print
+    ret
+.ap_err:
+    mov esi, str_wr_err
+    mov al, 4
+    call term_print
+    ret
+
+cmd_touch:
+    mov edi, term_tmp_name
+    mov ecx, 31
+    call term_next_tok
+    cmp byte [term_tmp_name], 0
+    je .tu_use
+    mov esi, term_tmp_name
+    call fs_find_file
+    jc .tu_ok
+    mov esi, term_tmp_name
+    mov edx, str_empty
+    xor ecx, ecx
+    mov bl, 1
+    call fs_write_file
+    jnc .tu_err
+.tu_ok:
+    mov esi, str_wr_ok
+    mov al, 2
+    call term_print
+    ret
+.tu_use:
+    mov esi, str_tu_use
+    mov al, 3
+    call term_print
+    ret
+.tu_err:
+    mov esi, str_wr_err
+    mov al, 4
+    call term_print
+    ret
+
+cmd_cp:
+    mov edi, scp_a1
+    mov ecx, 31
+    call term_next_tok
+    mov edi, scp_a2
+    mov ecx, 31
+    call term_next_tok
+    cmp byte [scp_a1], 0
+    je .cp_use
+    cmp byte [scp_a2], 0
+    je .cp_use
+    mov esi, scp_a1
+    mov edi, SSH_XFER_BUF
+    mov ecx, FS_MAX_SIZE
+    call fs_read_file
+    jnc .cp_nf
+    mov ecx, eax
+    mov esi, scp_a2
+    mov edx, SSH_XFER_BUF
+    mov bl, 1
+    call fs_write_file
+    jnc .cp_err
+    mov esi, str_cp_ok
+    mov al, 2
+    call term_print
+    ret
+.cp_use:
+    mov esi, str_cp_use
+    mov al, 3
+    call term_print
+    ret
+.cp_nf:
+    mov esi, str_cat_nf
+    mov al, 4
+    call term_print
+    ret
+.cp_err:
+    mov esi, str_wr_err
+    mov al, 4
+    call term_print
+    ret
+
+cmd_mv:
+    mov edi, scp_a1
+    mov ecx, 31
+    call term_next_tok
+    mov edi, scp_a2
+    mov ecx, 31
+    call term_next_tok
+    cmp byte [scp_a1], 0
+    je .mv_use
+    cmp byte [scp_a2], 0
+    je .mv_use
+    ; No-op if source and destination are the same filename (case-insensitive)
+    mov esi, scp_a1
+    mov edi, scp_a2
+    call str_icmp_eq
+    jnc .mv_do
+    mov esi, str_mv_ok
+    mov al, 2
+    call term_print
+    ret
+.mv_do:
+    mov esi, scp_a1
+    mov edi, SSH_XFER_BUF
+    mov ecx, FS_MAX_SIZE
+    call fs_read_file
+    jnc .mv_nf
+    mov ecx, eax
+    mov esi, scp_a2
+    mov edx, SSH_XFER_BUF
+    mov bl, 1
+    call fs_write_file
+    jnc .mv_err
+    mov esi, scp_a1
+    call fs_delete_file
+    mov esi, str_mv_ok
+    mov al, 2
+    call term_print
+    ret
+.mv_use:
+    mov esi, str_mv_use
+    mov al, 3
+    call term_print
+    ret
+.mv_nf:
+    mov esi, str_cat_nf
+    mov al, 4
+    call term_print
+    ret
+.mv_err:
+    mov esi, str_wr_err
+    mov al, 4
+    call term_print
+    ret
+
+cmd_stat:
+    mov edi, term_tmp_name
+    mov ecx, 31
+    call term_next_tok
+    cmp byte [term_tmp_name], 0
+    je .st_use
+    mov esi, term_tmp_name
+    call fs_find_file
+    jnc .st_nf
+    push edi
+    mov esi, term_tmp_name
+    mov edi, SSH_XFER_BUF
+    mov ecx, FS_MAX_SIZE
+    call fs_read_file
+    pop edi
+    mov [st_f_sz], eax
+    mov eax, [edi + FSE_START]
+    mov [st_f_lba], eax
+
+    mov edi, term_tmp_line
+    mov esi, str_st_sz
+    call copy_z_adv
+    mov eax, [st_f_sz]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov esi, str_st_lba
+    call copy_z_adv
+    mov eax, [st_f_lba]
+    call fmt_dec
+    mov esi, term_tmp_line
+    mov al, 1
+    call term_print
+
+    mov ecx, [st_f_sz]
+    call ssh_print_xfer_sum
+    ret
+.st_use:
+    mov esi, str_st_use
+    mov al, 3
+    call term_print
+    ret
+.st_nf:
+    mov esi, str_cat_nf
+    mov al, 4
+    call term_print
+    ret
+
+cmd_sha256:
+    mov edi, term_tmp_name
+    mov ecx, 31
+    call term_next_tok
+    cmp byte [term_tmp_name], 0
+    je .sh_use
+    mov esi, term_tmp_name
+    mov edi, SSH_XFER_BUF
+    mov ecx, FS_MAX_SIZE
+    call fs_read_file
+    jnc .sh_nf
+    mov esi, SSH_XFER_BUF
+    mov ecx, eax
+    mov edi, ssh_hk_fp
+    call sha256_hash
+    mov esi, ssh_hk_fp
+    mov edi, term_tmp_line
+    xor ecx, ecx
+.hx:
+    mov al, [esi + ecx]
+    call fmt_hex8_raw
+    add edi, 2
+    inc ecx
+    cmp ecx, 32
+    jb .hx
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    mov al, 2
+    call term_print
+    ret
+.sh_use:
+    mov esi, str_sh_use
+    mov al, 3
+    call term_print
+    ret
+.sh_nf:
+    mov esi, str_cat_nf
+    mov al, 4
+    call term_print
+    ret
+
+cmd_hexdump:
+    mov edi, term_tmp_name
+    mov ecx, 31
+    call term_next_tok
+    cmp byte [term_tmp_name], 0
+    je .hd_use
+    ; Optional decimal offset
+    xor eax, eax
+.hd_o:
+    mov bl, [esi]
+    cmp bl, ' '
+    jne .hd_n
+    inc esi
+    jmp .hd_o
+.hd_n:
+    mov bl, [esi]
+    cmp bl, '0'
+    jb .hd_od
+    cmp bl, '9'
+    ja .hd_od
+    imul eax, 10
+    sub bl, '0'
+    movzx ebx, bl
+    add eax, ebx
+    inc esi
+    jmp .hd_n
+.hd_od:
+    mov [hd_off], eax
+    mov esi, term_tmp_name
+    mov edi, SSH_XFER_BUF
+    mov ecx, FS_MAX_SIZE
+    call fs_read_file
+    jnc .hd_nf
+    mov [hd_sz], eax
+    mov edx, [hd_off]
+    mov ebp, 8                          ; 8 lines x 16 bytes = 128 bytes
+.row:
+    cmp edx, [hd_sz]
+    jae .done
+    mov edi, term_tmp_line
+    mov eax, edx
+    call fmt_hex16
+    add edi, 6
+    mov byte [edi], ' '
+    inc edi
+    ; 16 hex bytes (cap 12 for 64-col friendliness)
+    xor ecx, ecx
+.hx:
+    lea eax, [edx + ecx]
+    cmp eax, [hd_sz]
+    jae .hxp
+    mov al, [SSH_XFER_BUF + eax]
+    call fmt_hex8_raw
+    add edi, 2
+    mov byte [edi], ' '
+    inc edi
+    jmp .hxn
+.hxp:
+    mov word [edi], '  '
+    mov byte [edi + 2], ' '
+    add edi, 3
+.hxn:
+    inc ecx
+    cmp ecx, 16
+    jb .hx
+    mov byte [edi], '|'
+    inc edi
+    xor ecx, ecx
+.asc:
+    lea eax, [edx + ecx]
+    cmp eax, [hd_sz]
+    jae .ascd
+    mov al, [SSH_XFER_BUF + eax]
+    cmp al, 32
+    jb .dot
+    cmp al, 126
+    ja .dot
+    jmp .put
+.dot:
+    mov al, '.'
+.put:
+    mov [edi], al
+    inc edi
+    inc ecx
+    cmp ecx, 16
+    jb .asc
+.ascd:
+    mov byte [edi], 0
+    push edx
+    push ebp
+    mov esi, term_tmp_line
+    xor al, al
+    call term_print
+    pop ebp
+    pop edx
+    add edx, 16
+    dec ebp
+    jnz .row
+.done:
+    ret
+.hd_use:
+    mov esi, str_hd_use
+    mov al, 3
+    call term_print
+    ret
+.hd_nf:
+    mov esi, str_cat_nf
+    mov al, 4
+    call term_print
+    ret
+
 cmd_rm:
     cmp byte [esi], 0
     jne .rm_go
@@ -1234,14 +3494,11 @@ cmd_save:
     ret
 
 cmd_install:
-    ; Check args: empty -> list drives & warn
     cmp byte [esi], 0
     je .list_drives
-    ; Check "YES" (drive 0)
     mov edi, str_fmt_yes
     call str_icmp_eq
     jc .inst_0
-    ; Check "<digit> YES"
     mov al, [esi]
     cmp al, '0'
     jb .list_drives
@@ -1281,7 +3538,6 @@ cmd_install:
     mov al, 4
     call term_print
     ret
-
 .list_drives:
     mov esi, str_inst_hdr
     mov al, 1
@@ -1300,7 +3556,6 @@ cmd_install:
     jae .ld_warn
     imul ebx, ecx, ATA_DRV_SZ
     add ebx, ata_drive_table
-    ; Format "  <idx>: <model> (<MB> MB)" in term_tmp_line
     mov edi, term_tmp_line
     mov byte [edi + 0], ' '
     mov byte [edi + 1], ' '
@@ -1334,6 +3589,171 @@ cmd_install:
 .ld_warn:
     mov esi, str_inst_warn
     mov al, 3
+    call term_print
+    ret
+
+cmd_greenhouse:
+    cmp byte [esi], 0
+    je .gh_open
+    mov edi, gh_url_buf
+    xor ecx, ecx
+.gh_cp:
+    lodsb
+    test al, al
+    jz .gh_cpd
+    cmp al, ' '
+    je .gh_cpd
+    cmp ecx, GH_URL_MAX - 1
+    jae .gh_cpd
+    mov [edi], al
+    inc edi
+    inc ecx
+    jmp .gh_cp
+.gh_cpd:
+    mov byte [edi], 0
+    mov [gh_url_len], ecx
+    mov edi, WIN_GREENHOUSE
+    call win_restore_and_focus
+    call term_live_flush
+    call gh_fetch_status
+    jmp .gh_stat
+.gh_open:
+    call gh_open_window
+.gh_stat:
+    mov esi, gh_status_msg
+    mov al, 2
+    cmp byte [gh_http_ok], 1
+    je .gh_pr
+    mov al, 3
+.gh_pr:
+    call term_print
+    mov byte [gui_full_dirty], 1
+    ret
+
+cmd_gcal:
+    cmp byte [esi], 0
+    je .gc_status
+
+    mov edi, str_gc_s_sync
+    call str_icmp_eq
+    jc .gc_sync
+    mov edi, str_gc_s_demo
+    call str_icmp_eq
+    jc .gc_demo
+    mov edi, str_gc_s_save
+    call str_icmp_eq
+    jc .gc_save
+    mov edi, str_gc_s_mode
+    call str_prefix_ci
+    jc .gc_mode
+    mov edi, str_gc_s_url
+    call str_prefix_ci
+    jc .gc_url
+    mov edi, str_gc_s_tok
+    call str_prefix_ci
+    jc .gc_tok
+    mov edi, str_gc_s_tz
+    call str_prefix_ci
+    jc .gc_tz
+    mov esi, str_gc_cli_us
+    mov al, 3
+    call term_print
+    ret
+
+.gc_sync:
+    call gcal_sync_current_view
+    mov esi, gcal_status_buf
+    mov al, 2
+    call term_print
+    ret
+.gc_demo:
+    call gcal_load_demo_ics
+    mov esi, gcal_status_buf
+    mov al, 2
+    call term_print
+    ret
+.gc_save:
+    call fs_save_gcal
+    mov esi, str_gc_cli_sv
+    mov al, 2
+    call term_print
+    ret
+.gc_mode:
+    add esi, 5
+    mov edi, str_gc_m_off
+    call str_icmp_eq
+    jnc .gm1
+    mov byte [gcal_mode], 0
+    jmp .gc_status
+.gm1:
+    mov edi, str_gc_m_br
+    call str_icmp_eq
+    jnc .gm2
+    mov byte [gcal_mode], 1
+    jmp .gc_status
+.gm2:
+    mov edi, str_gc_m_oa
+    call str_icmp_eq
+    jnc .gm3
+    mov byte [gcal_mode], 2
+    jmp .gc_status
+.gm3:
+    mov edi, str_gc_m_ics
+    call str_icmp_eq
+    jnc .gc_usage
+    mov byte [gcal_mode], 3
+    jmp .gc_status
+.gc_url:
+    add esi, 4
+    mov edi, gcal_url
+    mov ecx, GCAL_URL_MAX
+    call gcal_copy_n
+    jmp .gc_status
+.gc_tok:
+    add esi, 6
+    mov edi, gcal_token
+    mov ecx, GCAL_TOK_MAX
+    call gcal_copy_n
+    jmp .gc_status
+.gc_tz:
+    add esi, 3
+    call gcal_parse_sint
+    mov [gcal_tz_offset], eax
+    jmp .gc_status
+.gc_usage:
+    mov esi, str_gc_cli_us
+    mov al, 3
+    call term_print
+    ret
+.gc_status:
+    mov esi, str_gc_cli_st
+    mov al, 2
+    cmp byte [gcal_selftest_ok], 1
+    je .gs_d
+    mov esi, str_gc_cli_sf
+    mov al, 4
+.gs_d:
+    call term_print
+    mov edi, term_tmp_line
+    mov esi, str_gc_cli_m
+    call copy_z_adv
+    movzx eax, byte [gcal_mode]
+    add al, '0'
+    mov [edi], al
+    mov byte [edi + 1], 0
+    mov esi, term_tmp_line
+    mov al, 1
+    call term_print
+    mov edi, term_tmp_line
+    mov esi, str_gc_cli_tz
+    call copy_z_adv
+    mov eax, [gcal_tz_offset]
+    call gcal_fmt_sint
+    mov esi, term_tmp_line
+    xor al, al
+    call term_print
+    mov esi, gcal_status_buf
+    mov al, 2
     call term_print
     ret
 
@@ -1453,7 +3873,6 @@ cmd_tls:
     mov al, 1
     call term_print
     call term_live_flush
-
     mov esi, term_tmp_name
     call net_parse_ipv4
     jc .t_got_ip
@@ -1494,94 +3913,543 @@ cmd_tls:
     call term_print
     ret
 
-; ----------------------------------------------------------------------------
+; Execute a command string directly (used by GUI Run dialog)
+term_exec_string:
+    pushad
+    mov edi, term_in_buf
+    xor ecx, ecx
+.es_cp:
+    lodsb
+    test al, al
+    jz .es_d
+    cmp ecx, TERM_IN_MAX - 1
+    jae .es_d
+    mov [edi], al
+    inc edi
+    inc ecx
+    jmp .es_cp
+.es_d:
+    mov byte [edi], 0
+    mov [term_in_len], ecx
+    mov [term_in_cur], ecx
+    test ecx, ecx
+    jz .es_done
+    mov edi, term_tmp_line
+    mov esi, str_tm_prompt
+    call copy_z_adv
+    mov esi, term_in_buf
+    call copy_z_adv
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    mov al, 1
+    call term_print
+    mov esi, term_in_buf
+    call term_hist_push
+    call term_dispatch
+    mov byte [term_in_buf], 0
+    mov dword [term_in_len], 0
+    mov dword [term_in_cur], 0
+.es_done:
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+
+copy_z_lim120:
+    push eax
+    push ecx
+    mov ecx, 119
+.l:
+    lodsb
+    test al, al
+    jz .d
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .l
+.d:
+    mov byte [edi], 0
+    pop ecx
+    pop eax
+    ret
+
+; ============================================================================
 ; draw_client_term: EAX=cx, EBX=cy, ECX=cw, EDX=ch
-; ----------------------------------------------------------------------------
+; ============================================================================
 draw_client_term:
     mov [cli_x], eax
     mov [cli_y], ebx
     mov [cli_w], ecx
     mov [cli_h], edx
 
-    ; Deep retro console background
+    ; Dynamic cols/rows from window size
+    mov edi, ecx
+    sub edi, 20
+    shr edi, 3
+    cmp edi, 20
+    jae .c_ok
+    mov edi, 20
+.c_ok:
+    cmp edi, 120
+    jbe .c_cap
+    mov edi, 120
+.c_cap:
+    mov [term_cols], edi
+
+    mov edi, edx
+    sub edi, TERM_STATUS_H + 10
+    mov eax, edi
+    xor edx, edx
+    mov esi, 17
+    div esi
+    dec eax                             ; reserve 1 row for live prompt / partial line
+    cmp eax, 6
+    jae .r_ok
+    mov eax, 6
+.r_ok:
+    mov [term_rows], eax
+
+    ; Background fill
+    mov eax, [cli_x]
+    mov ebx, [cli_y]
+    mov ecx, [cli_w]
+    mov edx, [cli_h]
     mov esi, 0x0007121A
     call gfx_fill_rect
 
-    ; Compute start line index for bottom TERM_VISIBLE lines
+    ; Compute visible slice [start_idx .. end_idx)
     mov eax, [term_line_cnt]
-    xor edx, edx
-    cmp eax, TERM_VISIBLE
-    jbe .start_ok
+    sub eax, [term_scroll_off]
+    jns .end_ok
+    xor eax, eax
+.end_ok:
+    mov [td_end_idx], eax
     mov edx, eax
-    sub edx, TERM_VISIBLE
-.start_ok:
+    sub edx, [term_rows]
+    jns .st_ok
+    xor edx, edx
+.st_ok:
     mov ebx, [cli_y]
-    add ebx, 6
+    add ebx, 4
     mov ecx, edx
 .line_loop:
-    cmp ecx, [term_line_cnt]
-    jae .draw_prompt
+    cmp ecx, [td_end_idx]
+    jae .draw_live
     push ecx
     mov esi, ecx
     imul esi, TERM_LINE_SZ
     add esi, TERM_BUF_ADDR
     movzx edi, byte [esi]
-    cmp edi, 4
-    jbe .col_ok
-    xor edi, edi
-.col_ok:
+    and edi, 7
     mov edi, [term_colors + edi*4]
     inc esi
+    mov ecx, [term_cols]
+    cmp ecx, 126
+    jbe .dl_c1
+    mov ecx, 126
+.dl_c1:
+    mov edi, term_draw_line
+.dl_cp1:
+    test ecx, ecx
+    jz .dl_e1
+    lodsb
+    test al, al
+    jz .dl_e1
+    mov [edi], al
+    inc edi
+    dec ecx
+    jmp .dl_cp1
+.dl_e1:
+    mov byte [edi], 0
+    mov esi, term_draw_line
     mov eax, [cli_x]
-    add eax, 8
+    add eax, 6
     call gfx_draw_string
-    add ebx, 18
+    add ebx, 17
     pop ecx
     inc ecx
     jmp .line_loop
 
-.draw_prompt:
+.draw_live:
+    ; Skip live prompt if scrolled up into history? Still show bottom line
+    cmp byte [ssh_state], SSH_ST_SHELL
+    je .draw_ssh_cur
+    cmp byte [term_pw_mode], 1
+    je .draw_pw_prompt
+
+    ; Normal local prompt with cursor & horizontal scrolling
     mov eax, [cli_x]
-    add eax, 8
+    add eax, 6
     mov esi, str_tm_prompt
     mov edi, 0x0000F0FF
     call gfx_draw_string
     add eax, 80
-    mov esi, term_in_buf
+
+    ; Visible chars in input line
+    mov ecx, [term_cols]
+    sub ecx, 11
+    cmp ecx, 10
+    jae .ic_ok
+    mov ecx, 10
+.ic_ok:
+    mov edx, [term_in_cur]
+    xor esi, esi                        ; input view offset
+    cmp edx, ecx
+    jb .vo_ok
+    mov esi, edx
+    sub esi, ecx
+    inc esi
+.vo_ok:
+    push esi
+    lea esi, [term_in_buf + esi]
+    mov edi, term_draw_line
+    mov ecx, [term_cols]
+    sub ecx, 11
+    cmp ecx, 126
+    jbe .in_c1
+    mov ecx, 126
+.in_c1:
+    test ecx, ecx
+    jle .in_e1
+.in_cp1:
+    lodsb
+    test al, al
+    jz .in_e1
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .in_cp1
+.in_e1:
+    mov byte [edi], 0
+    mov eax, [cli_x]
+    add eax, 86
+    mov esi, term_draw_line
     mov edi, 0x00FFFFFF
     call gfx_draw_string
+    pop esi
 
-    ; Blinking cursor
     cmp dword [cur_win_active], 1
-    jne .done
+    jne .draw_scrollbar
     cmp byte [cursor_blink], 1
-    jne .done
-    mov esi, term_in_buf
-    call str_len
-    lea eax, [eax*8]
-    add eax, [cli_x]
-    add eax, 88
+    jne .draw_scrollbar
+    mov edx, [term_in_cur]
+    sub edx, esi
+    lea eax, [eax + edx*8]
     mov ecx, 8
-    mov edx, 16
+    mov edx, 15
     mov esi, 0x0000F0FF
     call gfx_fill_rect
+    jmp .draw_scrollbar
+
+.draw_ssh_cur:
+    mov esi, term_cur_line
+    mov edi, term_draw_line
+    mov ecx, [term_cols]
+    cmp ecx, 126
+    jbe .sc_c1
+    mov ecx, 126
+.sc_c1:
+    test ecx, ecx
+    jz .sc_e1
+.sc_cp1:
+    lodsb
+    test al, al
+    jz .sc_e1
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .sc_cp1
+.sc_e1:
+    mov byte [edi], 0
+    mov eax, [cli_x]
+    add eax, 6
+    movzx edi, byte [term_cur_attr]
+    and edi, 7
+    mov edi, [term_colors + edi*4]
+    mov esi, term_draw_line
+    call gfx_draw_string
+    cmp dword [cur_win_active], 1
+    jne .draw_scrollbar
+    cmp byte [cursor_blink], 1
+    jne .draw_scrollbar
+    mov edx, [term_cur_col]
+    lea eax, [eax + edx*8]
+    mov ecx, 8
+    mov edx, 15
+    mov esi, 0x0000F0FF
+    call gfx_fill_rect
+    jmp .draw_scrollbar
+
+.draw_pw_prompt:
+    mov edi, term_tmp_line
+    mov esi, str_pw_pfx
+    call copy_z_adv
+    mov esi, ssh_p_user
+    call copy_z_adv
+    mov byte [edi], '@'
+    inc edi
+    mov esi, ssh_p_host
+    call copy_z_adv
+    mov word [edi], ': '
+    mov byte [edi + 2], 0
+    mov eax, [cli_x]
+    add eax, 6
+    mov esi, term_tmp_line
+    mov edi, 0x00FFB800
+    call gfx_draw_string
+    push eax
+    mov esi, term_tmp_line
+    call str_len
+    pop edx
+    lea eax, [edx + eax*8]
+    ; Draw masked '*' for each entered password char
+    mov ecx, [term_pw_len]
+    test ecx, ecx
+    jz .pw_cur
+    push eax
+    mov edi, term_pw_stars
+    cmp ecx, 48
+    jbe .ps_ok
+    mov ecx, 48
+.ps_ok:
+    mov al, '*'
+    rep stosb
+    mov byte [edi], 0
+    pop eax
+    mov esi, term_pw_stars
+    mov edi, 0x00FFFFFF
+    call gfx_draw_string
+.pw_cur:
+    cmp dword [cur_win_active], 1
+    jne .draw_scrollbar
+    cmp byte [cursor_blink], 1
+    jne .draw_scrollbar
+    mov ecx, [term_pw_len]
+    lea eax, [eax + ecx*8]
+    mov ecx, 8
+    mov edx, 15
+    mov esi, 0x00FFB800
+    call gfx_fill_rect
+
+.draw_scrollbar:
+    mov eax, [cli_x]
+    add eax, [cli_w]
+    sub eax, 8
+    mov ebx, [cli_y]
+    mov ecx, 8
+    mov edx, [cli_h]
+    sub edx, TERM_STATUS_H
+    mov esi, 0x000E2434
+    call gfx_fill_rect
+
+    ; Scroll thumb
+    mov ecx, [term_line_cnt]
+    cmp ecx, [term_rows]
+    jbe .draw_status
+    mov ebp, edx
+    shr ebp, 2
+    cmp ebp, 14
+    jae .th_ok
+    mov ebp, 14
+.th_ok:
+    mov ebx, [term_line_cnt]
+    sub ebx, [term_rows]                ; max_scroll (> 0)
+    jle .draw_status
+    mov eax, ebx
+    sub eax, [term_scroll_off]          ; pos = max_scroll - scroll_off
+    jns .tp_ok
+    xor eax, eax
+.tp_ok:
+    mov esi, edx                        ; track_h
+    sub esi, ebp                        ; rng = track_h - thumb_h
+    jns .tr_ok
+    xor esi, esi
+.tr_ok:
+    push edx
+    imul eax, esi                       ; pos * rng
+    xor edx, edx
+    div ebx                             ; (pos * rng) / max_scroll
+    pop edx
+    mov ebx, [cli_y]
+    add ebx, eax
+    mov eax, [cli_x]
+    add eax, [cli_w]
+    sub eax, 7
+    mov ecx, 6
+    mov edx, ebp
+    mov esi, 0x0000A8C8
+    call gfx_fill_rect
+
+.draw_status:
+    mov eax, [cli_x]
+    mov ebx, [cli_y]
+    add ebx, [cli_h]
+    sub ebx, TERM_STATUS_H
+    mov ecx, [cli_w]
+    mov edx, TERM_STATUS_H
+    mov esi, 0x000C2030
+    call gfx_fill_rect
+    mov esi, 0x00244860
+    call gfx_hline
+
+    ; Left status text
+    mov edi, term_tmp_line
+    cmp byte [ssh_tcp_open], 1
+    jne .st_local
+    mov esi, str_sb_ssh
+    call copy_z_adv
+    mov esi, ssh_user_buf
+    call copy_z_adv
+    mov byte [edi], '@'
+    inc edi
+    mov esi, ssh_host_buf
+    call copy_z_adv
+    mov esi, str_sb_gcm
+    cmp byte [ssh_tx_cipher], SSH_CIPHER_GCM
+    je .st_c
+    mov esi, str_sb_ctr
+.st_c:
+    call copy_z_adv
+    jmp .st_scr
+.st_local:
+    mov esi, str_sb_local
+    call copy_z_adv
+    cmp byte [fs_mounted], 1
+    jne .st_scr
+    mov esi, str_sb_fs
+    call copy_z_adv
+.st_scr:
+    cmp dword [term_scroll_off], 0
+    je .st_end
+    mov word [edi], ' -'
+    add edi, 2
+    mov eax, [term_scroll_off]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+.st_end:
+    mov byte [edi], 0
+    mov eax, [cli_x]
+    add eax, 8
+    mov ebx, [cli_y]
+    add ebx, [cli_h]
+    sub ebx, TERM_STATUS_H - 3
+    mov esi, term_tmp_line
+    mov edi, 0x0000F0FF
+    cmp byte [ssh_tcp_open], 1
+    jne .st_col
+    mov edi, 0x0050E890
+.st_col:
+    call gfx_draw_string
+
+    ; Right status bar buttons: [Up] [Dn] [Clr] and [Disc] when SSH active
+    mov eax, [cli_x]
+    add eax, [cli_w]
+    sub eax, 48
+    mov ebx, [cli_y]
+    add ebx, [cli_h]
+    sub ebx, TERM_STATUS_H - 2
+    mov ecx, 44
+    mov edx, 18
+    mov esi, str_tbtn_clr
+    call draw_term_btn
+
+    sub eax, 40
+    mov ecx, 36
+    mov esi, str_btn_dn
+    call draw_term_btn
+
+    sub eax, 40
+    mov ecx, 36
+    mov esi, str_btn_up
+    call draw_term_btn
+
+    cmp byte [ssh_tcp_open], 1
+    jne .done
+    sub eax, 56
+    mov ecx, 52
+    mov esi, str_btn_disc
+    call draw_term_btn
 .done:
     popad
     ret
 
-; ----------------------------------------------------------------------------
-; Terminal Data & Extensible Command Dispatch Table
-; ----------------------------------------------------------------------------
-term_line_cnt:  dd 0
-term_in_len:    dd 0
-term_arg_ptr:   dd 0
-ping_target:    dd 0
-ping_recv_cnt:  dd 0
+draw_term_btn:
+    pushad
+    push esi
+    mov esi, 0x00183448
+    call gfx_fill_rect
+    mov esi, 0x0000A8C8
+    call gfx_rect_outline
+    pop esi
+    add eax, 6
+    add ebx, 1
+    mov edi, 0x00E0F0FF
+    call gfx_draw_string
+    popad
+    ret
 
-term_in_buf:    times 64 db 0
-term_last_cmd:  times 64 db 0
-term_tmp_line:  times 96 db 0
-term_tmp_name:  times 68 db 0
+; ============================================================================
+; Terminal State & Command Table
+; ============================================================================
+term_cols:          dd 74
+term_rows:          dd 19
+term_line_cnt:      dd 0
+term_scroll_off:    dd 0
+term_in_len:        dd 0
+term_in_cur:        dd 0
+term_arg_ptr:       dd 0
+term_hist_cnt:      dd 0
+term_hist_pos:      dd 0
+term_cur_len:       dd 0
+term_cur_col:       dd 0
+term_cur_attr:      db 0
+term_esc_state:     db 0
+term_csi_len:       dd 0
+term_pw_mode:       db 0
+term_pw_action:     db 0
+term_pw_len:        dd 0
+term_redir_active:  db 0
+term_redir_append:  db 0
+term_redir_len:     dd 0
+td_end_idx:         dd 0
+tc_pfx_ptr:         dd 0
+tc_pfx_len:         dd 0
+tc_word_off:        dd 0
+st_f_sz:            dd 0
+st_f_lba:           dd 0
+hd_off:             dd 0
+hd_sz:              dd 0
+ssh_pend_ip:        dd 0
+ssh_opt_port:       dw 0
+ssh_p_port:         dw 22
+ping_target:        dd 0
+ping_recv_cnt:      dd 0
+
+term_in_buf:        times 128 db 0
+term_cmd_work:      times 128 db 0
+term_last_cmd:      times 128 db 0
+term_cur_line:      times 128 db 0
+term_csi_buf:       times 32 db 0
+term_tmp_line:      times 128 db 0
+term_draw_line:     times 128 db 0
+term_tmp_name:      times 68 db 0
+term_redir_file:    times 36 db 0
+term_pw_buf:        times 68 db 0
+term_pw_stars:      times 52 db 0
+ssh_p_raw:          times 100 db 0
+ssh_p_user:         times 36 db 0
+ssh_p_host:         times 68 db 0
+ssh_p_tok1:         times 100 db 0
+ssh_p_tok2:         times 128 db 0
+ssh_p_arg1:         times 128 db 0
+ssh_p_arg2:         times 128 db 0
+scp_a1:             times 100 db 0
+scp_a2:             times 100 db 0
+scp_a3:             times 100 db 0
+
+; 8-color ANSI SGR -> HackOS palette map (blk,red,grn,yel,blu,mag,cyn,wht)
+term_ansi_map:      db 7, 4, 2, 3, 6, 5, 1, 0
 
 term_colors:
     dd 0x00E0F0FF                       ; 0: white
@@ -1589,46 +4457,231 @@ term_colors:
     dd 0x0050E890                       ; 2: green
     dd 0x00FFB800                       ; 3: amber
     dd 0x00FF5050                       ; 4: red
+    dd 0x00E070FF                       ; 5: magenta
+    dd 0x005599FF                       ; 6: blue
+    dd 0x008899AA                       ; 7: gray
 
 term_cmd_table:
-    dd str_c_help,   cmd_help,      str_h_help
-    dd str_c_ping,   cmd_ping,      str_h_ping
-    dd str_c_ifc,    cmd_ifconfig,  str_h_ifc
-    dd str_c_wifi,   cmd_wifi,      str_h_wifi
-    dd str_c_tls,    cmd_tls,       str_h_tls
-    dd str_c_gem,    cmd_gemini,    str_h_gem
-    dd str_c_inst,   cmd_install,   str_h_inst
-    dd str_c_dhcp,   cmd_dhcp,      str_h_dhcp
-    dd str_c_ns,     cmd_nslookup,  str_h_ns
-    dd str_c_dns,    cmd_dns,       str_h_dns
-    dd str_c_arp,    cmd_arp,       str_h_arp
-    dd str_c_browse, cmd_browse,    str_h_browse
-    dd str_c_disk,   cmd_diskinfo,  str_h_disk
-    dd str_c_fmt,    cmd_format,    str_h_fmt
-    dd str_c_ls,     cmd_ls,        str_h_ls
-    dd str_c_cat,    cmd_cat,       str_h_cat
-    dd str_c_write,  cmd_write,     str_h_write
-    dd str_c_rm,     cmd_rm,        str_h_rm
-    dd str_c_save,   cmd_save,      str_h_save
-    dd str_c_cal,    cmd_calibrate, str_h_cal
-    dd str_c_sys,    cmd_sysinfo,   str_h_sys
-    dd str_c_pci,    cmd_pci,       str_h_pci
-    dd str_c_echo,   cmd_echo,      str_h_echo
-    dd str_c_chime,  cmd_chime,     str_h_chime
-    dd str_c_cls,    cmd_clear,     str_h_cls
-    dd str_c_reb,    cmd_reboot,    str_h_reb
+    dd str_c_help,    cmd_help,      str_h_help
+    dd str_c_ssh,     cmd_ssh,       str_h_ssh
+    dd str_c_scp,     cmd_scp,       str_h_scp
+    dd str_c_sftp,    cmd_sftp,      str_h_sftp
+    dd str_c_hosts,   cmd_hosts,     str_h_hosts
+    dd str_c_ping,    cmd_ping,      str_h_ping
+    dd str_c_ifc,     cmd_ifconfig,  str_h_ifc
+    dd str_c_wifi,    cmd_wifi,      str_h_wifi
+    dd str_c_tls,     cmd_tls,       str_h_tls
+    dd str_c_gem,     cmd_gemini,    str_h_gem
+    dd str_c_gcal,    cmd_gcal,      str_h_gcal
+    dd str_c_gh,      cmd_greenhouse, str_h_gh
+    dd str_c_inst,    cmd_install,   str_h_inst
+    dd str_c_dhcp,    cmd_dhcp,      str_h_dhcp
+    dd str_c_ns,      cmd_nslookup,  str_h_ns
+    dd str_c_dns,     cmd_dns,       str_h_dns
+    dd str_c_arp,     cmd_arp,       str_h_arp
+    dd str_c_browse,  cmd_browse,    str_h_browse
+    dd str_c_paint,   cmd_paint,     str_h_paint
+    dd str_c_edit,    cmd_edit,      str_h_edit
+    dd str_c_disk,    cmd_diskinfo,  str_h_disk
+    dd str_c_fmt,     cmd_format,    str_h_fmt
+    dd str_c_ls,      cmd_ls,        str_h_ls
+    dd str_c_cat,     cmd_cat,       str_h_cat
+    dd str_c_write,   cmd_write,     str_h_write
+    dd str_c_append,  cmd_append,    str_h_append
+    dd str_c_touch,   cmd_touch,     str_h_touch
+    dd str_c_cp,      cmd_cp,        str_h_cp
+    dd str_c_mv,      cmd_mv,        str_h_mv
+    dd str_c_rm,      cmd_rm,        str_h_rm
+    dd str_c_stat,    cmd_stat,      str_h_stat
+    dd str_c_sha256,  cmd_sha256,    str_h_sha256
+    dd str_c_hex,     cmd_hexdump,   str_h_hex
+    dd str_c_save,    cmd_save,      str_h_save
+    dd str_c_hist,    cmd_history,   str_h_hist
+    dd str_c_date,    cmd_date,      str_h_date
+    dd str_c_mem,     cmd_mem,       str_h_mem
+    dd str_c_cal,     cmd_calibrate, str_h_cal
+    dd str_c_sys,     cmd_sysinfo,   str_h_sys
+    dd str_c_pci,     cmd_pci,       str_h_pci
+    dd str_c_echo,    cmd_echo,      str_h_echo
+    dd str_c_chime,   cmd_chime,     str_h_chime
+    dd str_c_cls,     cmd_clear,     str_h_cls
+    dd str_c_reb,     cmd_reboot,    str_h_reb
     dd 0, 0, 0
 
+; Command names & short help
 str_c_help:     db "help", 0
-str_h_help:     db "list commands", 0
+str_h_help:     db "[ssh|fs|net]", 0
+str_c_ssh:      db "ssh", 0
+str_h_ssh:      db "[-p port] user@host [cmd]", 0
+str_c_scp:      db "scp", 0
+str_h_scp:      db "copy files over SSH", 0
+str_c_sftp:     db "sftp", 0
+str_h_sftp:     db "ls/get/put/rm remote", 0
+str_c_hosts:    db "hosts", 0
+str_h_hosts:    db "SSH bookmarks", 0
 str_c_ping:     db "ping", 0
-str_h_ping:     db "<ip|gateway|localhost>", 0
+str_h_ping:     db "<ip|host>", 0
 str_c_ifc:      db "ifconfig", 0
-str_h_ifc:      db "show NIC & IP", 0
+str_h_ifc:      db "NIC & IP", 0
 str_c_wifi:     db "wifi", 0
-str_h_wifi:     db "[set <ssid> <pass>|scan|connect]", 0
+str_h_wifi:     db "[set|scan|connect]", 0
 str_c_tls:      db "tls", 0
 str_h_tls:      db "[host] TLS 1.3 test", 0
+str_c_gem:      db "gemini", 0
+str_h_gem:      db "Gemini AI", 0
+str_c_gcal:     db "gcal", 0
+str_h_gcal:     db "Gmail Calendar", 0
+str_gc_s_sync:  db "sync", 0
+str_gc_s_demo:  db "demo", 0
+str_gc_s_save:  db "save", 0
+str_gc_s_mode:  db "mode ", 0
+str_gc_s_url:   db "url ", 0
+str_gc_s_tok:   db "token ", 0
+str_gc_s_tz:    db "tz ", 0
+str_gc_m_off:   db "off", 0
+str_gc_m_br:    db "bridge", 0
+str_gc_m_oa:    db "oauth", 0
+str_gc_m_ics:   db "ics", 0
+str_gc_cli_st:  db "Self-test: PASS", 0
+str_gc_cli_sf:  db "Self-test: FAIL", 0
+str_gc_cli_m:   db "Mode (0=Off,1=Br,2=OA,3=ICS): ", 0
+str_gc_cli_tz:  db "TZ offset: ", 0
+str_gc_cli_sv:  db "Saved gcal.cfg to HackFS.", 0
+str_gc_cli_us:  db "Usage: gcal [sync|demo|mode <off|bridge|oauth|ics>|url|token|tz|save]", 0
+str_c_gh:       db "greenhouse", 0
+str_h_gh:       db "Greenhouse Hub", 0
+str_c_inst:     db "install", 0
+str_h_inst:     db "[idx] YES", 0
+str_c_dhcp:     db "dhcp", 0
+str_h_dhcp:     db "request IP", 0
+str_c_ns:       db "nslookup", 0
+str_h_ns:       db "<domain>", 0
+str_c_dns:      db "dns", 0
+str_h_dns:      db "[flush|host]", 0
+str_c_arp:      db "arp", 0
+str_h_arp:      db "gateway MAC", 0
+str_c_browse:   db "browse", 0
+str_h_browse:   db "<url>", 0
+str_c_paint:    db "paint", 0
+str_h_paint:    db "[file.bmp] Paint", 0
+str_c_edit:     db "edit", 0
+str_h_edit:     db "[file] Notepad", 0
+str_edit_ok:    db "Opened in Notepad.", 0
+str_c_disk:     db "diskinfo", 0
+str_h_disk:     db "ATA/HackFS", 0
+str_c_fmt:      db "format", 0
+str_h_fmt:      db "YES", 0
+str_c_ls:       db "ls", 0
+str_h_ls:       db "list files", 0
+str_c_cat:      db "cat", 0
+str_h_cat:      db "<file>", 0
+str_c_write:    db "write", 0
+str_h_write:    db "<file> <text>", 0
+str_c_append:   db "append", 0
+str_h_append:   db "<file> <text>", 0
+str_c_touch:    db "touch", 0
+str_h_touch:    db "<file>", 0
+str_c_cp:       db "cp", 0
+str_h_cp:       db "<src> <dst>", 0
+str_c_mv:       db "mv", 0
+str_h_mv:       db "<src> <dst>", 0
+str_c_rm:       db "rm", 0
+str_h_rm:       db "<file>", 0
+str_c_stat:     db "stat", 0
+str_h_stat:     db "<file>", 0
+str_c_sha256:   db "sha256", 0
+str_h_sha256:   db "<file>", 0
+str_c_hex:      db "hexdump", 0
+str_h_hex:      db "<file> [off]", 0
+str_c_save:     db "save", 0
+str_h_save:     db "save OS state", 0
+str_c_hist:     db "history", 0
+str_h_hist:     db "command history", 0
+str_c_date:     db "date", 0
+str_h_date:     db "RTC date/time", 0
+str_c_mem:      db "mem", 0
+str_h_mem:      db "buffers & self-tests", 0
+str_c_cal:      db "calibrate", 0
+str_h_cal:      db "Wacom cal", 0
+str_c_sys:      db "sysinfo", 0
+str_h_sys:      db "CPU & uptime", 0
+str_c_pci:      db "pci", 0
+str_h_pci:      db "PCI devices", 0
+str_c_echo:     db "echo", 0
+str_h_echo:     db "<text>", 0
+str_c_chime:    db "chime", 0
+str_h_chime:    db "speaker test", 0
+str_c_cls:      db "clear", 0
+str_h_cls:      db "clear screen", 0
+str_c_reb:      db "reboot", 0
+str_h_reb:      db "restart", 0
+
+str_hc_ssh:     db "ssh", 0
+str_hc_fs:      db "fs", 0
+str_hc_net:     db "net", 0
+str_hsum_1:     db "  SSH : ssh scp sftp hosts (try 'help ssh')", 0
+str_hsum_2:     db "  FS  : ls cat write append cp mv rm stat sha256 hexdump", 0
+str_hsum_3:     db "  Net : ifconfig ping dhcp arp dns nslookup wifi tls", 0
+str_hsum_4:     db "  Sys : sysinfo mem date pci history browse gemini clear", 0
+str_hsum_5:     db "  Tip : Tab=complete PgUp/Dn=scroll > / >> =save", 0
+str_hs_1:       db "SSH / SCP / SFTP Commands:", 0
+str_hs_2:       db "  ssh [-p port] [user@]host[:port] [cmd]", 0
+str_hs_3:       db "  scp [-P port] <local> <user@host:remote>", 0
+str_hs_4:       db "  sftp [-P port] <ls|get|put|rm> ...  | hosts add/rm/ls", 0
+str_hf_1:       db "HackFS Commands:", 0
+str_hf_2:       db "  ls  cat <f>  write <f> <t>  append <f> <t>  touch <f>", 0
+str_hf_3:       db "  cp <s> <d>  mv <s> <d>  rm <f>  stat <f>  sha256 <f>", 0
+str_hf_4:       db "  hexdump <f> [off]  diskinfo  format YES  save", 0
+str_hn_1:       db "Network Commands:", 0
+str_hn_2:       db "  ifconfig  dhcp  arp  ping <ip|host>  nslookup <host>", 0
+str_hn_3:       db "  dns [flush|host]  wifi [set|scan|connect]  tls [host]", 0
+
+str_ssh_def_user:   db "root", 0
+str_ssh_connecting: db "Connecting SSH-2...", 0
+str_ssh_sh_ok:      db "SSH connected (~. or exit to disconnect).", 0
+str_ssh_st_ok:      db "SSH2: X25519+GCM+CTR+HMAC+mpint PASS", 0
+str_ssh_st_no:      db "SSH2: SELF-TEST FAIL", 0
+str_ssh_usage:      db "Usage: ssh [-p port] [user@]host[:port] [cmd]", 0
+str_scp_usage:      db "Usage: scp [-P port] <src> <dst> (use host:path)", 0
+str_sftp_usage:     db "Usage: sftp [-P port] <ls|get|put|rm> ...", 0
+str_sftp_fail:      db "SFTP subsystem failed.", 0
+str_scp_fallback:   db "SFTP unavailable, using legacy SCP...", 0
+str_hosts_use:      db "Usage: hosts [ls | add <alias> <user@host[:port]> | rm <alias>]", 0
+str_hosts_empty:    db "(no saved SSH hosts)", 0
+str_hosts_ok:       db "Host bookmark saved.", 0
+str_ws_put:         db "put", 0
+str_ws_get:         db "get", 0
+str_ws_ls:          db "ls", 0
+str_ws_rm:          db "rm", 0
+str_ws_add:         db "add", 0
+
+str_pw_pfx:     db "Password for ", 0
+str_tm_cancel:  db "^C (cancelled)", 0
+str_tm_caret_c: db "^C", 0
+str_sb_local:   db "LOCAL", 0
+str_sb_fs:      db " | HackFS", 0
+str_sb_ssh:     db "SSH: ", 0
+str_sb_gcm:     db " [GCM]", 0
+str_sb_ctr:     db " [CTR]", 0
+str_btn_up:     db "Up", 0
+str_btn_dn:     db "Dn", 0
+str_tbtn_clr:   db "Clr", 0
+str_btn_disc:   db "Disc", 0
+
+str_mem_1:      db "Buffers: Term 32KB (256x128) | SSH TX/RX/Xfer 64KB ea", 0
+str_mem_2:      db "SSH2: X25519+GCM+CTR+HMAC+mpint PASS", 0
+str_ap_use:     db "Usage: append <file> <text>", 0
+str_tu_use:     db "Usage: touch <file>", 0
+str_cp_use:     db "Usage: cp <src> <dst>", 0
+str_mv_use:     db "Usage: mv <src> <dst>", 0
+str_cp_ok:      db "File copied.", 0
+str_mv_ok:      db "File moved.", 0
+str_st_use:     db "Usage: stat <file>", 0
+str_st_sz:      db "  Size: ", 0
+str_st_lba:     db " B  LBA: ", 0
+str_sh_use:     db "Usage: sha256 <file>", 0
+str_hd_use:     db "Usage: hexdump <file> [offset]", 0
+
 str_tls_st_ok:  db "TLS13: X25519+SHA256+GCM PASS", 0
 str_tls_st_no:  db "TLS13: SELF-TEST FAIL", 0
 str_tls_probing: db "TLS 1.3 handshake -> port 443...", 0
@@ -1644,12 +4697,6 @@ str_wf_noap:    db "No APs found (check X41 hardware).", 0
 str_wf_conn:    db "Connecting Wi-Fi...", 0
 str_wf_ssid_l:  db "  SSID: ", 0
 str_ifc_wifi:   db "iwi2915: UP (WPA2-AES)", 0
-str_c_dhcp:     db "dhcp", 0
-str_h_dhcp:     db "request IP via DHCP", 0
-str_c_ns:       db "nslookup", 0
-str_h_ns:       db "<host> resolve DNS", 0
-str_c_dns:      db "dns", 0
-str_h_dns:      db "[flush|<host>] cache", 0
 str_dns_flush:  db "flush", 0
 str_dns_flushed: db "DNS cache flushed.", 0
 str_dns_srv_lbl: db "DNS server: ", 0
@@ -1669,24 +4716,6 @@ str_dhcp_fail:  db "DHCP failed (using static IP).", 0
 str_dns_lbl:    db "  DNS: ", 0
 str_ns_usage:   db "Usage: nslookup <domain>", 0
 str_ns_fail:    db "DNS lookup failed.", 0
-str_c_arp:      db "arp", 0
-str_h_arp:      db "resolve gateway MAC", 0
-str_c_browse:   db "browse", 0
-str_h_browse:   db "<url> open Web Browser", 0
-str_c_disk:     db "diskinfo", 0
-str_h_disk:     db "ATA HDD & HackFS info", 0
-str_c_fmt:      db "format", 0
-str_h_fmt:      db "YES - format HackFS v1", 0
-str_c_ls:       db "ls", 0
-str_h_ls:       db "list HackFS files", 0
-str_c_cat:      db "cat", 0
-str_h_cat:      db "<file> print file", 0
-str_c_write:    db "write", 0
-str_h_write:    db "<file> <text> save file", 0
-str_c_rm:       db "rm", 0
-str_h_rm:       db "<file> delete file", 0
-str_c_save:     db "save", 0
-str_h_save:     db "save WiFi/Cal/Notes", 0
 str_dk_ata_l:   db "  ATA : ", 0
 str_dk_sz_l:    db "  Size: ", 0
 str_dk_mb_l:    db " MB", 0
@@ -1705,26 +4734,6 @@ str_wr_err:     db "Write failed (HackFS mounted?).", 0
 str_rm_use:     db "Usage: rm <filename>", 0
 str_rm_ok:      db "File deleted.", 0
 str_sv_ok:      db "Saved WiFi, Wacom, Calendar & Notes!", 0
-str_c_cal:      db "calibrate", 0
-str_h_cal:      db "2-point Wacom cal", 0
-str_c_sys:      db "sysinfo", 0
-str_h_sys:      db "CPU & hardware status", 0
-str_c_pci:      db "pci", 0
-str_h_pci:      db "list PCI devices", 0
-str_c_echo:     db "echo", 0
-str_h_echo:     db "<text> print text", 0
-str_c_chime:    db "chime", 0
-str_h_chime:    db "play speaker chime", 0
-str_c_cls:      db "clear", 0
-str_h_cls:      db "clear screen", 0
-str_c_reb:      db "reboot", 0
-str_h_reb:      db "restart machine", 0
-
-str_tm_ban1:    db "HackOS Shell v0.10 // TLS 1.3 + DNS Cache + JPEG", 0
-str_c_gem:      db "gemini", 0
-str_h_gem:      db "[key <k>|model <0-3>|ask <p>]", 0
-str_c_inst:     db "install", 0
-str_h_inst:     db "[idx] YES - install to HDD", 0
 str_gs_key:     db "key ", 0
 str_gs_mod:     db "model ", 0
 str_gs_ask:     db "ask ", 0
@@ -1732,16 +4741,17 @@ str_gm_usage:   db "Usage: gemini [key <k>|model <0-3>|ask <p>]", 0
 str_inst_hdr:   db "Detected ATA/IDE Drives:", 0
 str_inst_warn:  db "WARNING: Erases HDD! Run 'install [idx] YES'", 0
 str_inst_start: db "Installing HackOS + verifying read-back...", 0
-str_tm_ban2:    db "Intel e1000 + ICMP Ping + HTTP/1.0 Ready", 0
-str_tm_ban3:    db "Type 'help' for commands.", 0
+
+str_tm_ban1:    db "HackOS Shell v0.11 // SSH-2 + SFTP/SCP + ANSI", 0
+str_tm_ban2:    db "256-line scrollback | History | Tab | > / >>", 0
+str_tm_ban3:    db "Type 'help' (or 'help ssh', 'help fs').", 0
 str_tm_prompt:  db "hackos:/$ ", 0
 str_tm_unk:     db "Unknown command. Type 'help'.", 0
-str_tm_help_hdr: db "Registered Commands:", 0
+str_tm_help_hdr: db "Command Categories:", 0
 str_tm_chime:   db "Chime played.", 0
 str_empty:      db 0
 str_si_up2:     db "Uptime: ", 0
 str_si_sec2:    db " sec", 0
-
 str_ifc_up:     db "e1000: UP (Intel 8086:100E)", 0
 str_ifc_none:   db "e1000: Not found (loopback only)", 0
 str_ifc_mac:    db "  MAC: ", 0
@@ -1754,7 +4764,6 @@ str_ifc_dh_no:  db "  DHCP: NO (run 'dhcp')", 0
 str_ifc_txrx:   db "  TX : ", 0
 str_ifc_rx:     db "  RX : ", 0
 str_arp_is:     db " is at ", 0
-
 str_ping_usage: db "Usage: ping <ip|gateway|localhost>", 0
 str_ping_bad:   db "Invalid IPv4 address.", 0
 str_ping_dnsf:  db "DNS lookup failed (try 'dhcp' or IP).", 0
@@ -1768,3 +4777,5 @@ str_ping_tout:  db "Request timed out.", 0
 str_ping_arpt:  db "ARP timeout (check gateway / ifconfig).", 0
 str_ping_sum1:  db "--- 4 sent, ", 0
 str_ping_sum2:  db " received ---", 0
+
+melody_beep:    dw 880, 5, 0, 0

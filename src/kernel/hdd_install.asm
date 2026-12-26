@@ -53,11 +53,11 @@ hdd_install_to_drive:
     call ata_write_sectors
     jnc .err_write
 
-    ; 3. Write Pristine Kernel (KERNEL_CLEAN_COPY) -> LBA 17..528 (512 sectors)
+    ; 3. Write Pristine Kernel (KERNEL_CLEAN_COPY) -> LBA 17..624 (608 sectors)
     mov dword [hi_status_ptr], str_hi_w_kern
     mov ebx, 17                         ; start LBA
     mov esi, KERNEL_CLEAN_COPY
-    mov edx, 32                         ; 32 * 16 = 512 sectors (256 KB)
+    mov edx, 38                         ; 38 * 16 = 608 sectors (304 KB)
 .wk_loop:
     mov eax, ebx
     mov ecx, 16
@@ -68,9 +68,9 @@ hdd_install_to_drive:
     dec edx
     jnz .wk_loop
 
-    ; 4. Write ipw2200-bss.fw (IWI_FW_DMA) -> LBA 529..912 (384 sectors)
+    ; 4. Write ipw2200-bss.fw (IWI_FW_DMA) -> LBA 625..1008 (384 sectors)
     mov dword [hi_status_ptr], str_hi_w_fw
-    mov ebx, 529
+    mov ebx, 625
     mov esi, IWI_FW_DMA
     mov edx, 24                         ; 24 * 16 = 384 sectors (192 KB)
 .wf_loop:
@@ -115,7 +115,7 @@ hdd_install_to_drive:
     repe cmpsb
     jne .err_ver
 
-    mov eax, 529
+    mov eax, 625
     mov ecx, 1
     mov edi, FS_IO_BUF
     call ata_read_sectors
@@ -166,8 +166,8 @@ hi_status_ptr:      dd str_hi_checking
 str_hi_checking:    db "Checking target ATA drive...", 0
 str_hi_w_mbr:       db "Writing MBR (LBA 0)...", 0
 str_hi_w_s2:        db "Writing Stage 2 (LBA 1..16)...", 0
-str_hi_w_kern:      db "Writing Kernel (LBA 17..528)...", 0
-str_hi_w_fw:        db "Writing 2915ABG FW (LBA 529..912)...", 0
+str_hi_w_kern:      db "Writing Kernel (LBA 17..624)...", 0
+str_hi_w_fw:        db "Writing 2915ABG FW (LBA 625..1008)...", 0
 str_hi_verify:      db "Verifying read-back checksums...", 0
 str_hi_fs:          db "Formatting HackFS v1 & saving state...", 0
 str_hi_ok:          db "INSTALL COMPLETE & VERIFIED!", 0

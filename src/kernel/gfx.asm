@@ -103,18 +103,124 @@ gfx_rect_outline:
     popad
     ret
 
-; EDI=0 (raised) or EDI=1 (sunken)
+; EDI=0 (raised 2px) or EDI=1 (sunken 2px) -> authentic Win95 4-color bevel
 gfx_bevel_rect:
+    jmp gfx_bevel_95
+
+; ----------------------------------------------------------------------------
+; gfx_bevel_95: EAX=x, EBX=y, ECX=w, EDX=h, EDI=mode
+;   EDI=0: Raised 2px Win95 bevel
+;   EDI=1: Sunken 2px Win95 bevel
+;   EDI=2: Thin 1px sunken (status panes, system tray)
+;   EDI=3: Thin 1px raised (Quick Launch hover, subtle dividers)
+; ----------------------------------------------------------------------------
+gfx_bevel_95:
     pushad
-    test edi, edi
-    jnz .sunken
-    mov esi, 0x00FFFFFF
-    mov ebp, 0x00607078
-    jmp .draw
-.sunken:
-    mov esi, 0x00607078
-    mov ebp, 0x00FFFFFF
-.draw:
+    cmp ecx, 2
+    jl .b95_done
+    cmp edx, 2
+    jl .b95_done
+
+    cmp edi, 2
+    je .b95_thin_sunken
+    cmp edi, 3
+    je .b95_thin_raised
+    cmp edi, 1
+    je .b95_sunken
+
+    ; EDI=0: Raised 2px
+    ; Outer top/left: thm_bevel_hi, Outer bottom/right: thm_bevel_dk
+    mov esi, [thm_bevel_hi]
+    call gfx_hline
+    call gfx_vline
+    mov esi, [thm_bevel_dk]
+    push ebx
+    add ebx, edx
+    dec ebx
+    call gfx_hline
+    pop ebx
+    push eax
+    add eax, ecx
+    dec eax
+    call gfx_vline
+    pop eax
+
+    cmp ecx, 4
+    jl .b95_done
+    cmp edx, 4
+    jl .b95_done
+
+    ; Inner (x+1,y+1,w-2,h-2): top/left thm_bevel_mid_hi, bot/right thm_bevel_lo
+    inc eax
+    inc ebx
+    sub ecx, 2
+    sub edx, 2
+    mov esi, [thm_bevel_mid_hi]
+    call gfx_hline
+    call gfx_vline
+    mov esi, [thm_bevel_lo]
+    push ebx
+    add ebx, edx
+    dec ebx
+    call gfx_hline
+    pop ebx
+    add eax, ecx
+    dec eax
+    call gfx_vline
+    jmp .b95_done
+
+.b95_sunken:
+    ; EDI=1: Sunken 2px
+    ; Outer top/left: thm_bevel_lo, Outer bottom/right: thm_bevel_hi
+    mov esi, [thm_bevel_lo]
+    call gfx_hline
+    call gfx_vline
+    mov esi, [thm_bevel_hi]
+    push ebx
+    add ebx, edx
+    dec ebx
+    call gfx_hline
+    pop ebx
+    push eax
+    add eax, ecx
+    dec eax
+    call gfx_vline
+    pop eax
+
+    cmp ecx, 4
+    jl .b95_done
+    cmp edx, 4
+    jl .b95_done
+
+    ; Inner top/left: thm_bevel_dk, Inner bottom/right: thm_bevel_mid_hi
+    inc eax
+    inc ebx
+    sub ecx, 2
+    sub edx, 2
+    mov esi, [thm_bevel_dk]
+    call gfx_hline
+    call gfx_vline
+    mov esi, [thm_bevel_mid_hi]
+    push ebx
+    add ebx, edx
+    dec ebx
+    call gfx_hline
+    pop ebx
+    add eax, ecx
+    dec eax
+    call gfx_vline
+    jmp .b95_done
+
+.b95_thin_sunken:
+    mov esi, [thm_bevel_lo]
+    mov ebp, [thm_bevel_hi]
+    jmp .b95_thin_draw
+
+.b95_thin_raised:
+    mov esi, [thm_bevel_hi]
+    mov ebp, [thm_bevel_lo]
+
+.b95_thin_draw:
     call gfx_hline
     call gfx_vline
     mov esi, ebp
@@ -126,6 +232,686 @@ gfx_bevel_rect:
     add eax, ecx
     dec eax
     call gfx_vline
+
+.b95_done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; gfx_hgradient_rect: horizontal RGB gradient in BACKBUF_ADDR
+; Input: EAX=x, EBX=y, ECX=w, EDX=h, ESI=col_left, EDI=col_right
+; ----------------------------------------------------------------------------
+gfx_hgradient_rect:
+    pushad
+    cmp ecx, 0
+    jle .hg_done
+    cmp edx, 0
+    jle .hg_done
+    cmp ecx, 1
+    jne .hg_calc
+    ; w == 1: solid fill with col_left
+    call gfx_fill_rect
+    jmp .hg_done
+
+.hg_calc:
+    ; Save original rect and colors
+    mov [gr_x], eax
+    mov [gr_y], ebx
+    mov [gr_w], ecx
+    mov [gr_h], edx
+    mov [gr_c1], esi
+    mov [gr_c2], edi
+
+    ; Compute clipped bounds
+    mov ebp, eax
+    add ebp, ecx                        ; x2
+    mov [gr_x2], ebp
+    mov ebp, ebx
+    add ebp, edx                        ; y2
+    mov [gr_y2], ebp
+
+    xor eax, eax
+    cmp [gr_x], eax
+    jge .hg_cx1_ok
+    mov [gr_cx1], eax
+    jmp .hg_cy1
+.hg_cx1_ok:
+    mov eax, [gr_x]
+    mov [gr_cx1], eax
+.hg_cy1:
+    xor eax, eax
+    cmp [gr_y], eax
+    jge .hg_cy1_ok
+    mov [gr_cy1], eax
+    jmp .hg_cx2
+.hg_cy1_ok:
+    mov eax, [gr_y]
+    mov [gr_cy1], eax
+.hg_cx2:
+    mov eax, [screen_w]
+    cmp [gr_x2], eax
+    jle .hg_cx2_ok
+    mov [gr_cx2], eax
+    jmp .hg_cy2
+.hg_cx2_ok:
+    mov eax, [gr_x2]
+    mov [gr_cx2], eax
+.hg_cy2:
+    mov eax, [screen_h]
+    cmp [gr_y2], eax
+    jle .hg_cy2_ok
+    mov [gr_cy2], eax
+    jmp .hg_chk
+.hg_cy2_ok:
+    mov eax, [gr_y2]
+    mov [gr_cy2], eax
+.hg_chk:
+    mov ecx, [gr_cx2]
+    sub ecx, [gr_cx1]
+    jle .hg_done
+    mov edx, [gr_cy2]
+    sub edx, [gr_cy1]
+    jle .hg_done
+    mov [gr_cw], ecx
+    mov [gr_ch], edx
+
+    ; 16.16 fixed-point steps across original width - 1
+    mov ebx, [gr_w]
+    dec ebx                             ; denom > 0
+
+    ; Red
+    mov eax, [gr_c1]
+    shr eax, 16
+    and eax, 0xFF
+    shl eax, 16
+    mov [gr_r], eax
+    mov eax, [gr_c2]
+    shr eax, 16
+    and eax, 0xFF
+    shl eax, 16
+    sub eax, [gr_r]
+    cdq
+    idiv ebx
+    mov [gr_dr], eax
+
+    ; Green
+    mov eax, [gr_c1]
+    shr eax, 8
+    and eax, 0xFF
+    shl eax, 16
+    mov [gr_g], eax
+    mov eax, [gr_c2]
+    shr eax, 8
+    and eax, 0xFF
+    shl eax, 16
+    sub eax, [gr_g]
+    cdq
+    idiv ebx
+    mov [gr_dg], eax
+
+    ; Blue
+    mov eax, [gr_c1]
+    and eax, 0xFF
+    shl eax, 16
+    mov [gr_b], eax
+    mov eax, [gr_c2]
+    and eax, 0xFF
+    shl eax, 16
+    sub eax, [gr_b]
+    cdq
+    idiv ebx
+    mov [gr_db], eax
+
+    ; Advance starting color if clipped on the left
+    mov ecx, [gr_cx1]
+    sub ecx, [gr_x]
+    jle .hg_render_row0
+    mov eax, [gr_dr]
+    imul eax, ecx
+    add [gr_r], eax
+    mov eax, [gr_dg]
+    imul eax, ecx
+    add [gr_g], eax
+    mov eax, [gr_db]
+    imul eax, ecx
+    add [gr_b], eax
+
+.hg_render_row0:
+    mov edi, [gr_cy1]
+    imul edi, [bb_pitch]
+    mov eax, [gr_cx1]
+    lea edi, [edi + eax*4 + BACKBUF_ADDR]
+    mov [gr_row0], edi
+    mov ecx, [gr_cw]
+
+.hg_px:
+    mov eax, [gr_r]
+    shr eax, 16
+    and eax, 0xFF
+    shl eax, 16
+    mov ebx, [gr_g]
+    shr ebx, 16
+    and ebx, 0xFF
+    shl ebx, 8
+    or eax, ebx
+    mov ebx, [gr_b]
+    shr ebx, 16
+    and ebx, 0xFF
+    or eax, ebx
+    mov [edi], eax
+    add edi, 4
+    mov eax, [gr_dr]
+    add [gr_r], eax
+    mov eax, [gr_dg]
+    add [gr_g], eax
+    mov eax, [gr_db]
+    add [gr_b], eax
+    dec ecx
+    jnz .hg_px
+
+    ; Replicate row 0 into remaining clipped rows
+    mov edx, [gr_ch]
+    dec edx
+    jle .hg_done
+    mov ebx, [gr_row0]
+    add ebx, [bb_pitch]
+.hg_copy_row:
+    mov esi, [gr_row0]
+    mov edi, ebx
+    mov ecx, [gr_cw]
+    rep movsd
+    add ebx, [bb_pitch]
+    dec edx
+    jnz .hg_copy_row
+
+.hg_done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; gfx_vgradient_rect: vertical RGB gradient in BACKBUF_ADDR
+; Input: EAX=x, EBX=y, ECX=w, EDX=h, ESI=col_top, EDI=col_bottom
+; ----------------------------------------------------------------------------
+gfx_vgradient_rect:
+    pushad
+    cmp ecx, 0
+    jle .vg_done
+    cmp edx, 0
+    jle .vg_done
+    cmp edx, 1
+    jne .vg_calc
+    call gfx_fill_rect
+    jmp .vg_done
+
+.vg_calc:
+    mov [gr_x], eax
+    mov [gr_y], ebx
+    mov [gr_w], ecx
+    mov [gr_h], edx
+    mov [gr_c1], esi
+    mov [gr_c2], edi
+
+    mov ebp, eax
+    add ebp, ecx
+    mov [gr_x2], ebp
+    mov ebp, ebx
+    add ebp, edx
+    mov [gr_y2], ebp
+
+    xor eax, eax
+    cmp [gr_x], eax
+    jge .vg_cx1_ok
+    mov [gr_cx1], eax
+    jmp .vg_cy1
+.vg_cx1_ok:
+    mov eax, [gr_x]
+    mov [gr_cx1], eax
+.vg_cy1:
+    xor eax, eax
+    cmp [gr_y], eax
+    jge .vg_cy1_ok
+    mov [gr_cy1], eax
+    jmp .vg_cx2
+.vg_cy1_ok:
+    mov eax, [gr_y]
+    mov [gr_cy1], eax
+.vg_cx2:
+    mov eax, [screen_w]
+    cmp [gr_x2], eax
+    jle .vg_cx2_ok
+    mov [gr_cx2], eax
+    jmp .vg_cy2
+.vg_cx2_ok:
+    mov eax, [gr_x2]
+    mov [gr_cx2], eax
+.vg_cy2:
+    mov eax, [screen_h]
+    cmp [gr_y2], eax
+    jle .vg_cy2_ok
+    mov [gr_cy2], eax
+    jmp .vg_chk
+.vg_cy2_ok:
+    mov eax, [gr_y2]
+    mov [gr_cy2], eax
+.vg_chk:
+    mov ecx, [gr_cx2]
+    sub ecx, [gr_cx1]
+    jle .vg_done
+    mov edx, [gr_cy2]
+    sub edx, [gr_cy1]
+    jle .vg_done
+    mov [gr_cw], ecx
+    mov [gr_ch], edx
+
+    mov ebx, [gr_h]
+    dec ebx                             ; denom > 0
+
+    mov eax, [gr_c1]
+    shr eax, 16
+    and eax, 0xFF
+    shl eax, 16
+    mov [gr_r], eax
+    mov eax, [gr_c2]
+    shr eax, 16
+    and eax, 0xFF
+    shl eax, 16
+    sub eax, [gr_r]
+    cdq
+    idiv ebx
+    mov [gr_dr], eax
+
+    mov eax, [gr_c1]
+    shr eax, 8
+    and eax, 0xFF
+    shl eax, 16
+    mov [gr_g], eax
+    mov eax, [gr_c2]
+    shr eax, 8
+    and eax, 0xFF
+    shl eax, 16
+    sub eax, [gr_g]
+    cdq
+    idiv ebx
+    mov [gr_dg], eax
+
+    mov eax, [gr_c1]
+    and eax, 0xFF
+    shl eax, 16
+    mov [gr_b], eax
+    mov eax, [gr_c2]
+    and eax, 0xFF
+    shl eax, 16
+    sub eax, [gr_b]
+    cdq
+    idiv ebx
+    mov [gr_db], eax
+
+    mov ecx, [gr_cy1]
+    sub ecx, [gr_y]
+    jle .vg_draw
+    mov eax, [gr_dr]
+    imul eax, ecx
+    add [gr_r], eax
+    mov eax, [gr_dg]
+    imul eax, ecx
+    add [gr_g], eax
+    mov eax, [gr_db]
+    imul eax, ecx
+    add [gr_b], eax
+
+.vg_draw:
+    mov edi, [gr_cy1]
+    imul edi, [bb_pitch]
+    mov eax, [gr_cx1]
+    lea edi, [edi + eax*4 + BACKBUF_ADDR]
+    mov edx, [gr_ch]
+.vg_row:
+    mov eax, [gr_r]
+    shr eax, 16
+    and eax, 0xFF
+    shl eax, 16
+    mov ebx, [gr_g]
+    shr ebx, 16
+    and ebx, 0xFF
+    shl ebx, 8
+    or eax, ebx
+    mov ebx, [gr_b]
+    shr ebx, 16
+    and ebx, 0xFF
+    or eax, ebx
+
+    push edi
+    mov ecx, [gr_cw]
+    rep stosd
+    pop edi
+    add edi, [bb_pitch]
+
+    mov eax, [gr_dr]
+    add [gr_r], eax
+    mov eax, [gr_dg]
+    add [gr_g], eax
+    mov eax, [gr_db]
+    add [gr_b], eax
+    dec edx
+    jnz .vg_row
+
+.vg_done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; gfx_shadow_rect: 50% translucent drop shadow in BACKBUF_ADDR
+; Input: EAX=x, EBX=y, ECX=w, EDX=h
+; ----------------------------------------------------------------------------
+gfx_shadow_rect:
+    pushad
+    add ecx, eax
+    add edx, ebx
+    test eax, eax
+    jge .sh_cy1
+    xor eax, eax
+.sh_cy1:
+    test ebx, ebx
+    jge .sh_cx2
+    xor ebx, ebx
+.sh_cx2:
+    cmp ecx, [screen_w]
+    jle .sh_cy2
+    mov ecx, [screen_w]
+.sh_cy2:
+    cmp edx, [screen_h]
+    jle .sh_ok
+    mov edx, [screen_h]
+.sh_ok:
+    sub ecx, eax
+    jle .sh_done
+    sub edx, ebx
+    jle .sh_done
+
+    mov edi, ebx
+    imul edi, [bb_pitch]
+    lea edi, [edi + eax*4 + BACKBUF_ADDR]
+    mov esi, ecx
+.sh_row:
+    push edi
+    mov ecx, esi
+.sh_px:
+    mov eax, [edi]
+    shr eax, 1
+    and eax, 0x007F7F7F
+    mov [edi], eax
+    add edi, 4
+    dec ecx
+    jnz .sh_px
+    pop edi
+    add edi, [bb_pitch]
+    dec edx
+    jnz .sh_row
+.sh_done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; gfx_draw_scanlines: subtle CRT scanlines on odd rows (-25% luminance)
+; Input: EAX=x, EBX=y, ECX=w, EDX=h
+; ----------------------------------------------------------------------------
+gfx_draw_scanlines:
+    pushad
+    add ecx, eax
+    add edx, ebx
+    test eax, eax
+    jge .sl_cy1
+    xor eax, eax
+.sl_cy1:
+    test ebx, ebx
+    jge .sl_cx2
+    xor ebx, ebx
+.sl_cx2:
+    cmp ecx, [screen_w]
+    jle .sl_cy2
+    mov ecx, [screen_w]
+.sl_cy2:
+    cmp edx, [screen_h]
+    jle .sl_ok
+    mov edx, [screen_h]
+.sl_ok:
+    sub ecx, eax
+    jle .sl_done
+    sub edx, ebx
+    jle .sl_done
+
+    ; Start at first odd row
+    test ebx, 1
+    jnz .sl_odd_ok
+    inc ebx
+    dec edx
+    jle .sl_done
+.sl_odd_ok:
+    mov edi, ebx
+    imul edi, [bb_pitch]
+    lea edi, [edi + eax*4 + BACKBUF_ADDR]
+    mov esi, ecx
+    mov ebp, [bb_pitch]
+    shl ebp, 1                          ; step 2 rows
+.sl_row:
+    push edi
+    mov ecx, esi
+.sl_px:
+    mov eax, [edi]
+    mov ebx, eax
+    shr ebx, 2
+    and ebx, 0x003F3F3F
+    sub eax, ebx
+    mov [edi], eax
+    add edi, 4
+    dec ecx
+    jnz .sl_px
+    pop edi
+    add edi, ebp
+    sub edx, 2
+    jg .sl_row
+.sl_done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; gfx_draw_dotted_rect: alternating-pixel 1px Win95 focus outline
+; Input: EAX=x, EBX=y, ECX=w, EDX=h, ESI=color
+; ----------------------------------------------------------------------------
+gfx_draw_dotted_rect:
+    pushad
+    cmp ecx, 1
+    jl .dd_done
+    cmp edx, 1
+    jl .dd_done
+    mov [gr_x], eax
+    mov [gr_y], ebx
+    mov [gr_w], ecx
+    mov [gr_h], edx
+    mov [gr_c1], esi
+
+    ; Top and bottom edges
+    mov ebp, ebx
+    add ebp, edx
+    dec ebp                             ; y_bot
+    xor edi, edi
+.dd_h:
+    cmp edi, [gr_w]
+    jae .dd_v_start
+    mov eax, [gr_x]
+    add eax, edi
+    test eax, eax
+    jl .dd_h_nx
+    cmp eax, [screen_w]
+    jge .dd_v_start
+    ; Top
+    mov ebx, [gr_y]
+    mov ecx, eax
+    add ecx, ebx
+    test ecx, 1
+    jnz .dd_chk_bot
+    test ebx, ebx
+    jl .dd_chk_bot
+    cmp ebx, [screen_h]
+    jge .dd_chk_bot
+    push edi
+    mov edi, ebx
+    imul edi, [bb_pitch]
+    mov ecx, [gr_c1]
+    mov [edi + eax*4 + BACKBUF_ADDR], ecx
+    pop edi
+.dd_chk_bot:
+    mov ebx, ebp
+    mov ecx, eax
+    add ecx, ebx
+    test ecx, 1
+    jnz .dd_h_nx
+    test ebx, ebx
+    jl .dd_h_nx
+    cmp ebx, [screen_h]
+    jge .dd_h_nx
+    push edi
+    mov edi, ebx
+    imul edi, [bb_pitch]
+    mov ecx, [gr_c1]
+    mov [edi + eax*4 + BACKBUF_ADDR], ecx
+    pop edi
+.dd_h_nx:
+    inc edi
+    jmp .dd_h
+
+.dd_v_start:
+    mov ebp, [gr_x]
+    add ebp, [gr_w]
+    dec ebp                             ; x_right
+    mov edi, 1
+.dd_v:
+    mov ecx, [gr_h]
+    dec ecx
+    cmp edi, ecx
+    jge .dd_done
+    mov ebx, [gr_y]
+    add ebx, edi
+    test ebx, ebx
+    jl .dd_v_nx
+    cmp ebx, [screen_h]
+    jge .dd_done
+    ; Left
+    mov eax, [gr_x]
+    mov ecx, eax
+    add ecx, ebx
+    test ecx, 1
+    jnz .dd_chk_r
+    test eax, eax
+    jl .dd_chk_r
+    cmp eax, [screen_w]
+    jge .dd_chk_r
+    push edi
+    mov edi, ebx
+    imul edi, [bb_pitch]
+    mov ecx, [gr_c1]
+    mov [edi + eax*4 + BACKBUF_ADDR], ecx
+    pop edi
+.dd_chk_r:
+    mov eax, ebp
+    mov ecx, eax
+    add ecx, ebx
+    test ecx, 1
+    jnz .dd_v_nx
+    test eax, eax
+    jl .dd_v_nx
+    cmp eax, [screen_w]
+    jge .dd_v_nx
+    push edi
+    mov edi, ebx
+    imul edi, [bb_pitch]
+    mov ecx, [gr_c1]
+    mov [edi + eax*4 + BACKBUF_ADDR], ecx
+    pop edi
+.dd_v_nx:
+    inc edi
+    jmp .dd_v
+
+.dd_done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; gfx_draw_line: integer Bresenham line drawer in BACKBUF_ADDR
+; Input: EAX=x0, EBX=y0, ECX=x1, EDX=y1, ESI=color
+; ----------------------------------------------------------------------------
+gfx_draw_line:
+    pushad
+    mov [ln_x0], eax
+    mov [ln_y0], ebx
+    mov [ln_x1], ecx
+    mov [ln_y1], edx
+    mov [ln_col], esi
+
+    ; dx = abs(x1 - x0), sx = (x0 < x1) ? 1 : -1
+    mov eax, ecx
+    sub eax, [ln_x0]
+    mov dword [ln_sx], 1
+    jge .ln_dx_ok
+    neg eax
+    mov dword [ln_sx], -1
+.ln_dx_ok:
+    mov [ln_dx], eax
+
+    ; dy = -abs(y1 - y0), sy = (y0 < y1) ? 1 : -1
+    mov eax, [ln_y1]
+    sub eax, [ln_y0]
+    mov dword [ln_sy], 1
+    jge .ln_dy_ok
+    neg eax
+    mov dword [ln_sy], -1
+.ln_dy_ok:
+    neg eax
+    mov [ln_dy], eax
+
+    ; err = dx + dy
+    mov eax, [ln_dx]
+    add eax, [ln_dy]
+    mov [ln_err], eax
+
+    mov eax, [ln_x0]
+    mov ebx, [ln_y0]
+.ln_loop:
+    ; Plot pixel if inside screen
+    test eax, eax
+    jl .ln_skip
+    cmp eax, [screen_w]
+    jge .ln_skip
+    test ebx, ebx
+    jl .ln_skip
+    cmp ebx, [screen_h]
+    jge .ln_skip
+    mov edi, ebx
+    imul edi, [bb_pitch]
+    mov ecx, [ln_col]
+    mov [edi + eax*4 + BACKBUF_ADDR], ecx
+.ln_skip:
+    cmp eax, [ln_x1]
+    jne .ln_step
+    cmp ebx, [ln_y1]
+    je .ln_done
+.ln_step:
+    mov ecx, [ln_err]
+    shl ecx, 1                          ; e2 = 2 * err
+    cmp ecx, [ln_dy]
+    jl .ln_chk_y
+    mov edx, [ln_dy]
+    add [ln_err], edx
+    add eax, [ln_sx]
+.ln_chk_y:
+    cmp ecx, [ln_dx]
+    jg .ln_loop
+    mov edx, [ln_dx]
+    add [ln_err], edx
+    add ebx, [ln_sy]
+    jmp .ln_loop
+
+.ln_done:
     popad
     ret
 
@@ -212,6 +998,70 @@ gfx_draw_string:
     inc edx
     jmp .loop
 .done:
+    popad
+    ret
+
+; EAX=x, EBX=y, ESI=str, EDI=fg (crisp faux-bold +1px)
+gfx_draw_string_bold:
+    pushad
+    call gfx_draw_string
+    inc eax
+    call gfx_draw_string
+    popad
+    ret
+
+; EAX=x, EBX=y, ESI=str, EDI=fg, ECX=max_chars
+; Truncates with ".." if string length exceeds max_chars (when max_chars >= 3)
+gfx_draw_string_trunc:
+    pushad
+    test ecx, ecx
+    jle .dt_done
+    push eax
+    call str_len                        ; EAX = len
+    mov edx, eax
+    pop eax
+    cmp edx, ecx
+    jle .dt_full
+    ; Needs truncation
+    cmp ecx, 3
+    jl .dt_raw_n
+    sub ecx, 2
+    mov ebp, ecx                        ; EBP = chars to draw before ".."
+    mov edx, esi
+    mov esi, edi
+.dt_p:
+    mov cl, [edx]
+    test cl, cl
+    jz .dt_dots
+    call gfx_draw_char
+    add eax, 8
+    inc edx
+    dec ebp
+    jnz .dt_p
+.dt_dots:
+    mov esi, edi
+    mov cl, '.'
+    call gfx_draw_char
+    add eax, 8
+    call gfx_draw_char
+    jmp .dt_done
+.dt_raw_n:
+    mov ebp, ecx
+    mov edx, esi
+    mov esi, edi
+.dt_rn:
+    mov cl, [edx]
+    test cl, cl
+    jz .dt_done
+    call gfx_draw_char
+    add eax, 8
+    inc edx
+    dec ebp
+    jnz .dt_rn
+    jmp .dt_done
+.dt_full:
+    call gfx_draw_string
+.dt_done:
     popad
     ret
 
@@ -964,6 +1814,39 @@ bl_cx1:      dd 0
 bl_cy1:      dd 0
 bl_cx2:      dd 1024
 bl_cy2:      dd 768
+
+gr_x:        dd 0
+gr_y:        dd 0
+gr_w:        dd 0
+gr_h:        dd 0
+gr_x2:       dd 0
+gr_y2:       dd 0
+gr_cx1:      dd 0
+gr_cy1:      dd 0
+gr_cx2:      dd 0
+gr_cy2:      dd 0
+gr_cw:       dd 0
+gr_ch:       dd 0
+gr_c1:       dd 0
+gr_c2:       dd 0
+gr_r:        dd 0
+gr_g:        dd 0
+gr_b:        dd 0
+gr_dr:       dd 0
+gr_dg:       dd 0
+gr_db:       dd 0
+gr_row0:     dd 0
+
+ln_x0:       dd 0
+ln_y0:       dd 0
+ln_x1:       dd 0
+ln_y1:       dd 0
+ln_dx:       dd 0
+ln_dy:       dd 0
+ln_sx:       dd 0
+ln_sy:       dd 0
+ln_err:      dd 0
+ln_col:      dd 0
 
 hex_chars:  db "0123456789ABCDEF"
 

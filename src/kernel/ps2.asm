@@ -237,11 +237,25 @@ irq1_keyboard:
     cmp byte [kbd_e0], 1
     jne .normal_key
     mov byte [kbd_e0], 0
+    ; Right Ctrl make / break
+    cmp al, 0x1D
+    je .ctrl_down
+    cmp al, 0x9D
+    je .ctrl_up
+    ; Win keys (Left Win = 0x5B, Right Win = 0x5C) toggle Start Menu
+    cmp al, 0x5B
+    je .win_key
+    cmp al, 0x5C
+    je .win_key
     ; Extended arrow keys for Calendar month/day navigation
     cmp al, 0x4B                        ; Left Arrow
     jne .chk_right
     mov al, 0x81
     jmp .push_char
+.win_key:
+    mov byte [start_menu_pending], 1
+    mov byte [gui_full_dirty], 1
+    jmp .eoi
 .chk_right:
     cmp al, 0x4D                        ; Right Arrow
     jne .chk_up
@@ -254,8 +268,43 @@ irq1_keyboard:
     jmp .push_char
 .chk_down:
     cmp al, 0x50                        ; Down Arrow (scroll)
-    jne .eoi
+    jne .chk_ext_del
     mov al, 0x84
+    jmp .push_char
+.chk_ext_del:
+    cmp al, 0x53                        ; Delete
+    jne .chk_ext_pgup
+    mov al, 0x86
+    jmp .push_char
+.chk_ext_pgup:
+    cmp al, 0x49                        ; Page Up
+    jne .chk_ext_pgdn
+    mov al, 0x87
+    jmp .push_char
+.chk_ext_pgdn:
+    cmp al, 0x51                        ; Page Down
+    jne .chk_ext_home
+    mov al, 0x88
+    jmp .push_char
+.chk_ext_home:
+    cmp al, 0x47                        ; Home
+    jne .chk_ext_end
+    mov al, 0x89
+    jmp .push_char
+.chk_ext_end:
+    cmp al, 0x4F                        ; End
+    jne .chk_kp_ent
+    mov al, 0x8A
+    jmp .push_char
+.chk_kp_ent:
+    cmp al, 0x1C                        ; Keypad Enter
+    jne .chk_kp_sl
+    mov al, 10
+    jmp .push_char
+.chk_kp_sl:
+    cmp al, 0x35                        ; Keypad Slash
+    jne .eoi
+    mov al, '/'
     jmp .push_char
 
 .normal_key:
@@ -267,6 +316,10 @@ irq1_keyboard:
     je .shift_up
     cmp al, 0xB6                        ; Right Shift break
     je .shift_up
+    cmp al, 0x1D                        ; Ctrl make
+    je .ctrl_down
+    cmp al, 0x9D                        ; Ctrl break
+    je .ctrl_up
     cmp al, 0x38                        ; Alt make
     je .alt_down
     cmp al, 0xB8                        ; Alt break
@@ -277,15 +330,50 @@ irq1_keyboard:
     test al, 0x80
     jnz .eoi
 
+    ; Ctrl+Esc toggles Start Menu
+    cmp al, 0x01                        ; Esc
+    jne .chk_alt_tab
+    cmp byte [kbd_ctrl], 1
+    jne .chk_alt_tab
+    mov byte [start_menu_pending], 1
+    mov byte [gui_full_dirty], 1
+    jmp .eoi
+
+.chk_alt_tab:
     ; Alt+Tab window cycling
     cmp al, 0x0F                        ; Tab
-    jne .chk_table
+    jne .chk_alt_f4
     cmp byte [kbd_alt], 1
-    jne .chk_table
+    jne .chk_alt_f4
     mov byte [alt_tab_pending], 1
     jmp .eoi
 
+.chk_alt_f4:
+    ; Alt+F4 closes active window
+    cmp al, 0x3E                        ; F4
+    jne .chk_alt_r
+    cmp byte [kbd_alt], 1
+    jne .chk_alt_r
+    mov byte [alt_f4_pending], 1
+    mov byte [gui_full_dirty], 1
+    jmp .eoi
+
+.chk_alt_r:
+    ; Alt+R opens Run... dialog
+    cmp al, 0x13                        ; 'R'
+    jne .chk_table
+    cmp byte [kbd_alt], 1
+    jne .chk_table
+    mov byte [run_dlg_pending], 1
+    mov byte [gui_full_dirty], 1
+    jmp .eoi
+
 .chk_table:
+    cmp al, 0x57                        ; F11 -> fullscreen toggle
+    jne .chk_table_rng
+    mov al, 0x85
+    jmp .push_char
+.chk_table_rng:
     cmp al, 0x58
     jae .eoi
 
@@ -300,6 +388,38 @@ irq1_keyboard:
 .apply_caps:
     test al, al
     jz .mark_dirty
+    ; Ctrl modifier mapping (Ctrl+A..Z -> 0x01..0x1A, Ctrl+[ \ ] -> 27..29)
+    cmp byte [kbd_ctrl], 1
+    jne .no_ctrl
+    cmp al, 'a'
+    jb .ctrl_up_chk
+    cmp al, 'z'
+    ja .ctrl_punc
+    sub al, 'a' - 1
+    jmp .push_char
+.ctrl_up_chk:
+    cmp al, 'A'
+    jb .ctrl_punc
+    cmp al, 'Z'
+    ja .ctrl_punc
+    sub al, 'A' - 1
+    jmp .push_char
+.ctrl_punc:
+    cmp al, '['
+    jne .ctrl_bsl
+    mov al, 27
+    jmp .push_char
+.ctrl_bsl:
+    cmp al, '\'
+    jne .ctrl_rb
+    mov al, 28
+    jmp .push_char
+.ctrl_rb:
+    cmp al, ']'
+    jne .no_ctrl
+    mov al, 29
+    jmp .push_char
+.no_ctrl:
     cmp byte [kbd_caps], 0
     je .push_char
     cmp al, 'a'
@@ -334,6 +454,12 @@ irq1_keyboard:
     jmp .eoi
 .shift_up:
     mov byte [kbd_shift], 0
+    jmp .eoi
+.ctrl_down:
+    mov byte [kbd_ctrl], 1
+    jmp .eoi
+.ctrl_up:
+    mov byte [kbd_ctrl], 0
     jmp .eoi
 .alt_down:
     mov byte [kbd_alt], 1
@@ -382,9 +508,13 @@ irq_ps2_cnt:    dd 0
 last_scancode:  db 0
 kbd_e0:         db 0
 kbd_shift:      db 0
+kbd_ctrl:       db 0
 kbd_alt:        db 0
 kbd_caps:       db 0
 alt_tab_pending: db 0
+start_menu_pending: db 0
+alt_f4_pending:  db 0
+run_dlg_pending: db 0
 kbd_head:       db 0
 kbd_tail:       db 0
 kbd_buf:        times KBD_BUF_SIZE db 0

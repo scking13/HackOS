@@ -210,7 +210,16 @@ cal_day_of_week:
     push ecx
     push edx
     push esi
+    push edi
+    push ebp
 
+    cmp ebx, 1
+    jb .bad_m
+    cmp ebx, 12
+    jbe .m_ok
+.bad_m:
+    mov ebx, 1
+.m_ok:
     mov esi, eax                        ; ESI = y
     cmp ebx, 3
     jge .no_adj
@@ -244,10 +253,97 @@ cal_day_of_week:
     div ebx
     mov eax, edx                        ; remainder 0..6
 
+    pop ebp
+    pop edi
     pop esi
     pop edx
     pop ecx
     pop ebx
+    ret
+
+; ----------------------------------------------------------------------------
+; cal_date_add_days: add signed day delta to Gregorian date
+; Input:  EAX=year, EBX=month(1..12), ECX=day(1..31), EDX=signed delta_days
+; Output: EAX=new_year, EBX=new_month, ECX=new_day (EDX,ESI,EDI,EBP preserved)
+; ----------------------------------------------------------------------------
+cal_date_add_days:
+    push edx
+    push esi
+    push edi
+    push ebp
+    mov esi, edx
+    test esi, esi
+    jz .done
+    jg .pos_loop
+.neg_loop:
+    dec ecx
+    cmp ecx, 1
+    jge .neg_next
+    dec ebx
+    cmp ebx, 1
+    jge .neg_day
+    mov ebx, 12
+    dec eax
+.neg_day:
+    push eax
+    call cal_days_in_month
+    mov ecx, eax
+    pop eax
+.neg_next:
+    inc esi
+    jnz .neg_loop
+    jmp .done
+.pos_loop:
+    push eax
+    call cal_days_in_month
+    mov ebp, eax
+    pop eax
+    inc ecx
+    cmp ecx, ebp
+    jle .pos_next
+    mov ecx, 1
+    inc ebx
+    cmp ebx, 12
+    jle .pos_next
+    mov ebx, 1
+    inc eax
+.pos_next:
+    dec esi
+    jnz .pos_loop
+.done:
+    pop ebp
+    pop edi
+    pop esi
+    pop edx
+    ret
+
+; ----------------------------------------------------------------------------
+; cal_utc_to_local: convert UTC date/hour to local using signed hour offset
+; Input:  EAX=year, EBX=month, ECX=day, DL=hour(0..23), ESI=tz_offset(-12..+14)
+; Output: EAX=year, EBX=month, ECX=day, DL=local_hour(0..23)
+; ----------------------------------------------------------------------------
+cal_utc_to_local:
+    push esi
+    movzx edx, dl
+    add edx, esi
+    test edx, edx
+    jge .chk_hi
+    add edx, 24
+    push edx
+    mov edx, -1
+    call cal_date_add_days
+    pop edx
+    jmp .done
+.chk_hi:
+    cmp edx, 24
+    jl .done
+    sub edx, 24
+    push edx
+    mov edx, 1
+    call cal_date_add_days
+    pop edx
+.done:
+    pop esi
     ret
 
 ; ----------------------------------------------------------------------------

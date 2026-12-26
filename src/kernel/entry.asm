@@ -12,10 +12,10 @@ kernel_entry:
     cld
     mov esp, KERNEL_STACK
 
-    ; Snapshot pristine kernel (256 KB) before any globals are mutated (for HDD installer)
+    ; Snapshot pristine kernel (304 KB) before any globals are mutated (for HDD installer)
     mov esi, KERNEL_LOAD
     mov edi, KERNEL_CLEAN_COPY
-    mov ecx, 65536
+    mov ecx, 77824
     rep movsd
 
     ; Initialize hardware & OS subsystems
@@ -26,6 +26,8 @@ kernel_entry:
     call wifi_init
     call wpa2_selftest
     call tls_selftest
+    call ssh_init
+    call ssh_selftest
     call e1000_init
     call net_init
     call idt_init
@@ -36,10 +38,16 @@ kernel_entry:
     call term_init
     call web_init
     call files_init
+    call note_init
+    call paint_init
     call gui_init
+    call gcal_init
+    call gcal_selftest
     call fs_init
     call fs_load_all_state
+    call ssh_load_hosts
     call gem_init
+    call gh_init
 
     ; Initial render before enabling interrupts
     call gui_render_scene
@@ -53,12 +61,23 @@ kernel_entry:
     cmp byte [nic_present], 1
     jne .try_wifi
     call net_dhcp_acquire
+    cmp byte [dhcp_ok], 1
+    jne .play_snd
+    cmp byte [gcal_mode], 0
+    je .play_snd
+    call gcal_sync_current_view
     jmp .play_snd
 .try_wifi:
     call iwi_probe_init
     cmp byte [wifi_connected], 1
     jne .play_snd
     call net_dhcp_acquire
+    cmp byte [dhcp_ok], 1
+    jne .wifi_no_gcal
+    cmp byte [gcal_mode], 0
+    je .wifi_no_gcal
+    call gcal_sync_current_view
+.wifi_no_gcal:
     mov byte [gui_full_dirty], 1
     jmp main_loop
 
@@ -68,12 +87,36 @@ kernel_entry:
 
 main_loop:
     call wacom_poll
+    cmp byte [ssh_tcp_open], 1
+    jne .net_idle
+    call ssh_poll
+    jmp .after_net
+.net_idle:
     call net_poll_idle
+.after_net:
 
     cmp byte [alt_tab_pending], 1
-    jne .kbd_drain
+    jne .chk_start_key
     mov byte [alt_tab_pending], 0
     call gui_alt_tab
+
+.chk_start_key:
+    cmp byte [start_menu_pending], 1
+    jne .chk_alt_f4_key
+    mov byte [start_menu_pending], 0
+    call gui_toggle_start_menu
+
+.chk_alt_f4_key:
+    cmp byte [alt_f4_pending], 1
+    jne .chk_run_key
+    mov byte [alt_f4_pending], 0
+    call gui_close_active_win
+
+.chk_run_key:
+    cmp byte [run_dlg_pending], 1
+    jne .kbd_drain
+    mov byte [run_dlg_pending], 0
+    call gui_open_run_dialog
 
 .kbd_drain:
     call kbd_pop_char
@@ -87,6 +130,8 @@ main_loop:
     mov byte [rtc_dirty], 0
     call rtc_read
     call gui_refresh_datetime_strings
+    call cal_check_reminders
+    call gh_tick_1hz
     mov byte [gui_full_dirty], 1
 
 .mouse_step:
@@ -121,10 +166,13 @@ main_loop:
 %include "src/kernel/iwi2915.asm"
 %include "src/kernel/e1000.asm"
 %include "src/kernel/net.asm"
+%include "src/kernel/ssh.asm"
 %include "src/kernel/wacom.asm"
 %include "src/kernel/idt.asm"
 %include "src/kernel/ps2.asm"
 %include "src/kernel/gfx.asm"
+%include "src/kernel/gcal_seed.inc"
+%include "src/kernel/gcal.asm"
 %include "src/kernel/app_cal.asm"
 %include "src/kernel/app_diag.asm"
 %include "src/kernel/app_term.asm"
@@ -133,6 +181,11 @@ main_loop:
 %include "src/kernel/ata.asm"
 %include "src/kernel/fs.asm"
 %include "src/kernel/app_files.asm"
+%include "src/kernel/app_note.asm"
 %include "src/kernel/app_gemini.asm"
+%include "src/kernel/app_greenhouse.asm"
 %include "src/kernel/hdd_install.asm"
+%include "src/kernel/app_paint.asm"
 %include "src/kernel/gui.asm"
+%include "src/kernel/gui_icons.asm"
+%include "src/kernel/gui_shell.asm"

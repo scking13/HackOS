@@ -842,6 +842,8 @@ img_decode_png:
     xor edx, edx
     mov ebx, 3
     div ebx
+    test eax, eax
+    jz .next_c
     cmp eax, 256
     jbe .pl_ok
     mov eax, 256
@@ -1431,7 +1433,13 @@ inf_bits:
     mov eax, [inf_bb]
     and eax, edx
     shr dword [inf_bb], cl
+    cmp [inf_bc], ecx
+    jae .ib_sub_ok
+    mov dword [inf_bc], 0
+    jmp .ib_done
+.ib_sub_ok:
     sub [inf_bc], ecx
+.ib_done:
     pop esi
     pop edx
     pop ecx
@@ -1721,6 +1729,10 @@ img_decode_jpeg:
     je .fail
     cmp dword [jpg_h], 0
     je .fail
+    cmp dword [jpg_w], 4096
+    ja .fail
+    cmp dword [jpg_h], 4096
+    ja .fail
     mov dword [jpg_hmax], 1
     mov dword [jpg_vmax], 1
     xor ebx, ebx
@@ -2471,11 +2483,16 @@ jpg_emit_mcu_pixels:
     or eax, ecx
 
 .store_px:
-    mov edx, [jpg_dy]
-    imul edx, [img_dst_w]
-    add edx, [jpg_dx]
+    mov edx, [jpg_dx]
+    cmp edx, [img_dst_w]
+    jae .lx_nx
+    mov ecx, [jpg_dy]
+    cmp ecx, [img_dst_h]
+    jae .ly_nx
+    imul ecx, [img_dst_w]
+    add ecx, edx
     mov edi, [jpg_pix_base]
-    mov [edi + edx*4], eax
+    mov [edi + ecx*4], eax
 
 .lx_nx:
     inc ebx

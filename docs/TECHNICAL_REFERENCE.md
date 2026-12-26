@@ -1,7 +1,7 @@
-# HackOS v0.10 — Technical Reference Manual
+# HackOS 95 (v0.11.0) — Technical Reference Manual
 
-> **Milestone Baseline:** Built on proven real-hardware **v0.5.4** (`v0.5.4-internet-ok`) — adds **256 KB kernel + ATA/IDE + HackFS v1 (`v0.6.0-storage-fs`)**, **Pure-Assembly TLS 1.3 (`v0.7.0-tls-web`)**, **Cyberpunk Gemini AI + HDD Installer (`v0.8.0-gemini-hdd`)**, **Rich "Crunchy" Browser w/ GIF/BMP/PNG (`v0.9.0-rich-browser`)**, and **Bulletproof DNS Cache + Baseline JPEG + Dillo/Arachne Browser (`v0.10.0-dillo-jpeg-dns`)**.
-> **Git Tags:** `v0.5.4-internet-ok` → `v0.6.0-storage-fs` → `v0.7.0-tls-web` → `v0.8.0-gemini-hdd` → `v0.9.0-rich-browser` → `v0.10.0-dillo-jpeg-dns` | **Golden Image:** `archives/hackos-v0.5.4-working-internet.img`
+> **Milestone Baseline:** Built on proven real-hardware **v0.5.4** (`v0.5.4-internet-ok`) — adds **HackOS 95 (`v0.11.0-hackos95`)** with **304 KB kernel (`311,296` B)**, Win95 Cyberpunk shell, **Navigator 95**, **Terminal + SSH-2/SFTP/SCP**, **Calendar + Gmail**, **Greenhouse Hub**, **Paintbrush 32-color**, **64 KB Notepad**, and **10 pre-compile P0/P1 review fixes**.
+> **Git Tags:** `v0.5.4-internet-ok` → `v0.6.0-storage-fs` → `v0.7.0-tls-web` → `v0.8.0-gemini-hdd` → `v0.9.0-rich-browser` → `v0.10.0-dillo-jpeg-dns` → `v0.11.0-hackos95` | **Golden Image:** `archives/hackos-v0.5.4-working-internet.img`
 
 ---
 
@@ -16,7 +16,7 @@
 | :--- | ---: | ---: | :--- |
 | `build/mbr.bin` | `512` B | `512` B (exact) | Untouched since v0.1; proven on real X41 Tablet BIOS USB-HDD |
 | `build/stage2.bin` | `1,099` B | `8,192` B (16 sectors) | Real-mode loader, VBE, font, A20, PM switch |
-| `build/kernel.bin` | `157,966` B | `262,144` B (512 sectors) | **104,178 B free headroom** (~101.7 KB) |
+| `build/kernel.bin` | `285,601` B | `311,296` B (608 sectors) | **25,695 B free headroom** (~25.1 KB); includes all v0.11 modules & 10 P0/P1 fixes |
 | `firmware/ipw2200-bss.fw` | `191,154` B | `196,608` B (384 sectors) | Official Intel/Debian `v3.0` (`OLD=1.0`, `VER=3.0`, `BOOT=6464`, `UCODE=16254`, `MAIN=168420`) |
 | `build/hackos.img` | `1,474,560` B | `1,474,560` B (2,880 sectors) | Raw 1.44 MB-sized image flashed via Rufus DD mode |
 
@@ -54,7 +54,8 @@
 | `0x00610000 - 0x00613FFF` | `16` KB | Calendar events (`64 × 64` B slots) |
 | `0x00614000 - 0x00614FFF` | `4` KB | PCI device table (`32 × 32` B entries) |
 | `0x00620000 - 0x0062FFFF` | `64` KB | `e1000` RX/TX rings (`0x620000..0x62CFFF`) + `NET_TX_BUF` (`0x62D000`) + `NET_RX_BUF` (`0x62D800`) |
-| `0x00630000 - 0x00633FFF` | `16` KB | Terminal scrollback (`32 × 64` B lines) |
+| `0x00630000 - 0x00637FFF` | `32` KB | Terminal scrollback (`256 × 128` B lines) |
+| `0x00638000 - 0x00638FFF` | `4` KB | Terminal command history (`16 × 128` B slots) |
 | `0x00640000 - 0x0064FFFF` | `64` KB | HTML document / raw HTTP response buffer (`HTML_BUF_ADDR`) |
 | `0x00660000 - 0x0066FFFF` | `64` KB | `iwi2915` CMD (`0x660000`) + TX0..TX3 rings (`0x661000..0x66D000`) |
 | `0x00680000 - 0x0069FFFF` | `128` KB | `iwi2915` TX data buffers (`64 × 2048` B) |
@@ -64,6 +65,12 @@
 | `0x00780000 - 0x00780FFF` | `4` KB | HackFS v1 directory cache (`FS_DIR_BUF`, 64×64 B entries) |
 | `0x00781000 - 0x00781FFF` | `4` KB | HackFS v1 superblock buffer (`FS_SUPER_BUF`) |
 | `0x00782000 - 0x00791FFF` | `64` KB | HackFS v1 sector I/O staging buffer (`FS_IO_BUF`) |
+| `0x00E40000 - 0x00E4FFFF` | `64` KB | SSH-2 TX packet staging/encrypt/MAC (`+32 KB` `SSH_MSG_STAGE`) |
+| `0x00E50000 - 0x00E5FFFF` | `64` KB | SSH-2 RX packet decrypt (`+36 KB` `SSH_SFTP_PKT_BUF`) |
+| `0x00E60000 - 0x00E6FFFF` | `64` KB | SSH-2 SCP/SFTP file transfer buffer (`SSH_XFER_BUF`) |
+| `0x00E70000 - 0x00E77FFF` | `32` KB | SSH-2 KEX staging (`+16 KB` SFTP RX stream buffer) |
+| `0x00E78000 - 0x00E7FFFF` | `32` KB | Terminal `>` / `>>` output capture buffer (`TERM_REDIR_BUF`) |
+| `0x00E80000 - 0x00E8FFFF` | `64` KB | SSH-2 SFTP TX buffer (`+0`) & persistent hosts table (`+16 KB`) |
 
 ---
 
@@ -89,7 +96,8 @@
 | `src/kernel/gfx.asm` | 14,374 | 706 | 32/24/16bpp framebuffer blitter, primitives, IBM 8×16 font, `16×24` differential cursor patch (`-5,-5` crosshair hotspot) |
 | `src/kernel/app_cal.asm` | 19,106 | 890 | Cyber Calendar (64 event slots, live RTC, month grid, agenda editor) |
 | `src/kernel/app_diag.asm` | 34,135 | 1,659 | 4-tab System Diagnostics (Overview, Pen/WACF, interactive WiFi/Net setup & AP picker, PCI Bus) |
-| `src/kernel/app_term.asm` | 22,948 | 1,081 | Extensible table-driven Terminal (`help`, `wifi`, `dhcp`, `nslookup`, `ping`, `ifconfig`, `arp`, `browse`, `calibrate`, `sysinfo`, `pci`, `echo`, `chime`, `clear`, `reboot`) |
+| `src/kernel/ssh.asm` | 85 KB | — | Pure-assembly SSH-2 client (`curve25519-sha256`, `aes128-gcm@openssh.com`, `aes128-ctr` + `hmac-sha2-256`, password/`keyboard-interactive`/`none`, TOFU `known_hosts`, interactive PTY shell, `exec`, SFTP v3, legacy SCP fallback, `ssh_hosts.cfg`, `ssh_selftest`) |
+| `src/kernel/app_term.asm` | 93 KB | — | Upgraded Terminal (`256×128` scrollback, dynamic cols/rows, ANSI/VT100, history, Tab completion, masked password prompt, `>`/`>>` redirection, status bar & scrollbar, `ssh`/`scp`/`sftp`/`hosts`/64 KB `cat`/`append`/`touch`/`cp`/`mv`/`stat`/`sha256`/`hexdump`/`history`/`date`/`mem`) |
 | `src/kernel/app_web.asm` | 28,315 | 1,381 | Cyber Web Browser (focusable/scrollable 128 B URL bar, `[X]` clear, HTTP `3xx` redirects, `https://` notice, HTML renderer & raw editor) |
 | `src/kernel/gui.asm` | 40,221 | 1,985 | Window manager (7 windows, `WIN_STRUCT_SZ=32`, Z-order, drag/min/max, Top Deck w/ dynamic `WiFi:<ssid>`, Cyber/Classic 3.11 themes, CPUID) |
 

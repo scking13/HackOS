@@ -1432,6 +1432,8 @@ net_http_request:
 .to_ok:
     call net_has_link
     jnc .err_no_nic
+    cmp byte [ssh_tcp_open], 1
+    je .err_ssh_busy
 
     ; Connect (TLS 1.3 or plain TCP)
     mov eax, [http_req_ip]
@@ -1802,6 +1804,9 @@ net_http_request:
 
 .err_no_nic:
     mov esi, str_err_nonic
+    jmp .err_set
+.err_ssh_busy:
+    mov esi, str_err_ssh_busy
     jmp .err_set
 .err_conn:
     mov esi, str_err_conn
@@ -3003,7 +3008,7 @@ html_raw_len:       dd 0
 html_body_ptr:      dd HTML_BUF_ADDR
 html_body_len:      dd 0
 http_status_str:    times 44 db 0
-http_req_buf:       times 2048 db 0
+http_req_buf:       times 3072 db 0
 
 tcp_rx_pos:         dd 0
 tcp_rx_len:         dd 0
@@ -3035,6 +3040,9 @@ str_alias_local:    db "localhost", 0
 str_alias_gw:       db "gateway", 0
 str_http_m_get:     db "GET", 0
 str_http_m_post:    db "POST", 0
+str_http_m_put:     db "PUT", 0
+str_http_m_patch:   db "PATCH", 0
+str_http_m_del:     db "DELETE", 0
 str_http_11_host:   db " HTTP/1.1", 13, 10, "Host: ", 0
 str_http_11_ua:     db 13, 10, "User-Agent: HackOS/0.10", 13, 10, "Accept-Encoding: identity", 13, 10, "Connection: close", 13, 10, 0
 str_http_clen:      db "Content-Length: ", 0
@@ -3042,6 +3050,7 @@ str_hdr_te_chunk:   db "transfer-encoding: chunked", 0
 str_hdr_clen_ci:    db "content-length:", 0
 
 str_err_nonic:      db "ERR: No active NIC/WiFi", 0
+str_err_ssh_busy:   db "ERR: Close active SSH session first", 0
 str_err_arp:        db "ERR: ARP timeout", 0
 str_err_conn:       db "ERR: Connect failed", 0
 str_err_tls_hs:     db "ERR: TLS 1.3 handshake failed", 0

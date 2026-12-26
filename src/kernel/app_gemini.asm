@@ -107,13 +107,15 @@ gem_save_log:
     ret
 
 ; Appends tagged text ESI (role BL: 0=YOU cyan, 1=GEM magenta, 2=SYS green)
-; into GEMINI_BUF_ADDR transcript (NUL-terminated lines separated by LF, prefixed with tag byte)
+; into GEMINI_BUF_ADDR transcript (non-zero tag 1/2/3, messages separated by 0x1E,
+; embedded 0x0A renders as intra-message newline!)
 gem_add_text:
     pushad
     mov eax, [gem_log_len]
     cmp eax, GEM_LOG_MAX - 256
     jae .done
     lea edi, [GEMINI_BUF_ADDR + eax]
+    inc bl                              ; 0->1 (YOU), 1->2 (GEM), 2->3 (SYS)
     mov [edi], bl
     inc edi
 .cp:
@@ -126,7 +128,7 @@ gem_add_text:
     inc edi
     jmp .cp
 .end:
-    mov byte [edi], 10
+    mov byte [edi], 0x1E                ; ASCII RS message separator
     inc edi
     mov byte [edi], 0
     sub edi, GEMINI_BUF_ADDR
@@ -829,16 +831,16 @@ draw_client_gemini:
     test bl, bl
     jz .prompt_bar
     inc esi
-    ; Pick role color + prefix
-    mov edi, 0x0000F0FF                 ; 0=YOU cyan
+    ; Pick role color + prefix (1=YOU cyan, 2=GEM neon magenta, 3=SYS green)
+    mov edi, 0x0000F0FF
     mov edx, str_gm_pfx_you
-    cmp bl, 0
-    je .pfx_ok
-    mov edi, 0x00FF70C8                 ; 1=GEM neon magenta
-    mov edx, str_gm_pfx_gem
     cmp bl, 1
     je .pfx_ok
-    mov edi, 0x0050E890                 ; 2=SYS green
+    mov edi, 0x00FF70C8
+    mov edx, str_gm_pfx_gem
+    cmp bl, 2
+    je .pfx_ok
+    mov edi, 0x0050E890
     mov edx, str_gm_pfx_sys
 .pfx_ok:
     mov eax, [cli_x]
@@ -859,11 +861,18 @@ draw_client_gemini:
     test cl, cl
     jz .msg_done
     inc esi
-    cmp cl, 10
-    je .msg_nl
+    cmp cl, 0x1E                        ; message separator (RS)
+    je .msg_end
+    cmp cl, 10                          ; intra-message newline
+    je .ch_nl
     cmp cl, '`'
     jne .ch_draw
     xor dword [gm_code_on], 1
+    jmp .ch_loop
+.ch_nl:
+    mov eax, [cli_x]
+    add eax, 62
+    add dword [gm_draw_y], 16
     jmp .ch_loop
 .ch_draw:
     mov edx, [cli_x]
@@ -891,14 +900,14 @@ draw_client_gemini:
 .ch_adv:
     add eax, 8
     jmp .ch_loop
-.msg_nl:
+.msg_end:
     add dword [gm_draw_y], 18
     jmp .msg_loop
 .skip_msg_rest:
     lodsb
     test al, al
     jz .msg_done
-    cmp al, 10
+    cmp al, 0x1E
     jne .skip_msg_rest
     jmp .msg_loop
 .msg_done:
@@ -1013,7 +1022,7 @@ str_gm_j3:          db '","system_instruction":"You are GEMINI-OS, a concise cyb
 str_gm_j_prev:      db ',"previous_interaction_id":"', 0
 
 str_js_id:          db "id", 0
-str_js_model_out:   db "model_output", 0
+str_js_model_out:   db "outputs", 0
 str_js_text:        db "text", 0
 str_js_msg:         db "message", 0
 

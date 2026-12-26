@@ -544,10 +544,44 @@ fs_save_calendar:
     cmp byte [fs_mounted], 1
     jne .done
     mov esi, str_fn_cal
-    mov edx, CAL_EVENTS_ADDR
-    mov ecx, 4096
+    mov edx, CAL_EVENTS_V2_ADDR
+    mov ecx, 32768
     mov bl, 3
     call fs_write_file
+.done:
+    popad
+    ret
+
+fs_save_gcal:
+    pushad
+    cmp byte [fs_mounted], 1
+    jne .done
+    mov edi, fs_gcal_buf
+    call gcal_serialize_cfg
+    test eax, eax
+    jz .done
+    mov esi, str_fn_gcal
+    mov edx, fs_gcal_buf
+    mov ecx, eax
+    mov bl, 3
+    call fs_write_file
+.done:
+    popad
+    ret
+
+fs_load_gcal:
+    pushad
+    cmp byte [fs_mounted], 1
+    jne .done
+    mov esi, str_fn_gcal
+    mov edi, fs_gcal_buf
+    mov ecx, 2047
+    call fs_read_file
+    jnc .done
+    test eax, eax
+    jz .done
+    mov esi, fs_gcal_buf
+    call gcal_parse_cfg
 .done:
     popad
     ret
@@ -556,10 +590,40 @@ fs_save_notes:
     pushad
     cmp byte [fs_mounted], 1
     jne .done
+    mov esi, note_filename
+    cmp byte [esi], 0
+    jne .sn_ok
     mov esi, str_fn_notes
-    mov edx, note_buf
+.sn_ok:
+    mov edx, NOTE_BUF_ADDR
     mov ecx, [note_len]
     mov bl, 1
+    call fs_write_file
+    jnc .done
+    mov byte [note_dirty], 0
+    call note_update_title
+.done:
+    popad
+    ret
+
+fs_save_ui:
+    pushad
+    cmp byte [fs_mounted], 1
+    jne .done
+    mov edi, fs_cfg_buf
+    mov dword [edi + 0], "UI95"
+    mov al, [theme_id]
+    mov [edi + 4], al
+    mov al, [desktop_wp_id]
+    mov [edi + 5], al
+    mov al, [opt_shadows]
+    mov [edi + 6], al
+    mov al, [opt_scanlines]
+    mov [edi + 7], al
+    mov esi, str_fn_ui
+    mov edx, fs_cfg_buf
+    mov ecx, 8
+    mov bl, 3
     call fs_write_file
 .done:
     popad
@@ -570,9 +634,19 @@ fs_save_all_state:
     call fs_save_wacom
     call fs_save_calendar
     call fs_save_notes
+    call fs_save_ui
     cmp dword [gem_key_len], 0
-    je .sg_done
+    je .sg_gcal
     call gem_save_key
+.sg_gcal:
+    cmp byte [gcal_mode], 0
+    jne .sg_do_gcal
+    cmp byte [gcal_url], 0
+    jne .sg_do_gcal
+    cmp byte [gcal_cid], 0
+    je .sg_done
+.sg_do_gcal:
+    call fs_save_gcal
 .sg_done:
     ret
 
@@ -675,17 +749,73 @@ fs_load_all_state:
 
 .try_cal:
     mov esi, str_fn_cal
-    mov edi, CAL_EVENTS_ADDR
-    mov ecx, 4096
+    mov edi, CAL_EVENTS_V2_ADDR
+    mov ecx, 32768
     call fs_read_file
+    jnc .try_gcal
+    cmp eax, 32768
+    je .try_gcal
+    cmp eax, 4096
+    jne .try_gcal
+    ; Migrate legacy 64 x 64B calendar.dat -> CAL_EVENTS_V2_ADDR (128 x 256B)
+    mov esi, CAL_EVENTS_V2_ADDR
+    mov edi, CAL_EVENTS_ADDR
+    mov ecx, 1024
+    rep movsd
+    mov edi, CAL_EVENTS_V2_ADDR
+    xor eax, eax
+    mov ecx, 8192
+    rep stosd
+    mov esi, CAL_EVENTS_ADDR
+    mov edx, 64
+.mig_l:
+    cmp byte [esi + 4], 1
+    jne .mig_nx
+    movzx eax, word [esi + 0]
+    movzx ebx, byte [esi + 2]
+    movzx ecx, byte [esi + 3]
+    push esi
+    add esi, 8
+    call cal_add_event_simple
+    pop esi
+.mig_nx:
+    add esi, 64
+    dec edx
+    jnz .mig_l
+
+.try_gcal:
+    call fs_load_gcal
 
 .try_notes:
-    mov esi, str_fn_notes
-    mov edi, note_buf
-    mov ecx, NOTE_MAX - 1
+    call note_load_from_fs
+
+.try_ui:
+    mov esi, str_fn_ui
+    mov edi, fs_cfg_buf
+    mov ecx, 8
     call fs_read_file
     jnc .done
-    mov [note_len], eax
+    cmp eax, 8
+    jb .done
+    cmp dword [fs_cfg_buf + 0], "UI95"
+    jne .done
+    mov al, [fs_cfg_buf + 4]
+    cmp al, 2
+    ja .ui_wp
+    mov [theme_id], al
+.ui_wp:
+    mov al, [fs_cfg_buf + 5]
+    cmp al, 3
+    ja .ui_opt
+    mov [desktop_wp_id], al
+.ui_opt:
+    mov al, [fs_cfg_buf + 6]
+    and al, 1
+    mov [opt_shadows], al
+    mov al, [fs_cfg_buf + 7]
+    and al, 1
+    mov [opt_scanlines], al
+    call gui_apply_theme
 
 .done:
     popad
@@ -708,13 +838,16 @@ fs_tmp_need:    dd 0
 fs_tmp_lba:     dd 0
 fs_tmp_entry:   dd 0
 fs_cfg_buf:     times 128 db 0
+fs_gcal_buf:    times 2048 db 0
 
 str_fn_welcome: db "welcome.txt", 0
 str_fn_index:   db "index.htm", 0
 str_fn_wifi:    db "wifi.cfg", 0
 str_fn_wacom:   db "wacom.cal", 0
 str_fn_cal:     db "calendar.dat", 0
+str_fn_gcal:    db "gcal.cfg", 0
 str_fn_notes:   db "notes.txt", 0
+str_fn_ui:      db "ui.cfg", 0
 
 str_seed_welcome:
     db "Welcome to HackOS v0.6 (HackFS v1)!", 10

@@ -368,7 +368,7 @@ files_open_selected:
     mov esi, edi                        ; filename ptr
     ; Check if filename ends with ".htm" or ".html"
     call files_is_html
-    jnc .open_note
+    jnc .chk_bmp
 
     ; Open in Cyber Web Browser!
     push esi
@@ -405,17 +405,19 @@ files_open_selected:
     popad
     ret
 
+.chk_bmp:
+    call files_is_bmp
+    jnc .open_note
+    call paint_load_named
+    mov edi, WIN_PAINT
+    call win_restore_and_focus
+    mov dword [files_status_ptr], str_fm_opened_p
+    popad
+    ret
+
 .open_note:
-    push esi
-    mov edi, note_filename
-    call copy_z_adv
-    mov byte [edi], 0
-    pop esi
-    mov edi, note_buf
-    mov ecx, NOTE_MAX - 1
-    call fs_read_file
+    call note_open_file
     jnc .err
-    mov [note_len], eax
     mov edi, WIN_NOTEPAD
     call win_restore_and_focus
     mov dword [files_status_ptr], str_fm_opened_n
@@ -430,6 +432,7 @@ files_open_selected:
 files_is_html:
     push eax
     push esi
+    push edi
     call str_len
     cmp eax, 4
     jb .no
@@ -445,11 +448,39 @@ files_is_html:
     call str_icmp_exact
     jc .yes
 .no:
+    pop edi
     pop esi
     pop eax
     clc
     ret
 .yes:
+    pop edi
+    pop esi
+    pop eax
+    stc
+    ret
+
+; Returns CF=1 if filename at ESI ends in ".bmp" (case-insensitive)
+files_is_bmp:
+    push eax
+    push esi
+    push edi
+    call str_len
+    cmp eax, 4
+    jb .no
+    add esi, eax
+    sub esi, 4
+    mov edi, str_ext_bmp
+    call str_icmp_exact
+    jc .yes
+.no:
+    pop edi
+    pop esi
+    pop eax
+    clc
+    ret
+.yes:
+    pop edi
     pop esi
     pop eax
     stc
@@ -715,9 +746,16 @@ draw_client_files:
     je .ft_d
     mov esi, edi
     call files_is_html
-    jnc .ft_txt
+    jnc .ft_bmp
     mov esi, str_ft_htm
     mov ecx, 0x0000F0FF
+    jmp .ft_d
+.ft_bmp:
+    mov esi, edi
+    call files_is_bmp
+    jnc .ft_txt
+    mov esi, str_ft_bmp
+    mov ecx, 0x00FF2090
     jmp .ft_d
 .ft_txt:
     mov esi, str_ft_txt
@@ -763,12 +801,12 @@ draw_client_files:
     mov edx, 22
     mov esi, [thm_frame]
     call gfx_fill_rect
-    mov esi, COL_BLACK
-    call gfx_hline
+    mov edi, 2
+    call gfx_bevel_95
     add eax, 8
     add ebx, 3
     mov esi, [files_status_ptr]
-    mov edi, COL_BLACK
+    mov edi, [thm_btn_fg]
     call gfx_draw_string
 
     popad
@@ -808,8 +846,10 @@ str_fm_inst_arm:    db "WARN: Click [CONF HDD?] to erase/install HDD0!", 0
 str_ft_sys:         db "SYS", 0
 str_ft_htm:         db "HTM", 0
 str_ft_txt:         db "TXT", 0
+str_ft_bmp:         db "BMP", 0
 str_ext_htm:        db ".htm", 0
 str_ext_html:       db ".html", 0
+str_ext_bmp:        db ".bmp", 0
 
 str_fm_unfmt_msg:   db "Click [Format] twice to initialize HackFS v1.", 0
 str_fm_ready:       db "Ready. Select a file and click [Open].", 0
@@ -824,5 +864,6 @@ str_fm_nomnt:       db "ERR: HackFS not mounted (click Format).", 0
 str_fm_type:        db "Type a filename above first.", 0
 str_fm_opened_w:    db "Opened HTML file in Cyber Browser.", 0
 str_fm_opened_n:    db "Opened file in Notepad.", 0
+str_fm_opened_p:    db "Opened BMP image in Paintbrush.", 0
 str_fm_local_st:    db "HACKFS LOCAL", 0
 str_fm_err:         db "ERR: File operation failed.", 0
