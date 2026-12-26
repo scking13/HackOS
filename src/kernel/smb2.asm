@@ -486,8 +486,100 @@ smb_selftest:
     cmp dword [hm5_inner + 0], 0x7A729492
     jne .fail
 
+    ; 4. RFC 4231 Test Vector 1: HMAC-SHA256(0x0b*20, "Hi There") == b0344c61...
+    mov edi, SMB_WORK_BUF + SMBW_U16_A
+    mov al, 0x0B
+    mov ecx, 20
+    rep stosb
+    mov esi, SMB_WORK_BUF + SMBW_U16_A
+    mov eax, 20
+    mov edx, str_st_hithere
+    mov ecx, 8
+    mov edi, smb_sig_tmp
+    call smb_hmac_sha256
+    cmp dword [smb_sig_tmp + 0], 0x614C34B0
+    jne .fail
+
     mov byte [smb_crypto_ok], 1
 .fail:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; smb_hmac_sha256: RFC 2104 / RFC 4231 HMAC-SHA256 (up to 4000 B message)
+; Input: ESI=key, EAX=klen, EDX=msg, ECX=mlen, EDI=out32
+; ----------------------------------------------------------------------------
+smb_hmac_sha256:
+    pushad
+    mov [smb_h2_out], edi
+    mov [smb_h2_msg], edx
+    mov [smb_h2_mlen], ecx
+    mov [smb_h2_key], esi
+    mov [smb_h2_klen], eax
+
+    ; Zero smb_h2_k0 (64 B)
+    mov edi, smb_h2_k0
+    xor eax, eax
+    mov ecx, 16
+    rep stosd
+
+    cmp dword [smb_h2_klen], 64
+    jbe .cp_k
+    mov esi, [smb_h2_key]
+    mov ecx, [smb_h2_klen]
+    mov edi, smb_h2_k0
+    call sha256_hash
+    jmp .pads
+.cp_k:
+    mov esi, [smb_h2_key]
+    mov edi, smb_h2_k0
+    mov ecx, [smb_h2_klen]
+    rep movsb
+
+.pads:
+    ; inner = (k0 ^ 0x36) || msg
+    mov edi, SMB_WORK_BUF + SMBW_HMAC_IN
+    xor ecx, ecx
+.ip:
+    mov al, [smb_h2_k0 + ecx]
+    xor al, 0x36
+    mov [edi + ecx], al
+    inc ecx
+    cmp ecx, 64
+    jb .ip
+    add edi, 64
+    mov esi, [smb_h2_msg]
+    mov ecx, [smb_h2_mlen]
+    cmp ecx, 4000
+    jbe .ml_ok
+    mov ecx, 4000
+.ml_ok:
+    push ecx
+    rep movsb
+    pop ecx
+    add ecx, 64
+    mov esi, SMB_WORK_BUF + SMBW_HMAC_IN
+    mov edi, smb_h2_in
+    call sha256_hash
+
+    ; outer = (k0 ^ 0x5C) || inner(32)
+    mov edi, smb_h2_opad
+    xor ecx, ecx
+.op:
+    mov al, [smb_h2_k0 + ecx]
+    xor al, 0x5C
+    mov [edi + ecx], al
+    inc ecx
+    cmp ecx, 64
+    jb .op
+    mov esi, smb_h2_in
+    lea edi, [smb_h2_opad + 64]
+    mov ecx, 32
+    rep movsb
+    mov esi, smb_h2_opad
+    mov ecx, 96
+    mov edi, [smb_h2_out]
+    call sha256_hash
     popad
     ret
 
@@ -709,6 +801,31 @@ smb_xchg:
     push edx
     push esi
     push edi
+
+    ; MS-SMB2 3.1.4.1 HMAC-SHA256 signing when session signing is active
+    cmp byte [smb_signing], 1
+    jne .no_sign
+    or dword [SMB_TX_BUF + 4 + 16], 0x00000008 ; SMB2_FLAGS_SIGNED
+    mov edi, SMB_TX_BUF + 4 + 48
+    xor eax, eax
+    mov [edi + 0], eax
+    mov [edi + 4], eax
+    mov [edi + 8], eax
+    mov [edi + 12], eax
+    mov esi, smb_sess_key
+    mov eax, 16
+    mov edx, SMB_TX_BUF + 4
+    push ecx
+    mov edi, smb_sig_tmp
+    call smb_hmac_sha256
+    pop ecx
+    mov esi, smb_sig_tmp
+    mov edi, SMB_TX_BUF + 4 + 48
+    push ecx
+    mov ecx, 16
+    rep movsb
+    pop ecx
+.no_sign:
     ; Write 4-byte NetBIOS Session Service length prefix (BE24)
     mov eax, ecx
     bswap eax
@@ -881,6 +998,10 @@ smb_open_session_mode:
     mov dword [smb_session_lo], 0
     mov dword [smb_session_hi], 0
     mov dword [smb_tree_id], 0
+    mov byte [smb_signing], 0
+    mov byte [smb_have_sess_key], 0
+    mov word [smb_srv_sec_mode], 0
+    mov word [smb_sess_flags], 0
     mov byte [smb_srv_name], 0
     mov dword [smb_srv_ts + 0], 0x12345678
     mov dword [smb_srv_ts + 4], 0x01DB5000
@@ -909,6 +1030,8 @@ smb_open_session_mode:
     jnc .neg_err
     test eax, eax
     jnz .neg_err
+    mov ax, [SMB_RX_BUF + 64 + 2]        ; SecurityMode (bit0=Enabled, bit1=Required)
+    mov [smb_srv_sec_mode], ax
     mov ax, [SMB_RX_BUF + 64 + 4]
     mov [smb_dialect], ax
     mov eax, [SMB_RX_BUF + 64 + 32]     ; MaxReadSize
@@ -928,8 +1051,8 @@ smb_open_session_mode:
     mov dword [edi + 0], "NTLM"
     mov dword [edi + 4], 0x00505353     ; "SSP\0"
     mov dword [edi + 8], 1              ; Type 1
-    ; No NTLMSSP_NEGOTIATE_VERSION (0x02000000) since we send a 32-byte header
-    mov dword [edi + 12], 0x00088207
+    ; No VERSION (0x02000000) & no KEY_EXCH (0x40000000) so ExportedSessionKey == SessionBaseKey
+    mov dword [edi + 12], 0xA0088217
     mov dword [edi + 16], 0
     mov dword [edi + 20], 0
     mov dword [edi + 24], 0
@@ -1067,6 +1190,9 @@ smb_open_session_mode:
     cmp byte [smb_auth_mode], 3
     je .pack_t3                         ; Mode 3: Guest empty LMResp & empty NTResp
 
+    ; Mode 0 / 4: sign-capable flags (128 | 56 | SIGN | ALWAYS_SIGN | ESS)
+    mov dword [smb_t3_flags], 0xA0088215
+
     ; Mode 0 / 4: NT_Hash = MD4(UTF16LE(pass)) (mode 4 forces empty password "")
     mov esi, smb_pass
     cmp byte [smb_auth_mode], 4
@@ -1137,6 +1263,15 @@ smb_open_session_mode:
     mov eax, [smb_blob_len]
     add eax, 16
     mov [smb_nt_len], eax
+
+    ; MS-NLMP 3.3.2: SessionBaseKey = HMAC_MD5(ResponseKeyNT, NTProofStr)
+    mov esi, smb_resp_key
+    mov eax, 16
+    mov edx, smb_nt_proof
+    mov ecx, 16
+    mov edi, smb_sess_key
+    call hmac_md5
+    mov byte [smb_have_sess_key], 1
 
 .pack_t3:
     mov edi, SMB_WORK_BUF + SMBW_NTLMSSP
@@ -1224,12 +1359,27 @@ smb_open_session_mode:
     test eax, eax
     jnz .auth_err
 
-    ; Re-capture final SessionId from Round 2 response
+    ; Re-capture final SessionId & SessionFlags from Round 2 response
     mov eax, [SMB_RX_BUF + 0x28]
     mov [smb_session_lo], eax
     mov eax, [SMB_RX_BUF + 0x2C]
     mov [smb_session_hi], eax
+    mov ax, [SMB_RX_BUF + 64 + 2]        ; SessionFlags (bit0=GUEST, bit1=NULL)
+    mov [smb_sess_flags], ax
 
+    ; Enable SMB2 HMAC-SHA256 signing for non-Guest, non-Null NTLMv2 sessions
+    mov byte [smb_signing], 0
+    cmp byte [smb_have_sess_key], 1
+    jne .sig_skip
+    test ax, 0x0003
+    jnz .sig_skip
+    test word [smb_srv_sec_mode], 0x0003
+    jnz .sig_on
+    test dword [SMB_RX_BUF + 16], 0x00000008
+    jz .sig_skip
+.sig_on:
+    mov byte [smb_signing], 1
+.sig_skip:
     mov byte [smb_last_stage], 0
     popad
     stc
@@ -1387,6 +1537,8 @@ smb_close_session_only:
     mov ecx, 68
     call smb_xchg
     call tcp_close
+    mov byte [smb_signing], 0
+    mov byte [smb_have_sess_key], 0
     popad
     ret
 
@@ -1394,10 +1546,13 @@ smb_close_session_only:
 ; smb_connect_with_tree: ESI = share name -> CF=1 when SESSION + TREE succeed
 ;   Retries alternate auth modes on SESSION_SETUP failure (stage 4) OR
 ;   TREE_CONNECT failure (stage 5) unless STATUS_BAD_NETWORK_NAME (0xC00000CC).
+;   Populates smb_diag_line with per-attempt trace when all modes fail.
 ; ----------------------------------------------------------------------------
 smb_connect_with_tree:
     pushad
     mov [smb_target_sh], esi
+    mov byte [smb_diag_line], 0
+    mov dword [smb_diag_pos], 0
 
     cmp byte [smb_pass], 0
     je .ep_seq
@@ -1410,7 +1565,7 @@ smb_connect_with_tree:
 .ep_seq:
     cmp byte [smb_user], 0
     je .blank_seq
-    ; User + empty password: [1 (user nopass), 0 (user NTLMv2 ""), 3 (Guest), 2 (Anon)]
+    ; User + empty password: [0 (NTLMv2 "" + signing), 1 (nopass), 3 (Guest), 2 (Anon)]
     mov esi, smb_seq_user_ep
     jmp .run_seq
 
@@ -1421,9 +1576,11 @@ smb_connect_with_tree:
 .run_seq:
     lodsb
     cmp al, 0xFF
-    je .fail
+    je .seq_exhausted
+    mov [smb_cur_mode], al
     call .try_one
     jc .ok
+    call .diag_append
     cmp byte [smb_last_stage], 4
     je .run_seq
     cmp byte [smb_last_stage], 5
@@ -1432,13 +1589,83 @@ smb_connect_with_tree:
     je .fail
     jmp .run_seq
 
+.seq_exhausted:
+    cmp dword [smb_diag_pos], 0
+    je .fail
+    mov dword [smb_status_ptr], smb_diag_line
+.fail:
+    popad
+    clc
+    ret
 .ok:
     popad
     stc
     ret
-.fail:
+
+; Appends "dXXXX sXX" (once) + " m:AXXXX" or " m:TXXXXfXX" into smb_diag_line
+.diag_append:
+    pushad
+    mov edi, smb_diag_line
+    add edi, [smb_diag_pos]
+    cmp dword [smb_diag_pos], 0
+    jne .da_item
+    cmp byte [smb_last_stage], 4
+    jb .da_done
+    mov byte [edi + 0], 'd'
+    inc edi
+    movzx eax, word [smb_dialect]
+    xchg al, ah
+    call fmt_hex8_raw
+    add edi, 2
+    movzx eax, word [smb_dialect]
+    call fmt_hex8_raw
+    add edi, 2
+    mov byte [edi + 0], ' '
+    mov byte [edi + 1], 's'
+    add edi, 2
+    mov ax, [smb_srv_sec_mode]
+    call fmt_hex8_raw
+    add edi, 2
+.da_item:
+    mov eax, edi
+    sub eax, smb_diag_line
+    cmp eax, 50
+    jae .da_done
+    mov byte [edi], ' '
+    inc edi
+    mov al, [smb_cur_mode]
+    add al, '0'
+    mov [edi], al
+    mov byte [edi + 1], ':'
+    add edi, 2
+    cmp byte [smb_last_stage], 5
+    je .da_tree
+    mov byte [edi], 'A'
+    jmp .da_nt
+.da_tree:
+    mov byte [edi], 'T'
+.da_nt:
+    inc edi
+    mov eax, [smb_last_nt]
+    shr eax, 8
+    call fmt_hex8_raw
+    add edi, 2
+    mov eax, [smb_last_nt]
+    call fmt_hex8_raw
+    add edi, 2
+    cmp byte [smb_last_stage], 5
+    jne .da_end
+    mov byte [edi], 'f'
+    inc edi
+    mov ax, [smb_sess_flags]
+    call fmt_hex8_raw
+    add edi, 2
+.da_end:
+    mov byte [edi], 0
+    sub edi, smb_diag_line
+    mov [smb_diag_pos], edi
+.da_done:
     popad
-    clc
     ret
 
 ; Helper: AL = auth mode -> CF=1 if both SESSION_SETUP & TREE_CONNECT succeed
@@ -2941,7 +3168,25 @@ str_smb_pfx_neg:    db "SMB2: Neg err ", 0
 str_smb_pfx_tree:   db "SMB2: Tree err ", 0
 str_smb_pfx_pipe:   db "SMB2: Pipe err ", 0
 smb_seq_blank:      db 1, 2, 4, 0xFF
-smb_seq_user_ep:    db 1, 0, 3, 2, 0xFF
+smb_seq_user_ep:    db 0, 1, 3, 2, 0xFF
+
+smb_signing:        db 0
+smb_have_sess_key:  db 0
+smb_srv_sec_mode:   dw 0
+smb_sess_flags:     dw 0
+smb_cur_mode:       db 0
+smb_diag_pos:       dd 0
+smb_diag_line:      times 64 db 0
+smb_sess_key:       times 16 db 0
+smb_sig_tmp:        times 32 db 0
+smb_h2_out:         dd 0
+smb_h2_msg:         dd 0
+smb_h2_mlen:        dd 0
+smb_h2_key:         dd 0
+smb_h2_klen:        dd 0
+smb_h2_k0:          times 64 db 0
+smb_h2_in:          times 32 db 0
+smb_h2_opad:        times 96 db 0
 
 smb_auth_mode:      db 0
 smb_last_stage:     db 0
