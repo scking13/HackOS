@@ -4481,6 +4481,8 @@ term_colors:
 term_cmd_table:
     dd str_c_help,    cmd_help,      str_h_help
     dd str_c_smb,     cmd_smb,       str_h_smb
+    dd str_c_wget,    cmd_wget,      str_h_wget
+    dd str_c_curl,    cmd_curl,      str_h_curl
     dd str_c_ssh,     cmd_ssh,       str_h_ssh
     dd str_c_scp,     cmd_scp,       str_h_scp
     dd str_c_sftp,    cmd_sftp,      str_h_sftp
@@ -5059,6 +5061,651 @@ str_smbc_dirp:  db "[DIR] ", 0
 str_smbc_filp:  db "      ", 0
 str_smbc_playing: db "Streaming SMB2 audio via AC'97!", 0
 str_smbc_ioerr: db "ERR: SMB2 read failed.", 0
+
+; ----------------------------------------------------------------------------
+; wget / curl — Terminal HTTP/HTTPS URL Downloader (v0.14.2)
+;   wget <url> [filename]
+;   curl [-o file | -i | -p | -b] <url>
+; Supports http:// & https:// (TLS 1.3), custom :port, 3xx redirects (4 hops),
+; HackFS save (<=64 KB), direct Media Player playback (-p), & Browser open (-b).
+; Uses existing high-RAM buffers (HTML_BUF_ADDR / HTML_BODY_BUF, 250 KB cap).
+; ----------------------------------------------------------------------------
+cmd_wget:
+    pushad
+    mov [dl_arg_ptr], esi
+    mov byte [dl_mode], 1               ; 1 = save to HackFS
+    mov byte [dl_out_name], 0
+    mov byte [media_url_buf], 0
+
+    mov esi, [dl_arg_ptr]
+    mov edi, media_url_buf
+    mov ecx, 120
+    call smb_tok
+    mov [dl_arg_ptr], esi
+    cmp byte [media_url_buf], 0
+    jne .got_url
+    mov esi, str_wget_usage
+    mov al, 3
+    call term_print
+    popad
+    ret
+.got_url:
+    ; Optional second arg: output filename
+    mov esi, [dl_arg_ptr]
+    mov edi, dl_out_name
+    mov ecx, 31
+    call smb_tok
+    jmp dl_run
+
+cmd_curl:
+    pushad
+    mov [dl_arg_ptr], esi
+    mov byte [dl_mode], 0               ; 0=print, 1=save, 2=info, 3=play, 4=browse
+    mov byte [dl_out_name], 0
+    mov byte [media_url_buf], 0
+.opt_l:
+    mov esi, [dl_arg_ptr]
+    mov edi, smb_cli_tok
+    mov ecx, 94
+    call smb_tok
+    mov [dl_arg_ptr], esi
+    cmp byte [smb_cli_tok], 0
+    je .usage
+    cmp byte [smb_cli_tok], '-'
+    jne .is_url
+    mov al, [smb_cli_tok + 1]
+    cmp al, 'o'
+    jne .f_i
+    mov byte [dl_mode], 1
+    mov esi, [dl_arg_ptr]
+    mov edi, dl_out_name
+    mov ecx, 31
+    call smb_tok
+    mov [dl_arg_ptr], esi
+    jmp .opt_l
+.f_i:
+    cmp al, 'i'
+    jne .f_p
+    mov byte [dl_mode], 2
+    jmp .opt_l
+.f_p:
+    cmp al, 'p'
+    jne .f_b
+    mov byte [dl_mode], 3
+    jmp .opt_l
+.f_b:
+    cmp al, 'b'
+    jne .usage
+    mov byte [dl_mode], 4
+    jmp .opt_l
+.is_url:
+    mov esi, smb_cli_tok
+    mov edi, media_url_buf
+    call copy_z_adv
+    mov byte [edi], 0
+    jmp dl_run
+.usage:
+    mov esi, str_curl_usage
+    mov al, 3
+    call term_print
+    popad
+    ret
+
+; Shared downloader execution (tail-jumped from cmd_wget/cmd_curl -> pushad active)
+dl_run:
+    mov dword [dl_hops], 0
+    ; Derive default filename if mode=save and none given
+    cmp byte [dl_mode], 1
+    jne .do_fetch
+    cmp byte [dl_out_name], 0
+    jne .do_fetch
+    call dl_derive_name
+
+.do_fetch:
+    mov esi, str_dl_fetching
+    mov edi, term_tmp_line
+    call copy_z_adv
+    mov esi, media_url_buf
+    call copy_z_adv
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    mov al, 1
+    call term_print
+    call term_live_flush
+
+    ; Parse URL in media_url_buf -> http_req_use_tls, http_req_port, md_host_buf, md_path_buf
+    call dl_parse_url
+    jnc .bad_url
+
+    ; Parse literal IPv4 first; fall back to DNS for hostnames
+    mov esi, md_host_buf
+    call net_parse_ipv4
+    jc .ip_ok
+    call net_dns_resolve
+    jnc .dns_err
+.ip_ok:
+    mov [http_req_ip], eax
+
+    ; Configure net_http_request (default HTML_BUF_ADDR / HTML_BODY_BUF)
+    mov dword [http_raw_dst], HTML_BUF_ADDR
+    mov dword [http_body_dst], HTML_BODY_BUF
+    mov dword [http_req_method], str_http_m_get
+    mov dword [http_req_host], md_host_buf
+    mov dword [http_req_path], md_path_buf
+    mov dword [http_req_hdrs], 0
+    mov dword [http_req_body], 0
+    mov dword [http_req_body_len], 0
+    mov dword [http_req_timeout], 800
+    call net_http_request
+    jnc .net_err
+
+    ; Follow 301/302/303/307/308 redirects (max 4 hops)
+    mov eax, [http_status_code]
+    cmp eax, 301
+    je .try_redir
+    cmp eax, 302
+    je .try_redir
+    cmp eax, 303
+    je .try_redir
+    cmp eax, 307
+    je .try_redir
+    cmp eax, 308
+    je .try_redir
+    jmp .got_resp
+
+.try_redir:
+    cmp dword [dl_hops], 4
+    jae .got_resp
+    call dl_extract_location
+    jnc .got_resp
+    inc dword [dl_hops]
+    jmp .do_fetch
+
+.got_resp:
+    ; Print "HTTP <code> - <bytes> bytes"
+    mov edi, term_tmp_line
+    mov esi, str_dl_http
+    call copy_z_adv
+    mov eax, [http_status_code]
+    call fmt_dec
+    call dl_adv_edi
+    mov esi, str_dl_dash
+    call copy_z_adv
+    mov eax, [http_last_body_len]
+    call fmt_dec
+    call dl_adv_edi
+    mov esi, str_dl_bytes
+    call copy_z_adv
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    mov al, 2
+    cmp dword [http_status_code], 400
+    jb .pr_st
+    mov al, 4
+.pr_st:
+    call term_print
+
+    mov eax, [http_last_body_len]
+    mov bl, [dl_mode]
+    cmp bl, 1
+    je .save_fs
+    cmp bl, 3
+    je .play_media
+    cmp bl, 4
+    je .open_web
+
+    ; Mode 0 (curl) / Mode 2 (curl -i): print body preview (up to 20 lines)
+    test bl, bl
+    jz .pr_body
+    ; Print response status line if -i
+    mov esi, http_status_str
+    mov al, 7
+    call term_print
+.pr_body:
+    call dl_print_preview
+    popad
+    ret
+
+.save_fs:
+    test eax, eax
+    jz .empty_err
+    mov ecx, eax
+    cmp ecx, FS_MAX_SIZE
+    jbe .sv_go
+    mov ecx, FS_MAX_SIZE
+    mov esi, str_dl_trunc
+    mov al, 3
+    call term_print
+.sv_go:
+    mov esi, dl_out_name
+    mov edx, HTML_BODY_BUF
+    mov bl, 1
+    call fs_write_file
+    jnc .fs_err
+    mov edi, term_tmp_line
+    mov esi, str_dl_saved
+    call copy_z_adv
+    mov esi, dl_out_name
+    call copy_z_adv
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    mov al, 2
+    call term_print
+    popad
+    ret
+
+.play_media:
+    test eax, eax
+    jz .empty_err
+    mov esi, HTML_BODY_BUF
+    mov ecx, eax
+    mov edx, media_url_buf
+    call media_open_and_play_mem
+    pushfd
+    mov edi, WIN_MEDIA
+    call win_restore_and_focus
+    popfd
+    jnc .play_err
+    mov esi, str_dl_playing
+    mov al, 2
+    call term_print
+    popad
+    ret
+.play_err:
+    mov esi, [audio_err_ptr]
+    mov al, 4
+    call term_print
+    popad
+    ret
+
+.open_web:
+    test eax, eax
+    jz .empty_err
+    mov esi, media_url_buf
+    call files_open_web_html
+    mov esi, str_dl_opened
+    mov al, 2
+    call term_print
+    popad
+    ret
+
+.bad_url:
+    mov esi, str_dl_badurl
+    jmp .err_out
+.dns_err:
+    mov esi, str_dl_dnserr
+    jmp .err_out
+.net_err:
+    mov esi, str_dl_neterr
+    jmp .err_out
+.empty_err:
+    mov esi, str_dl_empty
+    jmp .err_out
+.fs_err:
+    mov esi, str_dl_fserr
+.err_out:
+    mov al, 4
+    call term_print
+    popad
+    ret
+
+; Helper: advance EDI to NUL terminator
+dl_adv_edi:
+    cmp byte [edi], 0
+    je .d
+    inc edi
+    jmp dl_adv_edi
+.d: ret
+
+; Helper: parse media_url_buf -> http_req_use_tls, http_req_port, md_host_buf, md_path_buf
+dl_parse_url:
+    pushad
+    mov esi, media_url_buf
+    mov byte [http_req_use_tls], 0
+    mov word [http_req_port], 80
+    cmp dword [esi], "http"
+    jne .bad
+    add esi, 4
+    cmp byte [esi], 's'
+    jne .no_tls
+    inc esi
+    mov byte [http_req_use_tls], 1
+    mov word [http_req_port], 443
+.no_tls:
+    cmp byte [esi], ':'
+    jne .bad
+    inc esi
+    cmp word [esi], "//"
+    jne .bad
+    add esi, 2
+    mov edi, md_host_buf
+    xor ecx, ecx
+.hl:
+    mov al, [esi]
+    test al, al
+    jz .hd
+    cmp al, '/'
+    je .hd
+    cmp al, ':'
+    je .port
+    cmp al, '?'
+    je .hd
+    cmp ecx, 62
+    jae .hd
+    mov [edi], al
+    inc edi
+    inc esi
+    inc ecx
+    jmp .hl
+.port:
+    inc esi
+    xor eax, eax
+.pl:
+    mov bl, [esi]
+    cmp bl, '0'
+    jb .pd
+    cmp bl, '9'
+    ja .pd
+    imul eax, 10
+    sub bl, '0'
+    movzx ebx, bl
+    add eax, ebx
+    inc esi
+    jmp .pl
+.pd:
+    test eax, eax
+    jz .hd
+    mov [http_req_port], ax
+.hd:
+    mov byte [edi], 0
+    cmp byte [md_host_buf], 0
+    je .bad
+    mov edi, md_path_buf
+    cmp byte [esi], '/'
+    je .cp_p
+    mov byte [edi], '/'
+    inc edi
+    cmp byte [esi], '?'
+    jne .p_end
+.cp_p:
+    xor ecx, ecx
+.cpl:
+    mov al, [esi]
+    test al, al
+    jz .p_end
+    cmp al, '#'
+    je .p_end
+    cmp ecx, 120
+    jae .p_end
+    mov [edi], al
+    inc edi
+    inc esi
+    inc ecx
+    jmp .cpl
+.p_end:
+    mov byte [edi], 0
+    popad
+    stc
+    ret
+.bad:
+    popad
+    clc
+    ret
+
+; Helper: derive HackFS filename from last '/' segment of media_url_buf
+dl_derive_name:
+    pushad
+    mov esi, media_url_buf
+    xor ebx, ebx                        ; last '/' after scheme://
+    ; Skip scheme://
+    mov ecx, 8
+.sk:
+    cmp byte [esi], 0
+    je .chk
+    cmp word [esi], "//"
+    je .got_ss
+    inc esi
+    dec ecx
+    jnz .sk
+    jmp .chk
+.got_ss:
+    add esi, 2
+.fd:
+    lodsb
+    test al, al
+    jz .chk
+    cmp al, '?'
+    je .chk
+    cmp al, '#'
+    je .chk
+    cmp al, '/'
+    jne .fd
+    mov ebx, esi
+    jmp .fd
+.chk:
+    test ebx, ebx
+    jz .def_n
+    cmp byte [ebx], 0
+    je .def_n
+    cmp byte [ebx], '?'
+    je .def_n
+    mov esi, ebx
+    mov edi, dl_out_name
+    mov ecx, 30
+.cp:
+    lodsb
+    test al, al
+    jz .cd
+    cmp al, '?'
+    je .cd
+    cmp al, '#'
+    je .cd
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .cp
+.cd:
+    mov byte [edi], 0
+    cmp byte [dl_out_name], 0
+    jne .done
+.def_n:
+    mov esi, str_dl_defname
+    mov edi, dl_out_name
+    call copy_z_adv
+    mov byte [edi], 0
+.done:
+    popad
+    ret
+
+; Helper: scan HTTP headers in HTML_BUF_ADDR[0..http_hdr_off) for Location:
+dl_extract_location:
+    pushad
+    mov esi, HTML_BUF_ADDR
+    mov ebp, esi
+    add ebp, [http_hdr_off]
+.ln:
+    cmp esi, ebp
+    jae .no
+    mov edi, str_hdr_loc_ci
+    call net_prefix_ci
+    jc .got
+.sk:
+    cmp esi, ebp
+    jae .no
+    cmp byte [esi], 10
+    je .nl
+    inc esi
+    jmp .sk
+.nl:
+    inc esi
+    jmp .ln
+.got:
+    add esi, 9                          ; skip "location:"
+.sp:
+    cmp byte [esi], ' '
+    je .spn
+    cmp byte [esi], 9
+    jne .val
+.spn:
+    inc esi
+    jmp .sp
+.val:
+    cmp byte [esi], '/'
+    je .rel
+    cmp dword [esi], "http"
+    jne .no
+    mov edi, media_url_buf
+    mov ecx, 120
+.cpa:
+    lodsb
+    cmp al, 13
+    je .end
+    cmp al, 10
+    je .end
+    test al, al
+    jz .end
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .cpa
+    jmp .end
+.rel:
+    ; Build scheme://host + relative path
+    push esi
+    mov edi, media_url_buf
+    mov esi, str_dl_http_p
+    cmp byte [http_req_use_tls], 1
+    jne .rs
+    mov esi, str_dl_https_p
+.rs:
+    call copy_z_adv
+    mov esi, md_host_buf
+    call copy_z_adv
+    ; Preserve non-default port on relative Location: redirects
+    movzx eax, word [http_req_port]
+    cmp byte [http_req_use_tls], 1
+    jne .rp_http
+    cmp eax, 443
+    je .rp_no
+    jmp .rp_add
+.rp_http:
+    cmp eax, 80
+    je .rp_no
+.rp_add:
+    mov byte [edi], ':'
+    inc edi
+    call fmt_dec
+    call dl_adv_edi
+.rp_no:
+    pop esi
+    mov ecx, 60
+.cpr:
+    lodsb
+    cmp al, 13
+    je .end
+    cmp al, 10
+    je .end
+    test al, al
+    jz .end
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .cpr
+.end:
+    mov byte [edi], 0
+    popad
+    stc
+    ret
+.no:
+    popad
+    clc
+    ret
+
+; Helper: print up to 20 lines of HTML_BODY_BUF text preview to Terminal
+dl_print_preview:
+    pushad
+    mov esi, HTML_BODY_BUF
+    mov ecx, [http_last_body_len]
+    cmp ecx, 1600
+    jbe .len_ok
+    mov ecx, 1600
+.len_ok:
+    xor ebx, ebx                        ; lines printed
+.lp:
+    test ecx, ecx
+    jz .done
+    cmp ebx, 20
+    jae .more
+    mov edi, term_tmp_line
+    xor edx, edx
+.ch:
+    test ecx, ecx
+    jz .fl
+    mov al, [esi]
+    inc esi
+    dec ecx
+    cmp al, 13
+    je .ch
+    cmp al, 10
+    je .fl
+    cmp al, 32
+    jb .ch
+    cmp al, 126
+    ja .ch
+    mov [edi], al
+    inc edi
+    inc edx
+    cmp edx, 74
+    jb .ch
+.fl:
+    mov byte [edi], 0
+    push esi
+    push ecx
+    push ebx
+    mov esi, term_tmp_line
+    xor al, al
+    call term_print
+    pop ebx
+    pop ecx
+    pop esi
+    inc ebx
+    jmp .lp
+.more:
+    mov esi, str_dl_more
+    mov al, 7
+    call term_print
+.done:
+    popad
+    ret
+
+dl_arg_ptr:      dd 0
+dl_hops:         dd 0
+dl_mode:         db 0
+dl_out_name:     times 36 db 0
+str_c_wget:      db "wget", 0
+str_h_wget:      db "<url> [file]", 0
+str_c_curl:      db "curl", 0
+str_h_curl:      db "[-o f|-p|-b|-i] <url>", 0
+str_wget_usage:  db "Usage: wget <http://|https://url> [filename]", 0
+str_curl_usage:  db "Usage: curl [-o file|-i|-p|-b] <url>", 0
+str_dl_fetching: db "GET ", 0
+str_dl_http:     db "HTTP ", 0
+str_dl_dash:     db " - ", 0
+str_dl_bytes:    db " B", 0
+str_dl_saved:    db "Saved: ", 0
+str_dl_trunc:    db "Note: clamped to 64KB HackFS limit.", 0
+str_dl_playing:  db "Playing in Media Player 95!", 0
+str_dl_opened:   db "Opened in Cyber Browser!", 0
+str_dl_badurl:   db "ERR: Use http:// or https:// URL.", 0
+str_dl_dnserr:   db "ERR: DNS lookup failed.", 0
+str_dl_neterr:   db "ERR: HTTP/TLS request failed.", 0
+str_dl_empty:    db "ERR: Empty response body.", 0
+str_dl_fserr:    db "ERR: HackFS write failed (disk/64KB).", 0
+str_dl_more:     db "... (use -o <file> or -b to view all)", 0
+str_dl_defname:  db "download.bin", 0
+str_hdr_loc_ci:  db "location:", 0
+str_dl_http_p:   db "http://", 0
+str_dl_https_p:  db "https://", 0
 
 str_c_help:     db "help", 0
 str_h_help:     db "[ssh|fs|net]", 0
