@@ -1,0 +1,1923 @@
+; ============================================================================
+; HackOS Kernel - Bare-Metal Network Stack (ARP, IPv4, ICMP, TCP, HTTP/1.0)
+; ============================================================================
+; All IP addresses are stored in network byte order (big-endian dword in mem,
+; e.g., 10.0.2.15 = db 10, 0, 2, 15 = 0x0F02000A in little-endian EAX).
+; ============================================================================
+
+net_init:
+    mov byte [net_gw_mac_valid], 0
+    mov word [tcp_ephem_port], 49152
+    mov byte [dhcp_ok], 0
+    mov byte [dhcp_stage], 0
+    cmp byte [nic_present], 1
+    je .qemu_defaults
+    ; Honest zeroed IP on real hardware until DHCP succeeds
+    mov dword [net_my_ip], 0
+    mov dword [net_gw_ip], 0
+    mov dword [net_dns_ip], 0
+    mov dword [net_mask], 0x00FFFFFF    ; 255.255.255.0
+    ret
+.qemu_defaults:
+    mov dword [net_my_ip], 0x0F02000A   ; 10.0.2.15
+    mov dword [net_gw_ip], 0x0202000A   ; 10.0.2.2
+    mov dword [net_dns_ip], 0x0302000A  ; 10.0.2.3
+    mov dword [net_mask], 0x00FFFFFF    ; 255.255.255.0
+    ret
+
+; Unified Ethernet TX/RX bridge (iwi2915 when active, else Intel e1000)
+net_tx_frame:
+    cmp byte [iwi_active], 1
+    je iwi_send_eth
+    jmp nic_send
+
+net_rx_frame:
+    cmp byte [iwi_active], 1
+    je iwi_recv_eth
+    jmp nic_recv
+
+; Returns CF=1 if either wired e1000 or Intel 2915ABG Wi-Fi is active
+net_has_link:
+    cmp byte [nic_present], 1
+    je .yes
+    cmp byte [iwi_active], 1
+    je .yes
+    clc
+    ret
+.yes:
+    stc
+    ret
+
+; ----------------------------------------------------------------------------
+; net_checksum: RFC 1071 16-bit one's complement checksum
+; Input:  ESI = buffer, ECX = byte length
+; Output: AX = checksum in network byte order (ready to store directly)
+; ----------------------------------------------------------------------------
+net_checksum:
+    push ebx
+    push ecx
+    push edx
+    push esi
+    xor eax, eax                        ; 32-bit accumulator
+.word_loop:
+    cmp ecx, 2
+    jb .tail
+    movzx ebx, word [esi]               ; native LE load (sum is endian-invariant)
+    add eax, ebx
+    add esi, 2
+    sub ecx, 2
+    jmp .word_loop
+.tail:
+    test ecx, ecx
+    jz .fold
+    movzx ebx, byte [esi]
+    add eax, ebx
+.fold:
+    mov ebx, eax
+    shr ebx, 16
+    and eax, 0xFFFF
+    add eax, ebx
+    mov ebx, eax
+    shr ebx, 16
+    add eax, ebx
+    not ax
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    ret
+
+; Helper: swap 16-bit AX (BE <-> LE)
+htons:
+    xchg al, ah
+    ret
+
+; Helper: swap 32-bit EAX (BE <-> LE)
+htonl:
+    bswap eax
+    ret
+
+; ----------------------------------------------------------------------------
+; net_parse_ipv4: parses "a.b.c.d", "localhost", or "gateway"
+; Input:  ESI = NUL-terminated string
+; Output: EAX = IPv4 in network byte order, CF=1 if valid
+; ----------------------------------------------------------------------------
+net_parse_ipv4:
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+
+    ; Check alias "localhost"
+    mov edi, str_alias_local
+    call str_icmp_eq
+    jc .ret_local
+
+    ; Check alias "gateway"
+    mov edi, str_alias_gw
+    call str_icmp_eq
+    jc .ret_gw
+
+    ; Parse 4 decimal octets separated by '.'
+    xor ecx, ecx                        ; octet index 0..3
+    mov edi, net_tmp_ip
+.oct_loop:
+    xor eax, eax                        ; accumulator
+    xor ebx, ebx                        ; digit count
+.dig_loop:
+    mov dl, [esi]
+    cmp dl, '0'
+    jb .end_oct
+    cmp dl, '9'
+    ja .end_oct
+    imul eax, 10
+    sub dl, '0'
+    movzx edx, dl
+    add eax, edx
+    cmp eax, 255
+    ja .fail
+    inc ebx
+    inc esi
+    jmp .dig_loop
+.end_oct:
+    test ebx, ebx
+    jz .fail
+    mov [edi + ecx], al
+    inc ecx
+    cmp ecx, 4
+    je .done_check
+    cmp byte [esi], '.'
+    jne .fail
+    inc esi
+    jmp .oct_loop
+.done_check:
+    mov dl, [esi]
+    test dl, dl
+    jz .ok
+    cmp dl, ' '
+    je .ok
+    cmp dl, ':'
+    je .ok
+    cmp dl, '/'
+    je .ok
+    jmp .fail
+.ok:
+    mov eax, [net_tmp_ip]
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    stc
+    ret
+.ret_local:
+    mov eax, 0x0100007F                 ; 127.0.0.1
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    stc
+    ret
+.ret_gw:
+    mov eax, [net_gw_ip]
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    stc
+    ret
+.fail:
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    clc
+    ret
+
+; Case-insensitive equality for ESI vs NUL-terminated EDI (stops at NUL/space/:/slash)
+str_icmp_eq:
+    push eax
+    push ebx
+    push esi
+    push edi
+.l:
+    mov al, [esi]
+    mov bl, [edi]
+    cmp al, 'A'
+    jb .a_ok
+    cmp al, 'Z'
+    ja .a_ok
+    add al, 32
+.a_ok:
+    cmp bl, 'A'
+    jb .b_ok
+    cmp bl, 'Z'
+    ja .b_ok
+    add bl, 32
+.b_ok:
+    test bl, bl
+    jz .end_b
+    cmp al, bl
+    jne .no
+    inc esi
+    inc edi
+    jmp .l
+.end_b:
+    test al, al
+    jz .yes
+    cmp al, ' '
+    je .yes
+    cmp al, ':'
+    je .yes
+    cmp al, '/'
+    je .yes
+.no:
+    pop edi
+    pop esi
+    pop ebx
+    pop eax
+    clc
+    ret
+.yes:
+    pop edi
+    pop esi
+    pop ebx
+    pop eax
+    stc
+    ret
+
+; Format network-order IP in EAX as "a.b.c.d" into EDI
+net_fmt_ip:
+    pushad
+    mov [net_tmp_ip], eax
+    xor ecx, ecx
+.loop:
+    movzx eax, byte [net_tmp_ip + ecx]
+    call fmt_dec
+    push esi
+    mov esi, edi
+    call str_len
+    add edi, eax
+    pop esi
+    inc ecx
+    cmp ecx, 4
+    je .done
+    mov byte [edi], '.'
+    inc edi
+    jmp .loop
+.done:
+    mov byte [edi], 0
+    popad
+    ret
+
+; Format 6-byte MAC at ESI as "XX:XX:XX:XX:XX:XX" into EDI
+net_fmt_mac:
+    pushad
+    xor ecx, ecx
+.loop:
+    mov al, [esi + ecx]
+    call fmt_hex8_raw
+    add edi, 2
+    inc ecx
+    cmp ecx, 6
+    je .done
+    mov byte [edi], ':'
+    inc edi
+    jmp .loop
+.done:
+    mov byte [edi], 0
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; net_handle_arp_req: replies if incoming frame at ESI is ARP request for us
+; Uses dedicated arp_reply_buf so NET_TX_BUF is never clobbered mid-flight.
+; ----------------------------------------------------------------------------
+net_handle_arp_req:
+    pushad
+    cmp word [esi + 12], 0x0608         ; EtherType ARP (0x0806 BE)
+    jne .done
+    cmp word [esi + 20], 0x0100         ; op = Request (1 BE)
+    jne .done
+    mov eax, [esi + 38]                 ; target protocol addr
+    cmp eax, [net_my_ip]
+    jne .done
+
+    ; Build 42-byte ARP reply in arp_reply_buf
+    mov edi, arp_reply_buf
+    ; Eth dst = requester src MAC
+    push esi
+    add esi, 6
+    mov ecx, 6
+    rep movsb
+    pop esi
+    ; Eth src = our MAC
+    push esi
+    mov esi, nic_mac
+    mov ecx, 6
+    rep movsb
+    pop esi
+    ; EtherType ARP
+    mov word [edi], 0x0608
+    add edi, 2
+    ; ARP header
+    mov word [edi + 0], 0x0100          ; HTYPE = Ethernet
+    mov word [edi + 2], 0x0008          ; PTYPE = IPv4
+    mov byte [edi + 4], 6               ; HLEN
+    mov byte [edi + 5], 4               ; PLEN
+    mov word [edi + 6], 0x0200          ; OP = Reply (2 BE)
+    ; SHA = our MAC
+    push esi
+    mov esi, nic_mac
+    add edi, 8
+    mov ecx, 6
+    rep movsb
+    pop esi
+    ; SPA = our IP
+    mov eax, [net_my_ip]
+    mov [edi], eax
+    add edi, 4
+    ; THA = requester SHA
+    push esi
+    add esi, 22
+    mov ecx, 6
+    rep movsb
+    pop esi
+    ; TPA = requester SPA
+    mov eax, [esi + 28]
+    mov [edi], eax
+
+    mov esi, arp_reply_buf
+    mov ecx, 42
+    call net_tx_frame
+.done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; net_handle_icmp_req: replies to incoming ICMP Echo Requests for our IP
+; Input: ESI = frame ptr, ECX = frame len (uses arp_reply_buf, max 128B)
+; ----------------------------------------------------------------------------
+net_handle_icmp_req:
+    pushad
+    cmp ecx, 42
+    jb .done
+    cmp ecx, 128
+    ja .done
+    cmp word [esi + 12], 0x0008         ; IPv4
+    jne .done
+    cmp byte [esi + 23], 1              ; ICMP
+    jne .done
+    cmp byte [esi + 34], 8              ; Echo Request
+    jne .done
+    mov eax, [esi + 30]                 ; dst IP
+    cmp eax, [net_my_ip]
+    jne .done
+
+    ; Copy frame into arp_reply_buf
+    push ecx
+    mov edi, arp_reply_buf
+    rep movsb
+    pop ecx
+
+    ; Swap Eth Dst/Src
+    mov esi, arp_reply_buf + 6
+    mov edi, arp_reply_buf + 0
+    push ecx
+    mov ecx, 6
+    rep movsb
+    pop ecx
+    mov esi, nic_mac
+    mov edi, arp_reply_buf + 6
+    push ecx
+    mov ecx, 6
+    rep movsb
+    pop ecx
+
+    ; Swap IPv4 Src/Dst, reset IP checksum
+    mov eax, [arp_reply_buf + 26]
+    mov ebx, [arp_reply_buf + 30]
+    mov [arp_reply_buf + 26], ebx
+    mov [arp_reply_buf + 30], eax
+    mov word [arp_reply_buf + 24], 0
+    push ecx
+    mov esi, arp_reply_buf + 14
+    mov ecx, 20
+    call net_checksum
+    mov [arp_reply_buf + 24], ax
+    pop ecx
+
+    ; Change ICMP type 8 -> 0 (Echo Reply) & recompute ICMP checksum
+    mov byte [arp_reply_buf + 34], 0
+    mov word [arp_reply_buf + 36], 0
+    push ecx
+    mov esi, arp_reply_buf + 34
+    sub ecx, 34
+    call net_checksum
+    mov [arp_reply_buf + 36], ax
+    pop ecx
+
+    mov esi, arp_reply_buf
+    call net_tx_frame
+.done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; net_poll_idle: non-blocking RX drain for main_loop (prevents RX ring overflow)
+; ----------------------------------------------------------------------------
+net_poll_idle:
+    pushad
+    call net_has_link
+    jnc .done
+    mov ebp, 4                          ; max 4 frames per main_loop tick
+.p_l:
+    mov edi, NET_RX_BUF
+    call net_rx_frame
+    test ecx, ecx
+    jz .done
+    mov esi, NET_RX_BUF
+    call net_handle_arp_req
+    call net_handle_icmp_req
+    dec ebp
+    jnz .p_l
+.done:
+    popad
+    ret
+
+net_flush_rx:
+    push ecx
+    mov ecx, 8
+.fl:
+    call net_poll_idle
+    loop .fl
+    pop ecx
+    ret
+
+; ----------------------------------------------------------------------------
+; net_arp_resolve: resolves target IPv4 (EAX) -> net_dst_mac[6], CF=1 on ok
+; ----------------------------------------------------------------------------
+net_arp_resolve:
+    pushad
+    call net_has_link
+    jnc .fail
+    call net_flush_rx
+
+    ; Determine next hop: if (target & mask) == (my_ip & mask) use target, else gw
+    mov ebx, [net_mask]
+    mov ecx, eax
+    and ecx, ebx
+    mov edx, [net_my_ip]
+    and edx, ebx
+    cmp ecx, edx
+    je .use_target
+    mov eax, [net_gw_ip]
+.use_target:
+    mov [arp_query_ip], eax
+
+    ; Check simple cached gateway MAC
+    cmp eax, [net_gw_ip]
+    jne .send_arp
+    cmp byte [net_gw_mac_valid], 1
+    jne .send_arp
+    mov esi, net_gw_mac
+    mov edi, net_dst_mac
+    mov ecx, 6
+    rep movsb
+    popad
+    stc
+    ret
+
+.send_arp:
+    ; Build 42-byte broadcast ARP request in NET_TX_BUF
+    mov edi, NET_TX_BUF
+    ; Dst = FF:FF:FF:FF:FF:FF
+    mov eax, 0xFFFFFFFF
+    mov [edi + 0], eax
+    mov word [edi + 4], 0xFFFF
+    add edi, 6
+    ; Src = our MAC
+    mov esi, nic_mac
+    mov ecx, 6
+    rep movsb
+    mov word [edi], 0x0608              ; ARP
+    add edi, 2
+    mov word [edi + 0], 0x0100          ; Ethernet
+    mov word [edi + 2], 0x0008          ; IPv4
+    mov byte [edi + 4], 6
+    mov byte [edi + 5], 4
+    mov word [edi + 6], 0x0100          ; Request (1 BE)
+    add edi, 8
+    mov esi, nic_mac
+    mov ecx, 6
+    rep movsb
+    mov eax, [net_my_ip]
+    mov [edi], eax
+    add edi, 4
+    xor eax, eax
+    mov [edi], eax
+    mov word [edi + 4], 0
+    add edi, 6
+    mov eax, [arp_query_ip]
+    mov [edi], eax
+
+    mov esi, NET_TX_BUF
+    mov ecx, 42
+    call net_tx_frame
+
+    ; Wait up to 100 PIT ticks (1 second) for ARP reply (retry once at +50)
+    mov ebp, [pit_ticks]
+    add ebp, 100
+    mov byte [arp_retried], 0
+.wait:
+    mov edi, NET_RX_BUF
+    call net_rx_frame
+    test ecx, ecx
+    jz .chk_time
+    cmp ecx, 42
+    jb .wait
+    mov esi, NET_RX_BUF
+    call net_handle_arp_req
+    cmp word [esi + 12], 0x0608         ; ARP
+    jne .wait
+    cmp word [esi + 20], 0x0200         ; Reply (2 BE)
+    jne .wait
+    mov eax, [esi + 28]                 ; SPA
+    cmp eax, [arp_query_ip]
+    jne .wait
+
+    ; Save resolved MAC
+    add esi, 22
+    mov edi, net_dst_mac
+    mov ecx, 6
+    rep movsb
+    cmp eax, [net_gw_ip]
+    jne .ok
+    mov esi, net_dst_mac
+    mov edi, net_gw_mac
+    mov ecx, 6
+    rep movsb
+    mov byte [net_gw_mac_valid], 1
+.ok:
+    popad
+    stc
+    ret
+
+.chk_time:
+    mov eax, [pit_ticks]
+    cmp eax, ebp
+    jae .fail
+    cmp byte [arp_retried], 1
+    je .arp_hlt
+    mov edx, ebp
+    sub edx, 50
+    cmp eax, edx
+    jb .arp_hlt
+    mov byte [arp_retried], 1
+    mov esi, NET_TX_BUF
+    mov ecx, 42
+    call net_tx_frame
+.arp_hlt:
+    hlt
+    jmp .wait
+.fail:
+    popad
+    clc
+    ret
+
+; ----------------------------------------------------------------------------
+; net_ping_once: sends 1 ICMP Echo Request and waits for reply
+; Input:  EAX = dst_ip (network order), DX = seq (host order)
+; Output: CF=1 on reply (EAX = rtt_ms, BL = ttl); CF=0 on timeout/no NIC
+; ----------------------------------------------------------------------------
+net_ping_once:
+    push ecx
+    push edx
+    push esi
+    push edi
+    push ebp
+
+    ; Loopback test (127.x.x.x or our own IP)
+    cmp al, 127
+    je .loopback
+    cmp eax, [net_my_ip]
+    je .loopback
+
+    mov byte [ping_err_code], 1
+    call net_has_link
+    jnc .timeout
+
+    mov [ping_dst_ip], eax
+    mov [ping_seq], dx
+
+    ; Resolve MAC
+    mov byte [ping_err_code], 2
+    call net_arp_resolve
+    jnc .timeout
+    mov byte [ping_err_code], 3
+    call net_flush_rx
+
+    ; Build 74-byte Eth(14) + IPv4(20) + ICMP(40) packet
+    mov edi, NET_TX_BUF
+    push esi
+    mov esi, net_dst_mac
+    mov ecx, 6
+    rep movsb
+    mov esi, nic_mac
+    mov ecx, 6
+    rep movsb
+    pop esi
+    mov word [edi], 0x0008              ; IPv4
+    add edi, 2
+
+    ; IPv4 header @ NET_TX_BUF + 14 (20 bytes)
+    mov byte [edi + 0], 0x45
+    mov byte [edi + 1], 0x00
+    mov word [edi + 2], 0x3C00          ; total len = 60 (BE)
+    mov word [edi + 4], 0x0100          ; id
+    mov word [edi + 6], 0x0000          ; frag
+    mov byte [edi + 8], 64              ; TTL
+    mov byte [edi + 9], 1               ; proto = ICMP
+    mov word [edi + 10], 0              ; checksum = 0
+    mov eax, [net_my_ip]
+    mov [edi + 12], eax
+    mov eax, [ping_dst_ip]
+    mov [edi + 16], eax
+
+    ; ICMP Echo Request @ NET_TX_BUF + 34 (40 bytes)
+    add edi, 20
+    mov byte [edi + 0], 8               ; type = Echo Request
+    mov byte [edi + 1], 0               ; code = 0
+    mov word [edi + 2], 0               ; checksum = 0
+    mov word [edi + 4], 0x4F48          ; id = "HO" (0x484F BE)
+    mov ax, [ping_seq]
+    call htons
+    mov [edi + 6], ax                   ; seq (BE)
+    ; Payload (32 bytes)
+    push edi
+    add edi, 8
+    mov ecx, 8
+    mov eax, 0x4B434148                 ; "HACK"
+    rep stosd
+    pop edi
+
+    ; ICMP checksum
+    mov esi, edi
+    mov ecx, 40
+    call net_checksum
+    mov [edi + 2], ax
+
+    ; IPv4 header checksum
+    mov esi, NET_TX_BUF + 14
+    mov ecx, 20
+    call net_checksum
+    mov [NET_TX_BUF + 24], ax
+
+    ; Record start tick & transmit
+    mov ebp, [pit_ticks]
+    mov esi, NET_TX_BUF
+    mov ecx, 74
+    call net_tx_frame
+
+    ; Wait up to 150 ticks (1.5 s) for Echo Reply
+    mov edx, ebp
+    add edx, 150
+.wait:
+    mov edi, NET_RX_BUF
+    call net_rx_frame
+    test ecx, ecx
+    jz .chk_time
+    mov esi, NET_RX_BUF
+    call net_handle_arp_req
+    cmp word [esi + 12], 0x0008         ; IPv4
+    jne .wait
+    cmp byte [esi + 23], 1              ; ICMP
+    jne .wait
+    cmp byte [esi + 34], 0              ; Echo Reply
+    jne .wait
+    cmp word [esi + 38], 0x4F48         ; id match
+    jne .wait
+    mov ax, [ping_seq]
+    call htons
+    cmp word [esi + 40], ax             ; seq match
+    jne .wait
+
+    ; Matched reply!
+    mov byte [ping_err_code], 0
+    mov eax, [pit_ticks]
+    sub eax, ebp
+    imul eax, 10                        ; ticks * 10 ms
+    movzx ebx, byte [esi + 22]          ; rx TTL
+    pop ebp
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    stc
+    ret
+
+.chk_time:
+    cmp [pit_ticks], edx
+    jae .timeout
+    hlt
+    jmp .wait
+
+.loopback:
+    xor eax, eax
+    mov bl, 64
+    pop ebp
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    stc
+    ret
+
+.timeout:
+    pop ebp
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    clc
+    ret
+
+; ----------------------------------------------------------------------------
+; TCP Helper: builds and sends a single TCP/IPv4/Ethernet packet
+; Input: BL=flags, ESI=payload (or 0), ECX=payload_len
+; Uses tcp_dst_ip, tcp_dst_port, tcp_src_port, tcp_seq, tcp_ack
+; ----------------------------------------------------------------------------
+tcp_send_pkt:
+    pushad
+    mov [tcp_tmp_flags], bl
+    mov [tcp_tmp_pay], esi
+    mov [tcp_tmp_len], ecx
+
+    mov edi, NET_TX_BUF
+    mov esi, net_dst_mac
+    mov ecx, 6
+    rep movsb
+    mov esi, nic_mac
+    mov ecx, 6
+    rep movsb
+    mov word [edi], 0x0008              ; IPv4
+    add edi, 2
+
+    ; IPv4 header @ NET_TX_BUF + 14 (20 bytes)
+    mov eax, 40
+    add eax, [tcp_tmp_len]              ; total IP len
+    mov byte [edi + 0], 0x45
+    mov byte [edi + 1], 0x00
+    call htons
+    mov [edi + 2], ax
+    mov word [edi + 4], 0x0200
+    mov word [edi + 6], 0x0000
+    mov byte [edi + 8], 64
+    mov byte [edi + 9], 6               ; TCP
+    mov word [edi + 10], 0
+    mov eax, [net_my_ip]
+    mov [edi + 12], eax
+    mov eax, [tcp_dst_ip]
+    mov [edi + 16], eax
+
+    ; TCP header @ NET_TX_BUF + 34 (20 bytes)
+    add edi, 20
+    mov ax, [tcp_src_port]
+    call htons
+    mov [edi + 0], ax
+    mov ax, [tcp_dst_port]
+    call htons
+    mov [edi + 2], ax
+    mov eax, [tcp_seq]
+    bswap eax
+    mov [edi + 4], eax
+    mov eax, [tcp_ack]
+    bswap eax
+    mov [edi + 8], eax
+    mov byte [edi + 12], 0x50           ; 20-byte header
+    mov al, [tcp_tmp_flags]
+    mov [edi + 13], al
+    mov word [edi + 14], 0x0040         ; window = 16384 (0x4000 BE)
+    mov word [edi + 16], 0              ; checksum = 0
+    mov word [edi + 18], 0
+
+    ; Copy payload if any
+    mov ecx, [tcp_tmp_len]
+    test ecx, ecx
+    jz .csum
+    push edi
+    add edi, 20
+    mov esi, [tcp_tmp_pay]
+    rep movsb
+    pop edi
+
+.csum:
+    ; Compute TCP pseudo-header + TCP segment checksum
+    ; Build pseudo-header right before TCP? No, accumulate directly!
+    mov ecx, 20
+    add ecx, [tcp_tmp_len]              ; tcp_len
+    xor eax, eax
+    ; src_ip (4 bytes)
+    movzx ebx, word [net_my_ip + 0]
+    add eax, ebx
+    movzx ebx, word [net_my_ip + 2]
+    add eax, ebx
+    ; dst_ip (4 bytes)
+    movzx ebx, word [tcp_dst_ip + 0]
+    add eax, ebx
+    movzx ebx, word [tcp_dst_ip + 2]
+    add eax, ebx
+    ; proto = 6 (0x0600 BE in LE memory)
+    add eax, 0x0600
+    ; tcp_len (BE word in LE memory)
+    push eax
+    mov eax, ecx
+    call htons
+    movzx ebx, ax
+    pop eax
+    add eax, ebx
+
+    ; Sum TCP header + payload
+    mov esi, edi
+    push ecx
+.sum_l:
+    cmp ecx, 2
+    jb .sum_t
+    movzx ebx, word [esi]
+    add eax, ebx
+    add esi, 2
+    sub ecx, 2
+    jmp .sum_l
+.sum_t:
+    test ecx, ecx
+    jz .sum_f
+    movzx ebx, byte [esi]
+    add eax, ebx
+.sum_f:
+    pop ecx
+    mov ebx, eax
+    shr ebx, 16
+    and eax, 0xFFFF
+    add eax, ebx
+    mov ebx, eax
+    shr ebx, 16
+    add eax, ebx
+    not ax
+    mov [edi + 16], ax
+
+    ; IPv4 checksum
+    mov esi, NET_TX_BUF + 14
+    mov ecx, 20
+    call net_checksum
+    mov [NET_TX_BUF + 24], ax
+
+    ; Transmit frame (14 + 20 + 20 + payload)
+    mov esi, NET_TX_BUF
+    mov ecx, 54
+    add ecx, [tcp_tmp_len]
+    call net_tx_frame
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; net_http_get: real TCP 3-way handshake + HTTP/1.0 GET -> HTML_BUF_ADDR
+; Input:  EAX = dst_ip (BE), BX = port (HO), ESI = host_str, EDI = path_str
+; Output: CF=1 on success (ECX = body_len, html_body_ptr & http_status_str set)
+; ----------------------------------------------------------------------------
+net_http_get:
+    pushad
+    mov [tcp_dst_ip], eax
+    mov [tcp_dst_port], bx
+    mov [http_host_ptr], esi
+    mov [http_path_ptr], edi
+    mov dword [html_raw_len], 0
+    mov dword [html_body_len], 0
+    mov dword [html_body_ptr], HTML_BUF_ADDR
+    mov byte [HTML_BUF_ADDR], 0
+    mov byte [http_status_str], 0
+
+    call net_has_link
+    jnc .err_no_nic
+
+    call net_arp_resolve
+    jnc .err_arp
+
+    ; Pick ephemeral port
+    inc word [tcp_ephem_port]
+    mov ax, [tcp_ephem_port]
+    mov [tcp_src_port], ax
+    mov dword [tcp_seq], 0x10203040
+    mov dword [tcp_ack], 0
+
+    ; 1. Send SYN (retry once at +150 ticks)
+    mov bl, 0x02                        ; SYN
+    xor esi, esi
+    xor ecx, ecx
+    call tcp_send_pkt
+    inc dword [tcp_seq]
+
+    ; 2. Wait for SYN|ACK (up to 300 ticks = 3s)
+    mov ebp, [pit_ticks]
+    add ebp, 300
+    mov byte [tcp_syn_retried], 0
+.wait_sa:
+    mov edi, NET_RX_BUF
+    call net_rx_frame
+    test ecx, ecx
+    jz .sa_time
+    mov esi, NET_RX_BUF
+    call net_handle_arp_req
+    cmp word [esi + 12], 0x0008
+    jne .wait_sa
+    cmp byte [esi + 23], 6              ; TCP
+    jne .wait_sa
+    mov ax, [tcp_src_port]
+    call htons
+    cmp word [esi + 36], ax             ; dst port matches our src port
+    jne .wait_sa
+    mov al, [esi + 47]                  ; TCP flags
+    test al, 0x04                       ; RST?
+    jnz .err_conn
+    and al, 0x12                        ; SYN|ACK
+    cmp al, 0x12
+    jne .wait_sa
+
+    ; Capture server seq -> tcp_ack = server_seq + 1
+    mov eax, [esi + 38]
+    bswap eax
+    inc eax
+    mov [tcp_ack], eax
+
+    ; 3. Send ACK (handshake complete!)
+    mov bl, 0x10                        ; ACK
+    xor esi, esi
+    xor ecx, ecx
+    call tcp_send_pkt
+
+    ; 4. Build HTTP/1.0 GET request in http_req_buf
+    mov edi, http_req_buf
+    mov esi, str_http_get1
+    call copy_z_adv
+    mov esi, [http_path_ptr]
+    call copy_z_adv
+    mov esi, str_http_get2
+    call copy_z_adv
+    mov esi, [http_host_ptr]
+    call copy_z_adv
+    mov esi, str_http_get3
+    call copy_z_adv
+    mov byte [edi], 0
+
+    mov esi, http_req_buf
+    call str_len
+    mov ecx, eax                        ; request length
+    mov bl, 0x18                        ; PSH | ACK
+    call tcp_send_pkt
+    add [tcp_seq], ecx
+
+    ; 5. Stream incoming TCP data into HTML_BUF_ADDR
+    mov dword [html_raw_len], 0
+    mov ebp, [pit_ticks]
+    add ebp, 400                        ; overall 4s deadline
+    mov dword [http_idle_dl], ebp
+
+.recv_loop:
+    mov edi, NET_RX_BUF
+    call net_rx_frame
+    test ecx, ecx
+    jz .chk_recv_time
+
+    mov esi, NET_RX_BUF
+    call net_handle_arp_req
+    cmp word [esi + 12], 0x0008
+    jne .recv_loop
+    cmp byte [esi + 23], 6
+    jne .recv_loop
+    mov ax, [tcp_src_port]
+    call htons
+    cmp word [esi + 36], ax
+    jne .recv_loop
+
+    ; Compute IP header length & TCP header length
+    movzx eax, byte [esi + 14]
+    and eax, 0x0F
+    shl eax, 2                          ; ip_hdr_len
+    movzx ebx, word [esi + 16]          ; ip total len (BE)
+    xchg bl, bh                         ; host order
+    mov edx, eax                        ; edx = ip_hdr_len
+    lea eax, [esi + 14]
+    add eax, edx                        ; eax = TCP header ptr
+    movzx ecx, byte [eax + 12]
+    shr ecx, 4
+    shl ecx, 2                          ; tcp_hdr_len
+
+    ; Check payload length = ip_tot_len - ip_hdr_len - tcp_hdr_len
+    sub ebx, edx
+    sub ebx, ecx                        ; ebx = payload_len
+    mov dl, [eax + 13]                  ; tcp flags
+
+    ; Only accept in-order data (seq == tcp_ack); else re-ACK tcp_ack
+    test ebx, ebx
+    jle .chk_fin
+    mov esi, [eax + 4]
+    bswap esi
+    cmp esi, [tcp_ack]
+    je .in_order
+    push edx
+    mov bl, 0x10
+    xor esi, esi
+    xor ecx, ecx
+    call tcp_send_pkt
+    pop edx
+    jmp .recv_loop
+.in_order:
+    mov esi, NET_RX_BUF
+
+    ; Append payload to HTML_BUF_ADDR (cap at 60000 bytes)
+    push edx
+    mov edi, [html_raw_len]
+    lea ebp, [edi + ebx]
+    cmp ebp, 60000
+    ja .skip_copy
+    add edi, HTML_BUF_ADDR
+    push esi
+    lea esi, [eax + ecx]
+    push ecx
+    mov ecx, ebx
+    rep movsb
+    pop ecx
+    pop esi
+    add [html_raw_len], ebx
+    add [tcp_ack], ebx
+.skip_copy:
+    pop edx
+
+    ; ACK received data
+    push edx
+    mov bl, 0x10
+    xor esi, esi
+    xor ecx, ecx
+    call tcp_send_pkt
+    pop edx
+
+    ; Refresh idle deadline (+150 ticks = 1.5s)
+    mov eax, [pit_ticks]
+    add eax, 150
+    mov [http_idle_dl], eax
+
+.chk_fin:
+    test dl, 0x01                       ; FIN
+    jnz .got_fin
+    test dl, 0x04                       ; RST
+    jnz .parse_http
+    jmp .recv_loop
+
+.got_fin:
+    inc dword [tcp_ack]
+    mov bl, 0x11                        ; FIN | ACK
+    xor esi, esi
+    xor ecx, ecx
+    call tcp_send_pkt
+    jmp .parse_http
+
+.sa_time:
+    mov eax, [pit_ticks]
+    cmp eax, ebp
+    jae .err_conn
+    cmp byte [tcp_syn_retried], 1
+    je .sa_hlt
+    mov edx, ebp
+    sub edx, 150
+    cmp eax, edx
+    jb .sa_hlt
+    mov byte [tcp_syn_retried], 1
+    dec dword [tcp_seq]
+    mov bl, 0x02
+    xor esi, esi
+    xor ecx, ecx
+    call tcp_send_pkt
+    inc dword [tcp_seq]
+.sa_hlt:
+    hlt
+    jmp .wait_sa
+
+.chk_recv_time:
+    mov eax, [pit_ticks]
+    cmp eax, [http_idle_dl]
+    jae .parse_http
+    hlt
+    jmp .recv_loop
+
+.parse_http:
+    mov ecx, [html_raw_len]
+    test ecx, ecx
+    jz .err_empty
+    mov byte [HTML_BUF_ADDR + ecx], 0
+
+    ; Extract HTTP status line (up to CR/LF, max 38 chars)
+    mov esi, HTML_BUF_ADDR
+    mov edi, http_status_str
+    mov ebx, 38
+.st_cp:
+    lodsb
+    test al, al
+    jz .st_end
+    cmp al, 13
+    je .st_end
+    cmp al, 10
+    je .st_end
+    mov [edi], al
+    inc edi
+    dec ebx
+    jnz .st_cp
+.st_end:
+    mov byte [edi], 0
+
+    ; Locate header/body separator: "\r\n\r\n" or "\n\n"
+    mov esi, HTML_BUF_ADDR
+.find_body:
+    cmp byte [esi], 0
+    je .no_hdr_sep
+    cmp dword [esi], 0x0A0D0A0D         ; "\r\n\r\n"
+    jne .chk_lflf
+    add esi, 4
+    jmp .got_body
+.chk_lflf:
+    cmp word [esi], 0x0A0A              ; "\n\n"
+    jne .fb_next
+    add esi, 2
+    jmp .got_body
+.fb_next:
+    inc esi
+    jmp .find_body
+
+.no_hdr_sep:
+    mov esi, HTML_BUF_ADDR
+.got_body:
+    mov [html_body_ptr], esi
+    call str_len
+    mov [html_body_len], eax
+    mov ecx, eax
+    popad
+    mov ecx, [html_body_len]
+    stc
+    ret
+
+.err_no_nic:
+    mov esi, str_err_nonic
+    jmp .err_set
+.err_arp:
+    mov esi, str_err_arp
+    jmp .err_set
+.err_conn:
+    mov esi, str_err_conn
+    jmp .err_set
+.err_empty:
+    mov esi, str_err_empty
+.err_set:
+    mov edi, http_status_str
+    call copy_z_adv
+    mov byte [edi], 0
+    popad
+    clc
+    ret
+
+; Copy NUL-terminated string ESI -> EDI (advances EDI, does not write NUL)
+copy_z_adv:
+    lodsb
+    test al, al
+    jz .d
+    mov [edi], al
+    inc edi
+    jmp copy_z_adv
+.d:
+    ret
+
+; ----------------------------------------------------------------------------
+; UDP Send & DHCP Client + DNS Resolver (v0.4)
+; ----------------------------------------------------------------------------
+; udp_send: EAX=dst_ip(BE), BX=src_port(HO), DX=dst_port(HO),
+;           ESI=payload, ECX=payload_len, EDI=dst_mac (6B)
+udp_send:
+    pushad
+    mov [udp_dst_ip], eax
+    mov [udp_src_p], bx
+    mov [udp_dst_p], dx
+    mov [udp_pay_ptr], esi
+    mov [udp_pay_len], ecx
+
+    push edi
+    mov edi, NET_TX_BUF
+    pop esi
+    mov ecx, 6
+    rep movsb                           ; dst MAC
+    mov esi, nic_mac
+    mov ecx, 6
+    rep movsb                           ; src MAC
+    mov word [edi], 0x0008              ; IPv4
+    add edi, 2
+
+    ; IPv4 header @ NET_TX_BUF + 14 (20B)
+    mov eax, 28
+    add eax, [udp_pay_len]
+    mov byte [edi + 0], 0x45
+    mov byte [edi + 1], 0x00
+    call htons
+    mov [edi + 2], ax
+    mov word [edi + 4], 0x0300
+    mov word [edi + 6], 0x0000
+    mov byte [edi + 8], 64
+    mov byte [edi + 9], 17              ; UDP
+    mov word [edi + 10], 0
+    mov eax, [net_my_ip]
+    mov [edi + 12], eax
+    mov eax, [udp_dst_ip]
+    mov [edi + 16], eax
+
+    ; UDP header @ NET_TX_BUF + 34 (8B)
+    add edi, 20
+    mov ax, [udp_src_p]
+    call htons
+    mov [edi + 0], ax
+    mov ax, [udp_dst_p]
+    call htons
+    mov [edi + 2], ax
+    mov eax, 8
+    add eax, [udp_pay_len]
+    call htons
+    mov [edi + 4], ax
+    mov word [edi + 6], 0               ; checksum placeholder
+
+    ; Copy payload
+    add edi, 8
+    mov esi, [udp_pay_ptr]
+    mov ecx, [udp_pay_len]
+    rep movsb
+
+    ; Compute real RFC 768 UDP pseudo-header + header + payload checksum
+    mov ecx, 8
+    add ecx, [udp_pay_len]              ; udp_len
+    xor eax, eax
+    movzx ebx, word [net_my_ip + 0]
+    add eax, ebx
+    movzx ebx, word [net_my_ip + 2]
+    add eax, ebx
+    movzx ebx, word [udp_dst_ip + 0]
+    add eax, ebx
+    movzx ebx, word [udp_dst_ip + 2]
+    add eax, ebx
+    add eax, 0x1100                     ; proto = 17 (UDP) BE in LE mem
+    push eax
+    mov eax, ecx
+    call htons
+    movzx ebx, ax
+    pop eax
+    add eax, ebx
+    mov esi, NET_TX_BUF + 34
+    push ecx
+.us_l:
+    cmp ecx, 2
+    jb .us_t
+    movzx ebx, word [esi]
+    add eax, ebx
+    add esi, 2
+    sub ecx, 2
+    jmp .us_l
+.us_t:
+    test ecx, ecx
+    jz .us_f
+    movzx ebx, byte [esi]
+    add eax, ebx
+.us_f:
+    pop ecx
+    mov ebx, eax
+    shr ebx, 16
+    and eax, 0xFFFF
+    add eax, ebx
+    mov ebx, eax
+    shr ebx, 16
+    add eax, ebx
+    not ax
+    test ax, ax
+    jnz .us_ok
+    mov ax, 0xFFFF                      ; RFC 768: 0x0000 -> 0xFFFF
+.us_ok:
+    mov [NET_TX_BUF + 40], ax
+
+    ; IPv4 checksum
+    mov esi, NET_TX_BUF + 14
+    mov ecx, 20
+    call net_checksum
+    mov [NET_TX_BUF + 24], ax
+
+    mov esi, NET_TX_BUF
+    mov ecx, 42
+    add ecx, [udp_pay_len]
+    call net_tx_frame
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; net_dhcp_acquire: DHCPDISCOVER -> DHCPOFFER -> DHCPREQUEST -> DHCPACK
+; Retries twice (attempt 0 = unicast flags, attempt 1 = broadcast flags).
+; Returns CF=1 on success (sets net_my_ip, net_mask, net_gw_ip, net_dns_ip)
+; ----------------------------------------------------------------------------
+net_dhcp_acquire:
+    pushad
+    mov byte [dhcp_ok], 0
+    mov byte [dhcp_stage], 0
+    call net_has_link
+    jnc .fail_no_link
+    jmp .have_nic
+.fail_no_link:
+    popad
+    clc
+    ret
+.have_nic:
+    ; Temporarily set src IP = 0.0.0.0 for broadcast DHCP
+    mov eax, [net_my_ip]
+    mov [dhcp_saved_ip], eax
+    mov dword [net_my_ip], 0
+    mov byte [dhcp_attempt], 0
+
+.try_attempt:
+    ; Build full 300-byte RFC 2131 DHCPDISCOVER in dhcp_buf
+    mov edi, dhcp_buf
+    xor eax, eax
+    mov ecx, 80
+    rep stosd
+    mov byte [dhcp_buf + 0], 1          ; BOOTREQUEST
+    mov byte [dhcp_buf + 1], 1          ; Ethernet
+    mov byte [dhcp_buf + 2], 6          ; hlen
+    mov dword [dhcp_buf + 4], 0x4B434148 ; xid = "HACK"
+    ; attempt 0: flags=0x0000 (unicast), attempt 1: flags=0x8000 BE (broadcast)
+    cmp byte [dhcp_attempt], 1
+    jne .fl_ok
+    mov word [dhcp_buf + 10], 0x0080
+.fl_ok:
+    mov esi, nic_mac
+    mov edi, dhcp_buf + 28
+    mov ecx, 6
+    rep movsb
+    ; Magic cookie 99.130.83.99 (BE)
+    mov dword [dhcp_buf + 236], 0x63538263
+    ; Opt 53 = DHCPDISCOVER (1), Opt 55 = Req List (1,3,6), Opt 255 = End
+    mov byte [dhcp_buf + 240], 53
+    mov byte [dhcp_buf + 241], 1
+    mov byte [dhcp_buf + 242], 1
+    mov byte [dhcp_buf + 243], 55
+    mov byte [dhcp_buf + 244], 3
+    mov byte [dhcp_buf + 245], 1
+    mov byte [dhcp_buf + 246], 3
+    mov byte [dhcp_buf + 247], 6
+    mov byte [dhcp_buf + 248], 255
+
+    mov byte [dhcp_stage], 1
+    mov eax, 0xFFFFFFFF
+    mov bx, 68
+    mov dx, 67
+    mov esi, dhcp_buf
+    mov ecx, 300
+    mov edi, bcast_mac
+    call udp_send
+
+    ; Wait up to 2.5s for DHCPOFFER
+    mov ebp, [pit_ticks]
+    add ebp, 250
+.wait_off:
+    mov edi, NET_RX_BUF
+    call net_rx_frame
+    test ecx, ecx
+    jz .off_t
+    cmp ecx, 282
+    jb .wait_off
+    mov esi, NET_RX_BUF
+    cmp word [esi + 12], 0x0008
+    jne .wait_off
+    cmp byte [esi + 23], 17             ; UDP
+    jne .wait_off
+    cmp word [esi + 36], 0x4400         ; dst port 68 (BE)
+    jne .wait_off
+    cmp byte [esi + 42], 2              ; BOOTREPLY
+    jne .wait_off
+    cmp dword [esi + 46], 0x4B434148    ; xid match
+    jne .wait_off
+
+    ; Capture offered IP (yiaddr @ 58), server IP (esi+26), & server MAC (esi+6)
+    mov byte [dhcp_stage], 2
+    mov eax, [esi + 58]
+    mov [dhcp_offered_ip], eax
+    mov eax, [esi + 26]
+    mov [dhcp_srv_ip], eax
+    mov dword [dhcp_off_mask], 0
+    mov dword [dhcp_off_gw], 0
+    mov dword [dhcp_off_dns], 0
+    push ecx
+    push esi
+    add esi, 6
+    mov edi, dhcp_srv_mac
+    mov ecx, 6
+    rep movsb
+    pop esi
+    pop ecx
+
+    ; Walk DHCPOFFER options (1=mask, 3=gw, 6=dns, 54=server id)
+    push ecx
+    push esi
+    sub ecx, 282
+    add esi, 282
+.off_opt_l:
+    test ecx, ecx
+    jz .off_opt_done
+    mov al, [esi]
+    cmp al, 255
+    je .off_opt_done
+    cmp al, 0
+    je .off_opt_pad
+    cmp ecx, 2
+    jb .off_opt_done
+    movzx edx, byte [esi + 1]
+    cmp al, 1                           ; Subnet Mask
+    jne .oo_gw
+    cmp edx, 4
+    jb .off_opt_nx
+    mov eax, [esi + 2]
+    mov [dhcp_off_mask], eax
+    jmp .off_opt_nx
+.oo_gw:
+    cmp al, 3                           ; Router / Gateway
+    jne .oo_dns
+    cmp edx, 4
+    jb .off_opt_nx
+    mov eax, [esi + 2]
+    mov [dhcp_off_gw], eax
+    jmp .off_opt_nx
+.oo_dns:
+    cmp al, 6                           ; DNS Server
+    jne .oo_54
+    cmp edx, 4
+    jb .off_opt_nx
+    mov eax, [esi + 2]
+    mov [dhcp_off_dns], eax
+    jmp .off_opt_nx
+.oo_54:
+    cmp al, 54                          ; DHCP Server Identifier
+    jne .off_opt_nx
+    cmp edx, 4
+    jb .off_opt_nx
+    mov eax, [esi + 2]
+    mov [dhcp_srv_ip], eax
+.off_opt_nx:
+    lea esi, [esi + edx + 2]
+    sub ecx, edx
+    sub ecx, 2
+    jns .off_opt_l
+    jmp .off_opt_done
+.off_opt_pad:
+    inc esi
+    dec ecx
+    jmp .off_opt_l
+.off_opt_done:
+    pop esi
+    pop ecx
+
+    ; Build 300-byte DHCPREQUEST (opt 53=3, opt 50=req IP, opt 54=srv IP, opt 55=PRL)
+    mov byte [dhcp_buf + 242], 3
+    mov edi, dhcp_buf + 243
+    mov byte [edi + 0], 50              ; Requested IP
+    mov byte [edi + 1], 4
+    mov eax, [dhcp_offered_ip]
+    mov [edi + 2], eax
+    add edi, 6
+    cmp dword [dhcp_srv_ip], 0
+    je .req_prl
+    mov byte [edi + 0], 54              ; Server Identifier
+    mov byte [edi + 1], 4
+    mov eax, [dhcp_srv_ip]
+    mov [edi + 2], eax
+    add edi, 6
+.req_prl:
+    mov byte [edi + 0], 55              ; Parameter Request List (1, 3, 6)
+    mov byte [edi + 1], 3
+    mov byte [edi + 2], 1               ; Subnet Mask
+    mov byte [edi + 3], 3               ; Router / Gateway
+    mov byte [edi + 4], 6               ; DNS Server
+    mov byte [edi + 5], 255             ; End
+.req_send:
+    mov eax, 0xFFFFFFFF
+    mov bx, 68
+    mov dx, 67
+    mov esi, dhcp_buf
+    mov ecx, 300
+    mov edi, bcast_mac
+    call udp_send
+
+    ; Wait up to 2.5s for DHCPACK
+    mov ebp, [pit_ticks]
+    add ebp, 250
+.wait_ack:
+    mov edi, NET_RX_BUF
+    call net_rx_frame
+    test ecx, ecx
+    jz .ack_t
+    cmp ecx, 282
+    jb .wait_ack
+    mov esi, NET_RX_BUF
+    cmp word [esi + 12], 0x0008
+    jne .wait_ack
+    cmp byte [esi + 23], 17
+    jne .wait_ack
+    cmp word [esi + 36], 0x4400
+    jne .wait_ack
+    cmp byte [esi + 42], 2
+    jne .wait_ack
+    cmp dword [esi + 46], 0x4B434148
+    jne .wait_ack
+
+    ; Seed mask/gw/dns from DHCPOFFER before overlaying DHCPACK options
+    mov eax, [esi + 58]
+    mov [net_my_ip], eax
+    cmp dword [dhcp_off_mask], 0
+    je .sk_om
+    mov eax, [dhcp_off_mask]
+    mov [net_mask], eax
+.sk_om:
+    mov eax, [dhcp_off_gw]
+    mov [net_gw_ip], eax
+    mov eax, [dhcp_off_dns]
+    mov [net_dns_ip], eax
+    add esi, 42 + 240                   ; options start
+    mov ecx, 300
+.opt_l:
+    test ecx, ecx
+    jz .ack_done
+    mov al, [esi]
+    cmp al, 255
+    je .ack_done
+    cmp al, 0
+    je .opt_pad
+    movzx edx, byte [esi + 1]
+    cmp al, 1                           ; Subnet Mask
+    jne .o_gw
+    cmp edx, 4
+    jb .o_nx
+    mov eax, [esi + 2]
+    mov [net_mask], eax
+    jmp .o_nx
+.o_gw:
+    cmp al, 3                           ; Router / Gateway
+    jne .o_dns
+    cmp edx, 4
+    jb .o_nx
+    mov eax, [esi + 2]
+    mov [net_gw_ip], eax
+    jmp .o_nx
+.o_dns:
+    cmp al, 6                           ; DNS Server
+    jne .o_nx
+    cmp edx, 4
+    jb .o_nx
+    mov eax, [esi + 2]
+    mov [net_dns_ip], eax
+.o_nx:
+    lea esi, [esi + edx + 2]
+    sub ecx, edx
+    sub ecx, 2
+    jns .opt_l
+    jmp .ack_done
+.opt_pad:
+    inc esi
+    dec ecx
+    jmp .opt_l
+
+.ack_done:
+    ; Fallbacks if router omitted Option 3 (gw) or Option 6 (dns)
+    cmp dword [net_gw_ip], 0
+    jne .gw_set
+    mov eax, [dhcp_srv_ip]
+    mov [net_gw_ip], eax
+.gw_set:
+    cmp dword [net_dns_ip], 0
+    jne .dns_set
+    mov eax, [net_gw_ip]
+    mov [net_dns_ip], eax
+.dns_set:
+    mov byte [dhcp_ok], 1
+    mov byte [dhcp_stage], 3
+    mov byte [net_gw_mac_valid], 0
+    ; Pre-seed gateway MAC if DHCP server IS the gateway!
+    mov eax, [net_gw_ip]
+    test eax, eax
+    jz .no_gw_seed
+    cmp eax, [dhcp_srv_ip]
+    jne .no_gw_seed
+    mov esi, dhcp_srv_mac
+    mov edi, net_gw_mac
+    mov ecx, 6
+    rep movsb
+    mov byte [net_gw_mac_valid], 1
+.no_gw_seed:
+    popad
+    stc
+    ret
+
+.off_t:
+    cmp [pit_ticks], ebp
+    jae .next_attempt
+    hlt
+    jmp .wait_off
+.ack_t:
+    cmp [pit_ticks], ebp
+    jae .next_attempt
+    hlt
+    jmp .wait_ack
+.next_attempt:
+    inc byte [dhcp_attempt]
+    cmp byte [dhcp_attempt], 2
+    jb .try_attempt
+.fail:
+    mov eax, [dhcp_saved_ip]
+    mov [net_my_ip], eax
+    popad
+    clc
+    ret
+
+; ----------------------------------------------------------------------------
+; net_dns_resolve: UDP DNS Type-A resolver (handles 0xC0 compression + 8.8.8.8 fallback)
+; Input:  ESI = hostname (NUL-terminated)
+; Output: EAX = IPv4 (network order), CF=1 on success
+; ----------------------------------------------------------------------------
+net_dns_resolve:
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+    push ebp
+
+    call net_has_link
+    jnc .dns_fail
+    cmp dword [net_my_ip], 0
+    je .dns_fail
+    cmp dword [net_dns_ip], 0
+    jne .dns_save
+    mov dword [net_dns_ip], 0x08080808  ; 8.8.8.8
+.dns_save:
+    mov [dns_saved_host], esi
+    mov eax, [net_dns_ip]
+    mov [dns_saved_srv], eax
+    call .dns_try_once
+    jc .dns_ret_ok
+    ; Fallback to 8.8.8.8 if primary DNS differed
+    cmp dword [dns_saved_srv], 0x08080808
+    je .dns_fail
+    mov dword [net_dns_ip], 0x08080808
+    mov esi, [dns_saved_host]
+    call .dns_try_once
+    jc .dns_ret_ok
+    mov eax, [dns_saved_srv]
+    mov [net_dns_ip], eax
+    jmp .dns_fail
+
+.dns_ret_ok:
+    pop ebp
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    stc
+    ret
+
+.dns_try_once:
+    ; Resolve DNS server MAC (or gateway)
+    mov eax, [net_dns_ip]
+    call net_arp_resolve
+    jnc .dto_fail
+
+    ; Build DNS query in dns_buf
+    mov edi, dns_buf
+    xor eax, eax
+    mov ecx, 64
+    rep stosd
+    mov word [dns_buf + 0], 0x3412      ; ID
+    mov word [dns_buf + 2], 0x0001      ; Flags: RD=1 (BE)
+    mov word [dns_buf + 4], 0x0100      ; QDCOUNT = 1 (BE)
+
+    ; Encode QNAME labels (stops at NUL, '/', ':', space)
+    mov edi, dns_buf + 12
+.lbl:
+    push edi
+    inc edi
+    xor ecx, ecx
+.lch:
+    mov al, [esi]
+    test al, al
+    jz .lbl_end
+    cmp al, '.'
+    je .lbl_end
+    cmp al, '/'
+    je .lbl_end
+    cmp al, ':'
+    je .lbl_end
+    cmp al, ' '
+    je .lbl_end
+    mov [edi], al
+    inc edi
+    inc esi
+    inc ecx
+    jmp .lch
+.lbl_end:
+    pop edx
+    mov [edx], cl
+    mov al, [esi]
+    cmp al, '.'
+    jne .qname_done
+    inc esi
+    jmp .lbl
+.qname_done:
+    mov byte [edi], 0
+    inc edi
+    mov word [edi + 0], 0x0100          ; QTYPE = A (1 BE)
+    mov word [edi + 2], 0x0100          ; QCLASS = IN (1 BE)
+    add edi, 4
+    sub edi, dns_buf
+    mov ecx, edi                        ; DNS query len
+
+    mov eax, [net_dns_ip]
+    mov bx, 53531
+    mov dx, 53
+    mov esi, dns_buf
+    mov edi, net_dst_mac
+    call udp_send
+
+    ; Wait up to 2.5s for DNS reply
+    mov ebp, [pit_ticks]
+    add ebp, 250
+.wait_dns:
+    mov edi, NET_RX_BUF
+    call net_rx_frame
+    test ecx, ecx
+    jz .dt
+    mov esi, NET_RX_BUF
+    call net_handle_arp_req
+    cmp word [esi + 12], 0x0008
+    jne .wait_dns
+    cmp byte [esi + 23], 17
+    jne .wait_dns
+    ; Handle variable IPv4 header length (IHL * 4)
+    movzx eax, byte [esi + 14]
+    and eax, 0x0F
+    shl eax, 2
+    lea esi, [esi + 14 + eax]           ; UDP header ptr
+    cmp word [esi + 0], 0x3500          ; src port 53 (BE)
+    jne .wait_dns
+    add esi, 8                          ; DNS header ptr
+    cmp word [esi + 0], 0x3412          ; ID match
+    jne .wait_dns
+
+    ; Parse ANCOUNT (esi+6 BE)
+    movzx edx, word [esi + 6]
+    xchg dl, dh
+    test edx, edx
+    jz .dto_fail
+
+    ; Skip 12B DNS header + QNAME + 4B QTYPE/QCLASS
+    lea esi, [esi + 12]
+.skip_q:
+    movzx eax, byte [esi]
+    test eax, eax
+    jz .skip_q_end
+    lea esi, [esi + eax + 1]
+    jmp .skip_q
+.skip_q_end:
+    add esi, 5
+
+    ; Walk answers for Type A (1) RDLEN=4
+.ans_l:
+    test edx, edx
+    jz .dto_fail
+.an_skip:
+    mov al, [esi]
+    test al, al
+    jz .an_end1
+    and al, 0xC0
+    cmp al, 0xC0
+    je .an_ptr
+    movzx eax, byte [esi]
+    lea esi, [esi + eax + 1]
+    jmp .an_skip
+.an_ptr:
+    add esi, 2
+    jmp .an_fields
+.an_end1:
+    inc esi
+.an_fields:
+    mov ax, [esi + 0]                   ; TYPE
+    movzx ecx, word [esi + 8]           ; RDLEN (BE)
+    xchg cl, ch
+    add esi, 10
+    cmp ax, 0x0100                      ; Type A (1 BE)?
+    jne .an_next
+    cmp ecx, 4
+    jne .an_next
+    mov eax, [esi]                      ; Resolved IPv4 (BE)!
+    stc
+    ret
+.an_next:
+    add esi, ecx
+    dec edx
+    jmp .ans_l
+
+.dt:
+    cmp [pit_ticks], ebp
+    jae .dto_fail
+    hlt
+    jmp .wait_dns
+.dto_fail:
+    clc
+    ret
+
+.dns_fail:
+    pop ebp
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    clc
+    ret
+
+; ----------------------------------------------------------------------------
+; Network Config & State
+; ----------------------------------------------------------------------------
+net_my_ip:          db 10, 0, 2, 15     ; QEMU SLIRP guest IP
+net_gw_ip:          db 10, 0, 2, 2      ; QEMU SLIRP gateway
+net_mask:           db 255, 255, 255, 0
+net_dns_ip:         db 10, 0, 2, 3      ; QEMU SLIRP DNS
+dhcp_ok:            db 0
+dhcp_stage:         db 0
+dhcp_attempt:       db 0
+arp_retried:        db 0
+tcp_syn_retried:    db 0
+ping_err_code:      db 0
+dns_saved_host:     dd 0
+dns_saved_srv:      dd 0
+dhcp_saved_ip:      dd 0
+dhcp_offered_ip:    dd 0
+dhcp_srv_ip:        dd 0
+dhcp_off_mask:      dd 0
+dhcp_off_gw:        dd 0
+dhcp_off_dns:       dd 0
+dhcp_srv_mac:       times 6 db 0
+arp_reply_buf:      times 128 db 0
+bcast_mac:          db 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
+udp_dst_ip:         dd 0
+udp_src_p:          dw 0
+udp_dst_p:          dw 0
+udp_pay_ptr:        dd 0
+udp_pay_len:        dd 0
+dhcp_buf:           times 320 db 0
+dns_buf:            times 256 db 0
+net_tmp_ip:         dd 0
+arp_query_ip:       dd 0
+net_dst_mac:        db 0, 0, 0, 0, 0, 0
+net_gw_mac:         db 0, 0, 0, 0, 0, 0
+net_gw_mac_valid:   db 0
+
+ping_dst_ip:        dd 0
+ping_seq:           dw 0
+
+tcp_dst_ip:         dd 0
+tcp_dst_port:       dw 80
+tcp_src_port:       dw 49152
+tcp_ephem_port:     dw 49152
+tcp_seq:            dd 0
+tcp_ack:            dd 0
+tcp_tmp_flags:      db 0
+tcp_tmp_pay:        dd 0
+tcp_tmp_len:        dd 0
+
+http_host_ptr:      dd 0
+http_path_ptr:      dd 0
+http_idle_dl:       dd 0
+html_raw_len:       dd 0
+html_body_ptr:      dd HTML_BUF_ADDR
+html_body_len:      dd 0
+http_status_str:    times 44 db 0
+http_req_buf:       times 256 db 0
+
+str_alias_local:    db "localhost", 0
+str_alias_gw:       db "gateway", 0
+str_http_get1:      db "GET ", 0
+str_http_get2:      db " HTTP/1.0", 13, 10, "Host: ", 0
+str_http_get3:      db 13, 10, "User-Agent: HackOS/0.5", 13, 10, "Connection: close", 13, 10, 13, 10, 0
+
+str_err_nonic:      db "ERR: No active NIC/WiFi", 0
+str_err_arp:        db "ERR: ARP timeout", 0
+str_err_conn:       db "ERR: Connect failed", 0
+str_err_empty:      db "ERR: Empty response", 0
