@@ -16,6 +16,7 @@ FS_DATA_START   equ 1033
 FS_MAX_FILES    equ 64
 FS_ENTRY_SZ     equ 64
 FS_MAX_SIZE     equ 65536
+FS_LARGE_MAX    equ MEDIA_FILE_MAX
 
 ; Entry field offsets
 FSE_NAME        equ 0                   ; char[32] NUL-terminated
@@ -316,19 +317,25 @@ fs_read_file:
     ret
 
 ; ----------------------------------------------------------------------------
-; fs_write_file: ESI = name, EDX = src, ECX = len (<=65536), BL = flags (1/3)
-; Reuses existing sectors in-place if new len fits; else allocates at next_free.
+; fs_write_large / fs_write_file:
+;   ESI = name, EDX = src, ECX = len (<=FS_LARGE_MAX), BL = flags (1/3)
+; Streams directly in 64-sector (32 KB) ATA PIO chunks (tail via FS_IO_BUF).
+; Only commits fs_next_free / fs_file_count AFTER ATA writes succeed.
 ; ----------------------------------------------------------------------------
+fs_write_large:
 fs_write_file:
     pushad
     cmp byte [fs_mounted], 1
     jne .fail
-    cmp ecx, FS_MAX_SIZE
+    cmp ecx, FS_LARGE_MAX
     ja .fail
     mov [fs_tmp_name], esi
     mov [fs_tmp_src], edx
     mov [fs_tmp_len], ecx
     mov [fs_tmp_flags], bl
+    mov byte [fs_tmp_is_new], 0
+    mov eax, [fs_next_free]
+    mov [fs_tmp_new_next], eax
 
     ; Compute needed sectors rounded up to multiple of 8 (4 KB min)
     mov eax, ecx
@@ -362,7 +369,7 @@ fs_write_file:
     add ebx, [fs_tmp_need]
     cmp ebx, [ata_sectors]
     jae .fail
-    mov [fs_next_free], ebx
+    mov [fs_tmp_new_next], ebx
     jmp .write_data
 
 .new_entry:
@@ -385,28 +392,73 @@ fs_write_file:
     add ebx, [fs_tmp_need]
     cmp ebx, [ata_sectors]
     jae .fail
-    mov [fs_next_free], ebx
-    inc dword [fs_file_count]
+    mov [fs_tmp_new_next], ebx
+    mov byte [fs_tmp_is_new], 1
 
 .write_data:
-    ; Zero FS_IO_BUF sectors we will write, copy payload
+    ; Stream full 512-byte sectors directly from src in chunks up to 64 sectors
+    mov ebx, [fs_tmp_lba]               ; current LBA
+    mov esi, [fs_tmp_src]               ; current src ptr
+    mov edx, [fs_tmp_len]
+    shr edx, 9                          ; full sectors remaining
+.wr_chunk:
+    test edx, edx
+    jz .wr_tail
+    mov ecx, edx
+    cmp ecx, 64
+    jbe .wr_do
+    mov ecx, 64
+.wr_do:
+    push edx
+    push ebx
+    push esi
+    mov eax, ebx
+    call ata_write_sectors
+    pop esi
+    pop ebx
+    pop edx
+    jnc .fail
+    add ebx, ecx
+    sub edx, ecx
+    shl ecx, 9
+    add esi, ecx
+    jmp .wr_chunk
+
+.wr_tail:
+    ; Write final partial sector (or 1 zeroed sector if len == 0) via FS_IO_BUF
+    mov ecx, [fs_tmp_len]
+    and ecx, 511
+    test ecx, ecx
+    jnz .do_tail
+    cmp dword [fs_tmp_len], 0
+    jne .commit_meta
+.do_tail:
+    push ecx
+    push esi
     mov edi, FS_IO_BUF
     xor eax, eax
-    mov ecx, [fs_tmp_need]
-    shl ecx, 7                          ; * 128 dwords
+    mov ecx, 128
     rep stosd
-    mov ecx, [fs_tmp_len]
+    pop esi
+    pop ecx
     test ecx, ecx
-    jz .flush_data
-    mov esi, [fs_tmp_src]
+    jz .fl_tail
     mov edi, FS_IO_BUF
     rep movsb
-.flush_data:
-    mov eax, [fs_tmp_lba]
-    mov ecx, [fs_tmp_need]
+.fl_tail:
+    mov eax, ebx
+    mov ecx, 1
     mov esi, FS_IO_BUF
     call ata_write_sectors
     jnc .fail
+
+.commit_meta:
+    mov eax, [fs_tmp_new_next]
+    mov [fs_next_free], eax
+    cmp byte [fs_tmp_is_new], 1
+    jne .pop_ent
+    inc dword [fs_file_count]
+.pop_ent:
 
     ; Populate directory entry
     mov edi, [fs_tmp_entry]
@@ -1022,8 +1074,10 @@ fs_tmp_src:     dd 0
 fs_tmp_len:     dd 0
 fs_tmp_flags:   db 0
 fs_tmp_need:    dd 0
-fs_tmp_lba:     dd 0
-fs_tmp_entry:   dd 0
+fs_tmp_lba:      dd 0
+fs_tmp_entry:    dd 0
+fs_tmp_new_next: dd 0
+fs_tmp_is_new:   db 0
 
 str_fn_welcome: db "welcome.txt", 0
 str_fn_index:   db "index.htm", 0

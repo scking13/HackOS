@@ -39,8 +39,13 @@ media_on_eof:
 ; Starts playback for already-decoded MEDIA_PCM_BUF track
 media_play_loaded:
     pushad
-    cmp dword [audio_total_frames], 0
-    je .fail
+    mov eax, [audio_total_frames]
+    test eax, eax
+    jz .fail
+    cmp [audio_play_frame], eax
+    jb .go
+    call audio_rewind
+.go:
     mov byte [media_state], MEDIA_PLAYING
     call ac97_start_stream
     mov dword [media_status_ptr], str_md_st_play
@@ -137,6 +142,8 @@ media_open_and_play_mem:
     mov dword [audio_codec], CODEC_NONE
     mov dword [audio_total_frames], 0
     mov dword [audio_play_frame], 0
+    mov byte [audio_mp3_stream], 0
+    mov byte [audio_mp3_eof], 1
     push edi
     mov edi, media_vis_pcm
     xor eax, eax
@@ -188,83 +195,33 @@ media_play_file:
     popad
     ret
 
-; Download HTTP/HTTPS audio URL in media_url_buf -> MEDIA_FILE_BUF -> decode & play
+; Download HTTP/HTTPS audio URL in media_url_buf -> MEDIA_FILE_BUF (16 MB) -> stream
 media_stream_url:
     pushad
     cmp dword [media_url_len], 8
     jb .bad_url
     call ac97_stop_stream
+    mov byte [audio_mp3_stream], 0
+    mov byte [audio_mp3_eof], 1
+    mov byte [media_state], MEDIA_STOPPED
     mov dword [media_status_ptr], str_md_st_dl
     call term_live_flush
 
-    ; Parse scheme/host/path (supports http:// and https://)
-    mov esi, media_url_buf
-    mov byte [http_req_use_tls], 0
-    mov word [http_req_port], 80
-    cmp dword [esi], "http"
-    jne .bad_url
-    add esi, 4
-    cmp byte [esi], 's'
-    jne .no_tls
-    inc esi
-    mov byte [http_req_use_tls], 1
-    mov word [http_req_port], 443
-.no_tls:
-    cmp word [esi], "//"
-    jne .skip_col
-    add esi, 2
-    jmp .cp_host
-.skip_col:
-    cmp byte [esi], ':'
-    jne .bad_url
-    inc esi
-    cmp word [esi], "//"
-    jne .bad_url
-    add esi, 2
-.cp_host:
-    mov edi, md_host_buf
-    xor ecx, ecx
-.hl:
-    mov al, [esi]
-    test al, al
-    jz .hd
-    cmp al, '/'
-    je .hd
-    cmp ecx, 62
-    jae .hd
-    mov [edi], al
-    inc edi
-    inc esi
-    inc ecx
-    jmp .hl
-.hd:
-    mov byte [edi], 0
-    mov edi, md_path_buf
-    cmp byte [esi], '/'
-    je .pl
-    mov byte [edi], '/'
-    mov byte [edi + 1], 0
-    jmp .do_dns
-.pl:
-    xor ecx, ecx
-.pll:
-    mov al, [esi]
-    test al, al
-    jz .pd
-    cmp ecx, 120
-    jae .pd
-    mov [edi], al
-    inc edi
-    inc esi
-    inc ecx
-    jmp .pll
-.pd:
-    mov byte [edi], 0
-.do_dns:
+    mov dword [dl_hops], 0
+    mov dword [dl_raw_buf], MEDIA_PCM_BUF
+.ms_fetch:
+    call dl_parse_url
+    jnc .bad_url
     mov esi, md_host_buf
+    call net_parse_ipv4
+    jc .ms_ip_ok
     call net_dns_resolve
     jnc .net_err
+.ms_ip_ok:
     mov [http_req_ip], eax
+    mov dword [http_raw_dst], MEDIA_PCM_BUF
+    mov dword [http_body_dst], MEDIA_FILE_BUF
+    mov dword [http_max_len], MEDIA_FILE_MAX - 1
     mov dword [http_req_method], str_http_m_get
     mov dword [http_req_host], md_host_buf
     mov dword [http_req_path], md_path_buf
@@ -274,10 +231,33 @@ media_stream_url:
     mov dword [http_req_timeout], 800
     call net_http_request
     jnc .net_err
+
+    mov eax, [http_status_code]
+    cmp eax, 301
+    je .ms_redir
+    cmp eax, 302
+    je .ms_redir
+    cmp eax, 303
+    je .ms_redir
+    cmp eax, 307
+    je .ms_redir
+    cmp eax, 308
+    je .ms_redir
+    jmp .ms_got
+
+.ms_redir:
+    cmp dword [dl_hops], 4
+    jae .ms_got
+    call dl_extract_location
+    jnc .ms_got
+    inc dword [dl_hops]
+    jmp .ms_fetch
+
+.ms_got:
     mov eax, [http_last_body_len]
     test eax, eax
     jz .net_err
-    mov esi, HTML_BODY_BUF
+    mov esi, MEDIA_FILE_BUF
     mov ecx, eax
     mov edx, media_url_buf
     call media_open_and_play_mem
@@ -491,7 +471,7 @@ media_handle_click:
     cmp eax, 184
     jge .tb_vis
     call ac97_stop_stream
-    mov dword [audio_play_frame], 0
+    call audio_rewind
     mov byte [media_state], MEDIA_STOPPED
     mov byte [gui_full_dirty], 1
     jmp .done
@@ -849,16 +829,31 @@ draw_client_media:
     sub ecx, 388
     mov edx, 10
     xor esi, esi
-    mov edi, [audio_total_frames]
-    test edi, edi
-    jz .pb_d
     push eax
     push edx
+    cmp byte [audio_mp3_stream], 1
+    jne .pb_frames
+    mov edi, [mp3_buf_len]
+    test edi, edi
+    jz .pb_zero
+    mov eax, [mp3_buf_pos]
+    sub eax, [mp3_buf_start]
+    jmp .pb_div
+.pb_frames:
+    mov edi, [audio_total_frames]
+    test edi, edi
+    jz .pb_zero
     mov eax, [audio_play_frame]
-    imul eax, 100
-    xor edx, edx
+.pb_div:
+    mov ecx, 100
+    mul ecx
     div edi
+    cmp eax, 100
+    jbe .pb_st
+    mov eax, 100
+.pb_st:
     mov esi, eax
+.pb_zero:
     pop edx
     pop eax
 .pb_d:

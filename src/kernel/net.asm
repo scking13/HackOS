@@ -829,7 +829,21 @@ tcp_send_pkt:
     mov byte [edi + 12], 0x50           ; 20-byte header
     mov al, [tcp_tmp_flags]
     mov [edi + 13], al
-    mov word [edi + 14], 0x0080         ; window = 32768 (0x8000 BE)
+    ; Dynamic TCP receive window clamped to 16 KB (Wi-Fi RX ring friendly)
+    mov eax, [tcp_rx_len]
+    sub eax, [tcp_rx_pos]
+    mov ebx, TCP_RX_CAP
+    sub ebx, eax
+    jae .win_ok
+    xor ebx, ebx
+.win_ok:
+    cmp ebx, 16384
+    jbe .win_cl
+    mov ebx, 16384
+.win_cl:
+    mov eax, ebx
+    call htons
+    mov [edi + 14], ax
     mov word [edi + 16], 0              ; checksum = 0
     mov word [edi + 18], 0
 
@@ -1178,38 +1192,53 @@ tcp_send:
     ret
 
 ; tcp_recv_exact: EDI=dst, ECX=len, EDX=timeout_ticks -> CF=1 if all ECX bytes read
+; Progressively drains TCP_RX_BUF into EDI and resets idle deadline on progress.
 tcp_recv_exact:
     pushad
+    mov [tcp_rx_to], edx
     mov ebp, [pit_ticks]
     add ebp, edx
 .rl:
+    test ecx, ecx
+    jz .ok
     mov eax, [tcp_rx_len]
     sub eax, [tcp_rx_pos]
-    cmp eax, ecx
-    jae .copy
+    test eax, eax
+    jnz .drain
     call tcp_poll_rx
     mov eax, [tcp_rx_len]
     sub eax, [tcp_rx_pos]
-    cmp eax, ecx
-    jae .copy
+    test eax, eax
+    jnz .drain
     cmp byte [tcp_eof], 1
     je .fail
     cmp [pit_ticks], ebp
     jae .fail
     hlt
     jmp .rl
-.copy:
+.drain:
+    cmp eax, ecx
+    jbe .d_cnt
+    mov eax, ecx
+.d_cnt:
     mov esi, TCP_RX_BUF
     add esi, [tcp_rx_pos]
     push ecx
+    mov ecx, eax
     rep movsb
     pop ecx
-    add [tcp_rx_pos], ecx
+    add [tcp_rx_pos], eax
+    sub ecx, eax
     mov eax, [tcp_rx_pos]
     cmp eax, [tcp_rx_len]
-    jne .ok
+    jne .d_rst
     mov dword [tcp_rx_pos], 0
     mov dword [tcp_rx_len], 0
+.d_rst:
+    mov ebp, [pit_ticks]
+    add ebp, [tcp_rx_to]
+    test ecx, ecx
+    jnz .rl
 .ok:
     popad
     stc
@@ -1408,6 +1437,10 @@ net_http_request:
     jne .bd_ok
     mov dword [http_body_dst], HTML_BODY_BUF
 .bd_ok:
+    cmp dword [http_max_len], 0
+    jne .ml_ok
+    mov dword [http_max_len], 250000
+.ml_ok:
     mov dword [html_raw_len], 0
     mov dword [http_last_body_len], 0
     mov eax, [http_raw_dst]
@@ -1514,16 +1547,16 @@ net_http_request:
     call tcp_send
 
 .recv_hdrs:
-    ; Stream full response into HTML_BUF_ADDR (cap 250,000 B)
+    ; Stream full response into [http_raw_dst] (cap [http_max_len], idle timeout)
     mov dword [html_raw_len], 0
     mov ebp, [pit_ticks]
     add ebp, [http_req_timeout]
 .rl:
     mov edx, [http_req_timeout]
     mov eax, [html_raw_len]
-    cmp eax, 250000
+    cmp eax, [http_max_len]
     jae .close_conn
-    mov ecx, 250000
+    mov ecx, [http_max_len]
     sub ecx, eax
     cmp ecx, 16384
     jbe .rc_sz
@@ -1545,6 +1578,9 @@ net_http_request:
     jz .close_conn
     add [html_raw_len], eax
 .chk_dl:
+    ; Reset idle timeout whenever bytes arrive
+    mov ebp, [pit_ticks]
+    add ebp, [http_req_timeout]
     ; NUL-terminate current buffer for safe header scanning & fast-close check
     mov eax, [http_raw_dst]
     mov ecx, [html_raw_len]
@@ -1757,7 +1793,7 @@ net_http_request:
     cmp dword [http_is_chunked], 1
     jne .copy_plain_body
     mov edi, [http_body_dst]
-    mov ecx, 260000
+    mov ecx, [http_max_len]
     call http_decode_chunked
     mov [http_last_body_len], eax
     cmp dword [http_body_dst], HTML_BODY_BUF
@@ -1772,9 +1808,9 @@ net_http_request:
     sub edx, [http_raw_dst]
     sub eax, edx
     jb .empty_b
-    cmp eax, 260000
+    cmp eax, [http_max_len]
     jbe .cp_ok
-    mov eax, 260000
+    mov eax, [http_max_len]
 .cp_ok:
     mov [http_last_body_len], eax
     mov edi, [http_body_dst]
@@ -1797,6 +1833,7 @@ net_http_request:
 .ok_ret:
     mov dword [http_raw_dst], HTML_BUF_ADDR
     mov dword [http_body_dst], HTML_BODY_BUF
+    mov dword [http_max_len], 0
     popad
     mov ecx, [http_last_body_len]
     stc
@@ -1823,6 +1860,7 @@ net_http_request:
 .err_set:
     mov dword [http_raw_dst], HTML_BUF_ADDR
     mov dword [http_body_dst], HTML_BODY_BUF
+    mov dword [http_max_len], 0
     mov edi, http_status_str
     call copy_z_adv
     mov byte [edi], 0
@@ -3007,6 +3045,7 @@ http_status_str:    times 44 db 0
 
 tcp_rx_pos:         dd 0
 tcp_rx_len:         dd 0
+tcp_rx_to:          dd 0
 tcp_eof:            db 0
 tcp_poll_cnt:       dd 0
 tcp_snd_ptr:        dd 0
@@ -3026,6 +3065,7 @@ http_status_code:   dd 0
 http_is_chunked:    dd 0
 http_raw_dst:       dd HTML_BUF_ADDR
 http_body_dst:      dd HTML_BODY_BUF
+http_max_len:       dd 0
 http_last_body_len: dd 0
 http_hdr_done:      db 0
 http_hdr_off:       dd 0

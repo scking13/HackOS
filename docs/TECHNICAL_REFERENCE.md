@@ -1,7 +1,7 @@
-# HackOS 95 (v0.13.6) — Technical Reference Manual
+# HackOS 95 (v0.15.1) — Technical Reference Manual
 
-> **Milestone Baseline:** Built on proven real-hardware **v0.5.4** (`v0.5.4-internet-ok`) — adds **HackOS 95 (`v0.13.6-smb2-scan`)** with **intelligent SMB2 LAN server discovery (ARP sweep + NBNS UDP 137 + fast TCP SYN probe)**, **automatic `IPC$`/`srvsvc` DCE/RPC `NetrShareEnum` (Opnum 15, Level 1) share enumeration**, **3-view smart File Manager `[SMB LAN]` browser**, and **Terminal `smb scan`/`smb shares` CLI**.
-> **Git Tags:** `v0.5.4-internet-ok` → `v0.6.0-storage-fs` → `v0.7.0-tls-web` → `v0.8.0-gemini-hdd` → `v0.9.0-rich-browser` → `v0.10.0-dillo-jpeg-dns` → `v0.11.0-hackos95` → `v0.11.1-hardened` → `v0.12.0-perf-input-buttons` → `v0.13.0-ac97-mp3-media` → `v0.13.5-smb2-lan` → `v0.13.6-smb2-scan` | **Golden Image:** `archives/hackos-v0.5.4-working-internet.img`
+> **Milestone Baseline:** Built on proven real-hardware **v0.5.4** (`v0.5.4-internet-ok`) — adds **HackOS 95 (`v0.15.1-streaming-large-files`)** with **live circular-ring MP3 streaming**, **AC'97 `PO_SR.DCH` underrun recovery & `32×8 KB` DMA cushion**, **dynamic 16 KB TCP receive window & progressive `tcp_recv_exact`**, **16 MB HTTP/HTTPS downloads with idle timeout**, **`SMB_READ_CHUNK = 16384`**, and **`fs_write_large` streaming ATA PIO writes**.
+> **Git Tags:** `v0.5.4-internet-ok` → `v0.6.0-storage-fs` → `v0.7.0-tls-web` → `v0.8.0-gemini-hdd` → `v0.9.0-rich-browser` → `v0.10.0-dillo-jpeg-dns` → `v0.11.0-hackos95` → `v0.11.1-hardened` → `v0.12.0-perf-input-buttons` → `v0.13.0-ac97-mp3-media` → `v0.13.5-smb2-lan` → `v0.13.6-smb2-scan` → `v0.14.0-ui-files-audit` → `v0.14.1-media-smart-codec` → `v0.14.2-term-wget-curl` → `v0.15.0-mp3-iso-decoder` → `v0.15.1-streaming-large-files` | **Golden Image:** `archives/hackos-v0.5.4-working-internet.img`
 
 ---
 
@@ -16,7 +16,7 @@
 | :--- | ---: | ---: | :--- |
 | `build/mbr.bin` | `512` B | `512` B (exact) | Untouched since v0.1; proven on real X41 Tablet BIOS USB-HDD |
 | `build/stage2.bin` | `1,331` B | `8,192` B (16 sectors) | Real-mode loader, E820/E801 RAM detect (`BI_MEM_KB`), VBE, font, A20, PM switch |
-| `build/kernel.bin` | `302,905` B | `311,296` B (608 sectors) | **8,391 B free on disk**; SMB2/scan/share tables in high RAM (`0x01780000`) |
+| `build/kernel.bin` | `310,345` B | `311,296` B (608 sectors) | **951 B free on disk**; `.bss` relocated to `KERNEL_BSS_HIGH` (`0x01320000`) |
 | `firmware/ipw2200-bss.fw` | `191,154` B | `196,608` B (384 sectors) | Official Intel/Debian `v3.0` (`OLD=1.0`, `VER=3.0`, `BOOT=6464`, `UCODE=16254`, `MAIN=168420`) |
 | `build/hackos.img` | `1,474,560` B | `1,474,560` B (2,880 sectors) | Raw 1.44 MB-sized image flashed via Rufus DD mode |
 
@@ -74,11 +74,11 @@
 | `0x01300000 - 0x0130FFFF` | `64` KB | Performance Monitor 60-sample CPU/RAM/IRQ histories (`PERF_RAM_BASE`) |
 | `0x01310000 - 0x0131FFFF` | `64` KB | Hardware Button 12-slot bindings & 16-entry raw event tape (`BTN_RAM_BASE`) |
 | `0x01320000 - 0x0132FFFF` | `64` KB | Relocated kernel `.bss` (`KERNEL_BSS_HIGH`) |
-| `0x01400000 - 0x0143FFFF` | `256` KB | AC'97 32-entry BDL & 32×4 KB PCM DMA ring buffers (`AC97_DMA_BASE`) |
-| `0x01440000 - 0x0153FFFF` | `1` MB | Media file/stream buffer (`MEDIA_FILE_BUF`) |
-| `0x01540000 - 0x0173FFFF` | `2` MB | Decoded 16-bit stereo PCM staging buffer (`MEDIA_PCM_BUF`) |
+| `0x01400000 - 0x0144FFFF` | `320` KB | AC'97 32-entry BDL & 32×8 KB PCM DMA ring buffers (`AC97_DMA_BASE`) |
 | `0x01740000 - 0x0177FFFF` | `256` KB | MP3 math tables, bit reservoir & polyphase filterbank (`MP3_WORK_BASE`) |
 | `0x01780000 - 0x017FFFFF` | `512` KB | SMB2 TX/RX buffers, 256-entry dir table, NTLMv2 work, `SMB_HOST_TABLE` (`+0x38000`, 32×64 B), `SMB_SHARE_TABLE` (`+0x3A000`, 64×96 B) (`SMB_RAM_BASE`) |
+| `0x01800000 - 0x027FFFFF` | `16` MB | Media file / large download buffer (`MEDIA_FILE_BUF`) |
+| `0x02800000 - 0x037FFFFF` | `16` MB | Decoded 16-bit stereo PCM circular ring (`MEDIA_PCM_BUF`, `4,194,304` frames, mask `0x003FFFFF`) |
 
 ---
 

@@ -8,14 +8,14 @@
 ;
 ; DMA Memory Layout at AC97_DMA_BASE (0x01400000):
 ;   +0x0000 .. +0x00FF : 32-entry Buffer Descriptor List (BDL, 8 bytes/entry)
-;   +0x1000 .. +0x20FFF: 32 x 4096-byte stereo 16-bit PCM DMA ring buffers
-;                        (each buffer = 1024 stereo frames = 2048 int16 samples)
+;   +0x1000 .. +0x40FFF: 32 x 8192-byte stereo 16-bit PCM DMA ring buffers
+;                        (each buffer = 2048 stereo frames = 4096 int16 samples)
 ; ============================================================================
 
 AC97_BDL_ENTRIES    equ 32
-AC97_BUF_BYTES      equ 4096
-AC97_BUF_SAMPLES    equ 2048              ; 16-bit samples (1024 L/R pairs)
-AC97_BUF_FRAMES     equ 1024              ; stereo frames per DMA buffer
+AC97_BUF_BYTES      equ 8192
+AC97_BUF_SAMPLES    equ 4096              ; 16-bit samples (2048 L/R pairs)
+AC97_BUF_FRAMES     equ 2048              ; stereo frames per DMA buffer
 AC97_RING_BASE      equ (AC97_DMA_BASE + 0x1000)
 
 ; NAMBAR (Mixer) Register Offsets (16-bit I/O)
@@ -45,6 +45,7 @@ ac97_init:
     pushad
     mov byte [ac97_present], 0
     mov byte [ac97_playing], 0
+    mov byte [ac97_eof_queued], 0
     mov byte [ac97_muted], 0
     mov byte [ac97_has_vra], 0
     mov dword [ac97_vol], 24            ; default 24/31 (~77%)
@@ -171,7 +172,7 @@ ac97_init:
     mov eax, 48000
     call ac97_set_rate
 
-    ; Zero DMA arena (BDL + 32 x 4096 B = 135,168 bytes)
+    ; Zero DMA arena (BDL + 32 x 8192 B = 266,240 bytes)
     mov edi, AC97_DMA_BASE
     xor eax, eax
     mov ecx, (0x1000 + AC97_BDL_ENTRIES * AC97_BUF_BYTES) / 4
@@ -183,7 +184,7 @@ ac97_init:
     mov ecx, AC97_BDL_ENTRIES
 .bdl_fill:
     mov [edi + 0], eax                  ; buffer physical address
-    mov word [edi + 4], AC97_BUF_SAMPLES ; 2048 x 16-bit samples = 4096 bytes
+    mov word [edi + 4], AC97_BUF_SAMPLES ; 4096 x 16-bit samples = 8192 bytes
     mov word [edi + 6], 0               ; flags (no IOC/BUP)
     add eax, AC97_BUF_BYTES
     add edi, 8
@@ -314,10 +315,11 @@ ac97_set_rate:
     ret
 
 ; ----------------------------------------------------------------------------
-; ac97_start_stream: resets DMA, pre-fills 4 buffers, starts playback
+; ac97_start_stream: resets DMA, pre-fills 16 buffers (683 ms), starts playback
 ; ----------------------------------------------------------------------------
 ac97_start_stream:
     pushad
+    mov byte [ac97_eof_queued], 0
     cmp byte [ac97_present], 1
     jne .done
 
@@ -328,13 +330,13 @@ ac97_start_stream:
     mov ecx, (AC97_BDL_ENTRIES * AC97_BUF_BYTES) / 4
     rep stosd
 
-    ; Pre-fill first 4 buffers (84 ms cushion at 48 kHz)
+    ; Pre-fill first 16 buffers (683 ms cushion at 48 kHz / 743 ms at 44.1 kHz)
     xor ebx, ebx
 .pre:
-    cmp ebx, 4
+    cmp ebx, 16
     jae .start_dma
     mov edi, ebx
-    shl edi, 12                         ; * 4096
+    shl edi, 13                         ; * 8192
     add edi, AC97_RING_BASE
     mov ecx, AC97_BUF_FRAMES
     push ebx
@@ -347,8 +349,9 @@ ac97_start_stream:
 .pre_eof:
     test ebx, ebx
     jz .done
+    mov byte [ac97_eof_queued], 1
 .start_dma:
-    dec ebx                             ; last valid index (0..3)
+    dec ebx                             ; last valid index (0..15)
     mov [ac97_lvi], ebx
     mov dx, [ac97_nabmbar]
     add dx, AC97_PO_LVI
@@ -371,6 +374,7 @@ ac97_start_stream:
 ac97_stop_stream:
     pushad
     mov byte [ac97_playing], 0
+    mov byte [ac97_eof_queued], 0
     cmp byte [ac97_present], 1
     jne .done
     mov dx, [ac97_nabmbar]
@@ -387,7 +391,7 @@ ac97_stop_stream:
     ret
 
 ; ----------------------------------------------------------------------------
-; ac97_poll: called from main_loop; keeps >=6 DMA buffers queued & updates vis
+; ac97_poll: keeps 16 DMA buffers queued, recovers DCH underruns, drains EOF
 ; ----------------------------------------------------------------------------
 ac97_poll:
     cmp byte [ac97_present], 1
@@ -399,31 +403,73 @@ ac97_poll:
     ret
 .run:
     pushad
-    ; Read Current Index Value (PO_CIV)
+    ; Read Current Index Value (PO_CIV) and Status Register (PO_SR)
     mov dx, [ac97_nabmbar]
     add dx, AC97_PO_CIV
     in al, dx
     movzx ebx, al
     and ebx, 31
 
-.fill_loop:
+    mov dx, [ac97_nabmbar]
+    add dx, AC97_PO_SR
+    in ax, dx
+
+    ; If EOF was already queued, wait for final DMA buffers to drain cleanly
+    cmp byte [ac97_eof_queued], 1
+    jne .chk_underrun
+    test ax, 0x0001                     ; DCH halted -> done!
+    jnz .eof
+    test ax, 0x0002                     ; CELV -> check PICB == 0
+    jz .check_vis
+    mov dx, [ac97_nabmbar]
+    add dx, AC97_PO_PICB
+    in ax, dx
+    test ax, ax
+    jz .eof
+    jmp .check_vis
+
+.chk_underrun:
+    test ax, 0x0001                     ; DCH halted (DMA underrun)
+    jnz .recover_halt
     ; queued = (lvi - civ) & 31
     mov eax, [ac97_lvi]
     sub eax, ebx
     and eax, 31
-    cmp eax, 6
-    jae .check_vis
+    cmp eax, 28                         ; wrapped past LVI just before PO_SR read
+    jae .recover_halt
+    cmp eax, 16
+    jae .pump_bg
+    mov ebp, 16
+    sub ebp, eax
+    mov byte [ac97_need_run], 0
+    mov byte [ac97_filled_any], 0
+    jmp .fill_loop
 
+.recover_halt:
+    ; Clear sticky PO_SR bits & resync LVI so (lvi + 1) & 31 == CIV
+    mov dx, [ac97_nabmbar]
+    add dx, AC97_PO_SR
+    mov ax, 0x001C
+    out dx, ax
+    mov eax, ebx
+    dec eax
+    and eax, 31
+    mov [ac97_lvi], eax
+    mov ebp, 16
+    mov byte [ac97_need_run], 1
+    mov byte [ac97_filled_any], 0
+
+.fill_loop:
     ; Fill next buffer: idx = (lvi + 1) & 31
     mov eax, [ac97_lvi]
     inc eax
     and eax, 31
     mov [ac97_tmp_idx], eax
-    shl eax, 12
+    shl eax, 13                         ; * 8192
     lea edi, [AC97_RING_BASE + eax]
     mov ecx, AC97_BUF_FRAMES
     call media_fill_dma_buf
-    jnc .eof
+    jnc .fill_eof
 
     ; Advance LVI and commit to hardware
     mov eax, [ac97_tmp_idx]
@@ -431,26 +477,52 @@ ac97_poll:
     mov dx, [ac97_nabmbar]
     add dx, AC97_PO_LVI
     out dx, al
+    mov byte [ac97_filled_any], 1
 
-    ; If DMA halted (PO_SR bit 0), clear status bits and restart RUN
+    cmp byte [ac97_need_run], 1
+    jne .fl_next
     mov dx, [ac97_nabmbar]
     add dx, AC97_PO_SR
-    in ax, dx
-    test ax, 0x0001
-    jz .fill_loop
     mov ax, 0x001C
     out dx, ax
     mov dx, [ac97_nabmbar]
     add dx, AC97_PO_CR
     mov al, 0x01
     out dx, al
-    jmp .fill_loop
+    mov byte [ac97_need_run], 0
+.fl_next:
+    dec ebp
+    jnz .fill_loop
+    jmp .pump_bg
+
+.fill_eof:
+    mov byte [ac97_eof_queued], 1
+    cmp byte [ac97_need_run], 1
+    jne .check_vis
+    cmp byte [ac97_filled_any], 0
+    je .eof
+    mov dx, [ac97_nabmbar]
+    add dx, AC97_PO_SR
+    mov ax, 0x001C
+    out dx, ax
+    mov dx, [ac97_nabmbar]
+    add dx, AC97_PO_CR
+    mov al, 0x01
+    out dx, al
+    mov byte [ac97_need_run], 0
+    jmp .check_vis
 
 .eof:
     call ac97_stop_stream
     call media_on_eof
     popad
     ret
+
+.pump_bg:
+    ; Keep ~3 s decoded ahead in circular MP3 PCM ring (max 2 frames/poll)
+    mov eax, 131072
+    mov edx, 2
+    call audio_mp3_pump
 
 .check_vis:
     ; Repaint visualizer ~15 Hz (every 6 PIT ticks) while WIN_MEDIA is open
@@ -472,6 +544,9 @@ ac97_poll:
 ; ----------------------------------------------------------------------------
 ac97_present:       db 0
 ac97_playing:       db 0
+ac97_eof_queued:    db 0
+ac97_need_run:      db 0
+ac97_filled_any:    db 0
 ac97_muted:         db 0
 ac97_has_vra:       db 0
 ac97_vendor:        dw 0

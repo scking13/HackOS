@@ -1861,7 +1861,7 @@ files_smb_open_sel:
 
 smb_aud_len: dd 0
 
-; Downloads selected SMB file -> local HackFS (max 64 KB)
+; Downloads selected SMB file -> local HackFS (up to MEDIA_FILE_MAX)
 files_smb_save_local:
     pushad
     mov eax, [smb_dir_sel]
@@ -1875,15 +1875,20 @@ files_smb_save_local:
     call smb_build_rel_path
     mov esi, SMB_WORK_BUF + SMBW_PATH_REL
     mov edi, MEDIA_FILE_BUF
-    mov ecx, 65536
+    mov ecx, MEDIA_FILE_MAX
     call smb_read_file
     pop esi
-    jnc .done
+    jnc .err
     mov edx, MEDIA_FILE_BUF
     mov ecx, eax
     mov bl, 1
-    call fs_write_file
+    call fs_write_large
+    jnc .err
     mov dword [smb_status_ptr], str_smb_st_got
+    popad
+    ret
+.err:
+    mov dword [smb_status_ptr], str_fm_err
 .done:
     popad
     ret

@@ -5000,16 +5000,23 @@ cmd_smb:
     call smb_build_rel_path
     mov esi, SMB_WORK_BUF + SMBW_PATH_REL
     mov edi, MEDIA_FILE_BUF
-    mov ecx, 65536
+    mov ecx, MEDIA_FILE_MAX
     call smb_read_file
     jnc .io_err
     mov esi, smb_cli_tok
     mov edx, MEDIA_FILE_BUF
     mov ecx, eax
     mov bl, 1
-    call fs_write_file
+    call fs_write_large
+    jnc .fs_err
     mov esi, str_smb_st_got
     mov al, 2
+    call term_print
+    popad
+    ret
+.fs_err:
+    mov esi, str_dl_fserr
+    mov al, 4
     call term_print
     popad
     ret
@@ -5177,9 +5184,31 @@ dl_run:
 .ip_ok:
     mov [http_req_ip], eax
 
-    ; Configure net_http_request (default HTML_BUF_ADDR / HTML_BODY_BUF)
-    mov dword [http_raw_dst], HTML_BUF_ADDR
-    mov dword [http_body_dst], HTML_BODY_BUF
+    ; Route large downloads (wget/curl -o/curl -p) into 16 MB MEDIA_* buffers
+    cmp byte [dl_mode], 1
+    je .use_big_buf
+    cmp byte [dl_mode], 3
+    je .use_big_buf
+    mov dword [dl_raw_buf], HTML_BUF_ADDR
+    mov dword [dl_body_buf], HTML_BODY_BUF
+    mov dword [dl_max_len], 250000
+    jmp .buf_ready
+.use_big_buf:
+    call ac97_stop_stream
+    mov byte [audio_mp3_stream], 0
+    mov byte [audio_mp3_eof], 1
+    mov byte [media_state], MEDIA_STOPPED
+    mov dword [dl_raw_buf], MEDIA_PCM_BUF
+    mov dword [dl_body_buf], MEDIA_FILE_BUF
+    mov dword [dl_max_len], MEDIA_FILE_MAX - 1
+.buf_ready:
+    ; Configure net_http_request
+    mov eax, [dl_raw_buf]
+    mov [http_raw_dst], eax
+    mov eax, [dl_body_buf]
+    mov [http_body_dst], eax
+    mov eax, [dl_max_len]
+    mov [http_max_len], eax
     mov dword [http_req_method], str_http_m_get
     mov dword [http_req_host], md_host_buf
     mov dword [http_req_path], md_path_buf
@@ -5261,17 +5290,10 @@ dl_run:
     test eax, eax
     jz .empty_err
     mov ecx, eax
-    cmp ecx, FS_MAX_SIZE
-    jbe .sv_go
-    mov ecx, FS_MAX_SIZE
-    mov esi, str_dl_trunc
-    mov al, 3
-    call term_print
-.sv_go:
     mov esi, dl_out_name
-    mov edx, HTML_BODY_BUF
+    mov edx, [dl_body_buf]
     mov bl, 1
-    call fs_write_file
+    call fs_write_large
     jnc .fs_err
     mov edi, term_tmp_line
     mov esi, str_dl_saved
@@ -5288,7 +5310,7 @@ dl_run:
 .play_media:
     test eax, eax
     jz .empty_err
-    mov esi, HTML_BODY_BUF
+    mov esi, [dl_body_buf]
     mov ecx, eax
     mov edx, media_url_buf
     call media_open_and_play_mem
@@ -5508,10 +5530,10 @@ dl_derive_name:
     popad
     ret
 
-; Helper: scan HTTP headers in HTML_BUF_ADDR[0..http_hdr_off) for Location:
+; Helper: scan HTTP headers in [dl_raw_buf][0..http_hdr_off) for Location:
 dl_extract_location:
     pushad
-    mov esi, HTML_BUF_ADDR
+    mov esi, [dl_raw_buf]
     mov ebp, esi
     add ebp, [http_hdr_off]
 .ln:
@@ -5671,6 +5693,9 @@ dl_print_preview:
 
 dl_arg_ptr:      dd 0
 dl_hops:         dd 0
+dl_raw_buf:      dd HTML_BUF_ADDR
+dl_body_buf:     dd HTML_BODY_BUF
+dl_max_len:      dd 250000
 dl_mode:         db 0
 dl_out_name:     times 36 db 0
 str_c_wget:      db "wget", 0
@@ -5691,7 +5716,7 @@ str_dl_badurl:   db "ERR: Use http:// or https:// URL.", 0
 str_dl_dnserr:   db "ERR: DNS lookup failed.", 0
 str_dl_neterr:   db "ERR: HTTP/TLS request failed.", 0
 str_dl_empty:    db "ERR: Empty response body.", 0
-str_dl_fserr:    db "ERR: HackFS write failed (disk/64KB).", 0
+str_dl_fserr:    db "ERR: HackFS write failed (unmounted/full).", 0
 str_dl_more:     db "... (use -o <file> or -b to view all)", 0
 str_dl_defname:  db "download.bin", 0
 str_hdr_loc_ci:  db "location:", 0

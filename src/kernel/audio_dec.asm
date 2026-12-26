@@ -8,7 +8,7 @@
 ;   4. ProTracker MOD ("M.K." / "4CHN" / "FLT4", 4-channel chiptune tracker)
 ;   5. MP3 (MPEG-1 Layer III, via src/kernel/mp3.asm)
 ;
-; Output buffer: MEDIA_PCM_BUF (0x01540000, up to 2 MB of 16-bit stereo PCM)
+; Output buffer: MEDIA_PCM_BUF (0x02800000, 16 MB circular stereo PCM ring)
 ; ============================================================================
 
 CODEC_NONE      equ 0
@@ -180,9 +180,43 @@ audio_probe_mem:
     stc
     ret
 
-; Internal: decode raw MP3 stream ESI (len ECX) into MEDIA_PCM_BUF
+; Internal: write ECX stereo frames from MP3_PCM_OUT into circular MEDIA_PCM_BUF
+audio_mp3_write_ring:
+    pushad
+    test ecx, ecx
+    jz .done
+    mov ebx, ecx                        ; total frames to write
+    mov eax, [audio_pcm_wr_frame]
+    and eax, MEDIA_PCM_MASK             ; ridx in 0..MEDIA_PCM_FRAMES-1
+    mov edx, MEDIA_PCM_FRAMES
+    sub edx, eax                        ; space until ring wrap
+    cmp edx, ebx
+    jbe .w1
+    mov edx, ebx                        ; first = min(ECX, FRAMES - ridx)
+.w1:
+    mov esi, MP3_PCM_OUT
+    lea edi, [MEDIA_PCM_BUF + eax*4]
+    mov ecx, edx
+    rep movsd
+    mov ecx, ebx
+    sub ecx, edx                        ; rem = total - first
+    jz .adv
+    mov edi, MEDIA_PCM_BUF
+    rep movsd
+.adv:
+    add [audio_pcm_wr_frame], ebx
+    mov eax, [audio_pcm_wr_frame]
+    mov [audio_total_frames], eax
+.done:
+    popad
+    ret
+
+; Internal: decode raw MP3 stream ESI (len ECX) into circular MEDIA_PCM_BUF
+;   Pre-decodes up to 160 frames (~4.1 s); shorter clips finish linearly!
 audio_decode_mp3_buf:
     pushad
+    mov [aud_mp3_ptr], esi
+    mov [aud_mp3_len], ecx
     call mp3_open
     jnc .fail
     mov dword [audio_codec], CODEC_MP3
@@ -190,35 +224,89 @@ audio_decode_mp3_buf:
     mov [audio_src_rate], eax
     mov eax, [mp3_channels]
     mov [audio_src_ch], eax
-    mov edi, MEDIA_PCM_BUF
-    xor ebp, ebp
+    mov dword [audio_pcm_wr_frame], 0
+    mov dword [audio_total_frames], 0
+    mov byte [audio_mp3_eof], 0
+    mov byte [audio_mp3_stream], 1
+    mov ebp, 160                        ; pre-decode up to 160 frames (~4.1 s)
 .fl:
-    mov edx, [mp3_frame_samples]
-    mov eax, MEDIA_PCM_MAX / 4
-    sub eax, edx
-    cmp ebp, eax
-    jae .done
-    call mp3_decode_frame
-    jnc .done
-    push esi
-    push ecx
-    mov esi, MP3_PCM_OUT
-    mov ecx, [mp3_frame_samples]
-    rep movsd
-    pop ecx
-    pop esi
-    add ebp, [mp3_frame_samples]
-    jmp .fl
-.done:
     test ebp, ebp
-    jz .fail
-    mov [audio_total_frames], ebp
+    jz .done
+    call mp3_decode_frame
+    jnc .hit_eof
+    mov ecx, [mp3_frame_samples]
+    call audio_mp3_write_ring
+    dec ebp
+    jmp .fl
+.hit_eof:
+    mov byte [audio_mp3_eof], 1
+    mov byte [audio_mp3_stream], 0
+.done:
+    cmp dword [audio_pcm_wr_frame], 0
+    je .fail
     popad
     stc
     ret
 .fail:
+    mov byte [audio_mp3_stream], 0
+    mov byte [audio_mp3_eof], 1
     popad
     clc
+    ret
+
+; audio_mp3_pump: decode ahead on-demand into circular MEDIA_PCM_BUF
+;   Input: EAX = min_ahead_frames, EDX = max_mp3_frames (0 = unlimited)
+audio_mp3_pump:
+    pushad
+    cmp byte [audio_mp3_stream], 1
+    jne .done
+    cmp byte [audio_mp3_eof], 1
+    je .done
+    mov ebx, eax                        ; min_ahead
+    mov ebp, edx                        ; max_mp3_frames
+.pl:
+    mov eax, [audio_pcm_wr_frame]
+    sub eax, [audio_play_frame]
+    cmp eax, ebx
+    jae .done
+    cmp eax, MEDIA_PCM_FRAMES - 4096
+    jae .done
+    call mp3_decode_frame
+    jnc .eof
+    mov ecx, [mp3_frame_samples]
+    call audio_mp3_write_ring
+    test ebp, ebp
+    jz .pl
+    dec ebp
+    jnz .pl
+    jmp .done
+.eof:
+    mov byte [audio_mp3_eof], 1
+.done:
+    popad
+    ret
+
+; audio_rewind: resets playback position (re-opens streaming MP3 if needed)
+audio_rewind:
+    pushad
+    cmp dword [audio_codec], CODEC_MP3
+    jne .rst
+    cmp byte [audio_mp3_stream], 1
+    je .reopen
+    cmp dword [audio_pcm_wr_frame], MEDIA_PCM_FRAMES
+    jbe .rst
+.reopen:
+    mov esi, [aud_mp3_ptr]
+    mov ecx, [aud_mp3_len]
+    test esi, esi
+    jz .rst
+    test ecx, ecx
+    jz .rst
+    call audio_decode_mp3_buf
+.rst:
+    mov dword [audio_play_frame], 0
+    mov dword [audio_resamp_frac], 0
+    popad
     ret
 
 ; ----------------------------------------------------------------------------
@@ -235,6 +323,9 @@ audio_open_mem:
     mov dword [audio_src_ch], 2
     mov dword [audio_total_frames], 0
     mov dword [audio_play_frame], 0
+    mov dword [audio_pcm_wr_frame], 0
+    mov byte [audio_mp3_stream], 0
+    mov byte [audio_mp3_eof], 1
     mov dword [audio_resamp_frac], 0
     mov dword [audio_resamp_step], 0x00010000
     mov byte [audio_loop], 0
@@ -333,6 +424,14 @@ audio_open_mem:
 ; ----------------------------------------------------------------------------
 media_fill_dma_buf:
     pushad
+    cmp byte [audio_mp3_stream], 1
+    jne .no_pump
+    cmp byte [audio_mp3_eof], 0
+    jne .no_pump
+    mov eax, 8192
+    mov edx, 8
+    call audio_mp3_pump
+.no_pump:
     mov eax, [audio_total_frames]
     test eax, eax
     jz .eof
@@ -342,8 +441,8 @@ media_fill_dma_buf:
     jb .copy
     cmp byte [audio_loop], 1
     jne .eof
-    xor ebx, ebx
-    mov [audio_play_frame], ebx
+    call audio_rewind
+    mov ebx, [audio_play_frame]
     mov dword [audio_resamp_frac], 0
 
 .copy:
@@ -366,11 +465,26 @@ media_fill_dma_buf:
     jbe .cnt_ok
     mov edx, ecx
 .cnt_ok:
-    lea esi, [MEDIA_PCM_BUF + ebx*4]
     push edi
     push edx
+    mov eax, ebx
+    and eax, MEDIA_PCM_MASK             ; ridx in 0..MEDIA_PCM_FRAMES-1
+    mov ecx, MEDIA_PCM_FRAMES
+    sub ecx, eax                        ; frames before ring wrap
+    cmp ecx, edx
+    jbe .cp_split
     mov ecx, edx
+.cp_split:
+    lea esi, [MEDIA_PCM_BUF + eax*4]
+    push ecx
     rep movsd
+    pop eax                             ; first chunk copied
+    mov ecx, edx
+    sub ecx, eax                        ; remaining after wrap
+    jz .cp_done
+    mov esi, MEDIA_PCM_BUF
+    rep movsd
+.cp_done:
     pop edx
     pop edi
     add [audio_play_frame], edx
@@ -388,8 +502,8 @@ media_fill_dma_buf:
     jb .rs_ok
     cmp byte [audio_loop], 1
     jne .rs_done
-    xor ebx, ebx
-    mov [audio_play_frame], ebx
+    call audio_rewind
+    mov ebx, [audio_play_frame]
     mov dword [audio_resamp_frac], 0
 .rs_ok:
     lea edx, [ebx + 1]
@@ -397,6 +511,8 @@ media_fill_dma_buf:
     jb .rs_n1
     mov edx, ebx
 .rs_n1:
+    and ebx, MEDIA_PCM_MASK
+    and edx, MEDIA_PCM_MASK
     push esi
     ; Left channel: s0 + (((s1 - s0) * frac) >> 16)
     movsx eax, word [MEDIA_PCM_BUF + ebx*4 + 0]
@@ -2131,6 +2247,9 @@ audio_selftest:
     ; Reset playback cleanly after self-test
     mov dword [audio_total_frames], 0
     mov dword [audio_play_frame], 0
+    mov dword [audio_pcm_wr_frame], 0
+    mov byte [audio_mp3_stream], 0
+    mov byte [audio_mp3_eof], 1
     mov dword [audio_codec], CODEC_NONE
     mov byte [audio_loop], 0
     popad
@@ -2182,6 +2301,11 @@ audio_src_rate:      dd 48000
 audio_src_ch:        dd 2
 audio_total_frames:  dd 0
 audio_play_frame:    dd 0
+audio_pcm_wr_frame:  dd 0
+audio_mp3_stream:    db 0
+audio_mp3_eof:       db 1
+aud_mp3_ptr:         dd 0
+aud_mp3_len:         dd 0
 audio_loop:          db 0
 audio_selftest_mask: db 0
 audio_forced_codec:  dd 0

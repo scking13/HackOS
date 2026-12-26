@@ -1,4 +1,4 @@
-# Booting & Installing HackOS 95 (v0.15.0 — Full ISO/IEC 11172-3 MP3 Decoder + Smart Codec & wget/curl) on an IBM ThinkPad X41 Tablet
+# Booting & Installing HackOS 95 (v0.15.1 — Live MP3 Ring Streaming, AC'97 Underrun Recovery & 16 MB Large-File Transfers) on an IBM ThinkPad X41 Tablet
 
 HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% standalone on the **IBM ThinkPad X41 Tablet**:
 - Dual-theme **Cyber 3.11 / Classic 3.11** desktop (9 apps + featured Gemini AI bar in Program Manager)
@@ -14,7 +14,29 @@ HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% stan
 
 ---
 
-## 1. What's New in v0.15.0 (Full ISO/IEC 11172-3 + MPEG-2/2.5 Layer III MP3 Decoder)
+## 1. What's New in v0.15.1 (Live MP3 Ring Streaming, AC'97 Underrun Fix & 16 MB Transfers)
+
+- **AC'97 DMA Underrun Recovery & 683 ms Cushion (`src/kernel/ac97.asm`):**
+  - Fixed the ICH6 `PO_SR.DCH` underrun deadlock where a halted DMA ring caused `(lvi - civ) & 31` to read `31` and stop refilling forever; added automatic `PO_SR` clear, `LVI` resync, and DMA restart.
+  - Added end-of-track draining (`ac97_eof_queued` / `CELV` / `PICB == 0`) so the final queued DMA buffers play out cleanly without clipping.
+  - Upgraded DMA buffers from `32×4 KB` to **`32×8 KB`** (`2048` frames/buffer) and pre-fill/refill depth from `4`/`6` to **`16` buffers (`683 ms` at 48 kHz / `743 ms` at 44.1 kHz)**.
+- **Hybrid Live MP3 Ring Streaming (`src/kernel/audio_dec.asm`, `src/kernel/app_media.asm`, `src/kernel/bootinfo.inc`):**
+  - Expanded **`MEDIA_FILE_BUF` (`0x01800000`) to `16 MB`** and moved **`MEDIA_PCM_BUF` (`0x02800000`) to a `16 MB` power-of-2 circular ring** (`4,194,304` frames, mask `0x003FFFFF`).
+  - Pre-decodes the first `160` frames (~4.1 s) for instant start (short clips finish linearly), then decodes ahead live inside `ac97_poll` (`audio_mp3_pump`, max `2` frames/poll keeping ~3 s ahead) with zero UI freeze and unlimited song duration.
+  - Added `audio_rewind` for clean replay/stop and byte-offset progress tracking for streaming MP3s.
+- **16 MB HTTP/HTTPS Downloads & Idle Timeout (`src/kernel/net.asm`, `src/kernel/app_term.asm`, `src/kernel/app_media.asm`):**
+  - Added `http_max_len` (default `250,000` B for Browser/Gemini/Calendar; `MEDIA_FILE_MAX - 1` for `wget`, `curl -o`, `curl -p`, and Media Player `Stream`) using non-overlapping `MEDIA_PCM_BUF` (raw) and `MEDIA_FILE_BUF` (body).
+  - Converted `net_http_request`'s total deadline into an **idle timeout** that resets whenever new bytes arrive, and unified `media_stream_url` to support `:port`, literal IPv4, and 4-hop `3xx` redirects.
+- **Dynamic TCP Window & Wi-Fi-Friendly SMB2 (`src/kernel/net.asm`, `src/kernel/smb2.asm`):**
+  - Replaced the static `32 KB` TCP receive window with a dynamic window clamped to **`16 KB`** (max ~11 frames in flight so gigabit LAN servers don't overflow the 2915ABG RX ring).
+  - Rewrote `tcp_recv_exact` to progressively drain `TCP_RX_BUF` into the caller buffer and reset its idle deadline on every progress chunk.
+  - Lowered `SMB_READ_CHUNK` from `32 KB` to **`16 KB`** and fixed `>4 GB` `smb_cur_eof_hi` clamping in `smb_read_file`.
+- **Multi-MB Streaming HackFS Writes (`src/kernel/fs.asm`, `src/kernel/app_term.asm`, `src/kernel/app_files.asm`):**
+  - Added **`fs_write_large`** (streaming direct `64`-sector / `32 KB` ATA PIO writes up to `16 MB`, partial tail via `FS_IO_BUF`, metadata committed only after writes succeed) and wired `wget`, `curl -o`, `smb get`, and File Manager `[->FS]` to it.
+- **Verified in QEMU:** `longtrack.mp3` (`460,695` B) HTTP & SMB2 exact SHA-256 + live PCM past frame 160 + advancing AC'97 DMA ring; `big512k.bin` (`524,288` B) `wget` & `smb get` HackFS bit-for-bit SHA-256 match; ISO `l3-compl.bit` **`corr = +0.999945`, `SNR = 39.57 dB`**.
+- `kernel.bin` = **`310,345 / 311,296` B** (`951` B free on disk; `mbr.asm` untouched!).
+
+## 2. Previous Milestone: v0.15.0 (Full ISO/IEC 11172-3 + MPEG-2/2.5 Layer III MP3 Decoder)
 
 - **Why real MP3s failed before:** The old `mp3.asm` was a compact stub that only parsed Huffman table 1 (ignoring tables 2–31, `linbits`, and `count1`), skipped `scfsi`/scalefactor application, ignored `MP3_POW43_TAB`, lacked short/start/stop/mixed blocks + reordering + alias reduction, used a generic Hann window instead of the ISO 512-tap synthesis window, and left mono right channels silent.
 - **Full ISO-Compliant Pure-Assembly MP3 Decoder (`src/kernel/mp3.asm`, `src/kernel/mp3_tables.inc`):**

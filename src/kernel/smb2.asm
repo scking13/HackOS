@@ -15,7 +15,7 @@
 
 SMB_MAX_DIR_ENTS    equ 256
 SMB_DIR_ENT_SZ      equ 128             ; +0:name[96], +96:sz_lo, +100:sz_hi, +104:attrs, +108:is_dir
-SMB_READ_CHUNK      equ 32768
+SMB_READ_CHUNK      equ 16384
 SMB_MAX_HOSTS       equ 32
 SMB_HOST_ENT_SZ     equ 64              ; +0:ip, +4:name[32], +36:ip_str[16], +52:flags, +54:port
 SMB_MAX_SHARES      equ 64
@@ -2982,9 +2982,12 @@ smb_read_file:
     jnc .fail
 
     ; target = min(EndOfFile, max_bytes)
+    cmp dword [smb_cur_eof_hi], 0
+    jne .tg_max
     mov eax, [smb_cur_eof_lo]
     cmp eax, [smb_rd_max]
     jbe .tg_ok
+.tg_max:
     mov eax, [smb_rd_max]
 .tg_ok:
     mov [smb_rd_target], eax
