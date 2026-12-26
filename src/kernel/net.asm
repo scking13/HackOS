@@ -7,9 +7,14 @@
 
 net_init:
     mov byte [net_gw_mac_valid], 0
+    mov byte [net_lan_arp_valid], 0
     mov word [tcp_ephem_port], 49152
+    mov word [ip_id_seq], 0x0100
+    mov word [dns_txid], 0x4831
+    mov word [dns_sport], 53100
     mov byte [dhcp_ok], 0
     mov byte [dhcp_stage], 0
+    call net_dns_cache_flush
     cmp byte [nic_present], 1
     je .qemu_defaults
     ; Honest zeroed IP on real hardware until DHCP succeeds
@@ -479,12 +484,24 @@ net_arp_resolve:
 .use_target:
     mov [arp_query_ip], eax
 
-    ; Check simple cached gateway MAC
+    ; Check simple cached gateway MAC or 1-slot LAN ARP cache
     cmp eax, [net_gw_ip]
-    jne .send_arp
+    jne .chk_lan_cache
     cmp byte [net_gw_mac_valid], 1
     jne .send_arp
     mov esi, net_gw_mac
+    mov edi, net_dst_mac
+    mov ecx, 6
+    rep movsb
+    popad
+    stc
+    ret
+.chk_lan_cache:
+    cmp byte [net_lan_arp_valid], 1
+    jne .send_arp
+    cmp eax, [net_lan_arp_ip]
+    jne .send_arp
+    mov esi, net_lan_arp_mac
     mov edi, net_dst_mac
     mov ecx, 6
     rep movsb
@@ -556,12 +573,20 @@ net_arp_resolve:
     mov ecx, 6
     rep movsb
     cmp eax, [net_gw_ip]
-    jne .ok
+    jne .save_lan
     mov esi, net_dst_mac
     mov edi, net_gw_mac
     mov ecx, 6
     rep movsb
     mov byte [net_gw_mac_valid], 1
+    jmp .ok
+.save_lan:
+    mov [net_lan_arp_ip], eax
+    mov esi, net_dst_mac
+    mov edi, net_lan_arp_mac
+    mov ecx, 6
+    rep movsb
+    mov byte [net_lan_arp_valid], 1
 .ok:
     popad
     stc
@@ -774,7 +799,10 @@ tcp_send_pkt:
     mov byte [edi + 1], 0x00
     call htons
     mov [edi + 2], ax
-    mov word [edi + 4], 0x0200
+    inc word [ip_id_seq]
+    mov ax, [ip_id_seq]
+    call htons
+    mov [edi + 4], ax
     mov word [edi + 6], 0x0000
     mov byte [edi + 8], 64
     mov byte [edi + 9], 6               ; TCP
@@ -1394,6 +1422,9 @@ net_http_request:
     mov byte [http_status_str], 0
     mov dword [http_status_code], 0
     mov dword [http_is_chunked], 0
+    mov byte [http_hdr_done], 0
+    mov dword [http_hdr_off], 0
+    mov dword [http_clen], -1
 
     cmp dword [http_req_timeout], 0
     jne .to_ok
@@ -1512,6 +1543,124 @@ net_http_request:
     jz .close_conn
     add [html_raw_len], eax
 .chk_dl:
+    ; NUL-terminate current buffer for safe header scanning & fast-close check
+    mov eax, [http_raw_dst]
+    mov ecx, [html_raw_len]
+    mov byte [eax + ecx], 0
+    cmp byte [http_hdr_done], 1
+    je .chk_body_done
+
+    ; Scan for end of HTTP headers (\r\n\r\n or \n\n)
+    mov esi, eax
+.hf_l:
+    cmp byte [esi], 0
+    je .chk_tick
+    cmp dword [esi], 0x0A0D0A0D
+    jne .hf_ll
+    add esi, 4
+    jmp .hf_got
+.hf_ll:
+    cmp word [esi], 0x0A0A
+    jne .hf_nx
+    add esi, 2
+    jmp .hf_got
+.hf_nx:
+    inc esi
+    jmp .hf_l
+.hf_got:
+    mov byte [http_hdr_done], 1
+    mov edx, esi
+    sub edx, [http_raw_dst]
+    mov [http_hdr_off], edx
+    ; Scan header slice for Transfer-Encoding: chunked and Content-Length:
+    mov esi, [http_raw_dst]
+    push ebp
+    mov ebp, [http_raw_dst]
+    add ebp, edx                        ; end of headers
+.hh_l:
+    cmp esi, ebp
+    jae .hh_done
+    mov edi, str_hdr_te_chunk
+    call net_prefix_ci
+    jnc .hh_cl
+    mov dword [http_is_chunked], 1
+    jmp .hh_skip_ln
+.hh_cl:
+    mov edi, str_hdr_clen_ci
+    call net_prefix_ci
+    jnc .hh_skip_ln
+    add esi, 15
+.hh_sp:
+    cmp esi, ebp
+    jae .hh_done
+    cmp byte [esi], ' '
+    je .hh_spn
+    cmp byte [esi], 9
+    jne .hh_num
+.hh_spn:
+    inc esi
+    jmp .hh_sp
+.hh_num:
+    xor eax, eax
+    xor ebx, ebx
+.hh_dig:
+    cmp esi, ebp
+    jae .hh_nd
+    mov cl, [esi]
+    cmp cl, '0'
+    jb .hh_nd
+    cmp cl, '9'
+    ja .hh_nd
+    imul eax, 10
+    sub cl, '0'
+    movzx ecx, cl
+    add eax, ecx
+    inc ebx
+    inc esi
+    jmp .hh_dig
+.hh_nd:
+    test ebx, ebx
+    jz .hh_skip_ln
+    mov [http_clen], eax
+.hh_skip_ln:
+    cmp esi, ebp
+    jae .hh_done
+    cmp byte [esi], 10
+    je .hh_nl
+    inc esi
+    jmp .hh_skip_ln
+.hh_nl:
+    inc esi
+    jmp .hh_l
+.hh_done:
+    pop ebp
+
+.chk_body_done:
+    mov eax, [html_raw_len]
+    sub eax, [http_hdr_off]             ; current body len received
+    cmp dword [http_is_chunked], 1
+    jne .chk_clen_done
+    ; Fast-close chunked response once terminating 0\r\n\r\n arrives
+    cmp eax, 5
+    jb .chk_tick
+    mov esi, [http_raw_dst]
+    add esi, [html_raw_len]
+    cmp dword [esi - 4], 0x0A0D0A0D     ; "\r\n\r\n"
+    jne .chk_tick
+    cmp byte [esi - 5], '0'
+    jne .chk_tick
+    cmp eax, 5
+    je .close_conn
+    cmp byte [esi - 6], 10              ; "\n0\r\n\r\n"
+    je .close_conn
+    jmp .chk_tick
+.chk_clen_done:
+    mov ecx, [http_clen]
+    test ecx, ecx
+    js .chk_tick
+    cmp eax, ecx
+    jae .close_conn
+.chk_tick:
     cmp [pit_ticks], ebp
     jae .close_conn
     jmp .rl
@@ -1520,9 +1669,12 @@ net_http_request:
     cmp byte [http_req_use_tls], 1
     jne .cl_p
     call tls_close
-    jmp .parse_resp
+    jmp .cl_drain
 .cl_p:
     call tcp_close
+.cl_drain:
+    call net_poll_idle                  ; soak immediate FIN/ACK frames
+    jmp .parse_resp
 
 .parse_resp:
     mov ecx, [html_raw_len]
@@ -1786,7 +1938,10 @@ udp_send:
     mov byte [edi + 1], 0x00
     call htons
     mov [edi + 2], ax
-    mov word [edi + 4], 0x0300
+    inc word [ip_id_seq]
+    mov ax, [ip_id_seq]
+    call htons
+    mov [edi + 4], ax
     mov word [edi + 6], 0x0000
     mov byte [edi + 8], 64
     mov byte [edi + 9], 17              ; UDP
@@ -2167,6 +2322,7 @@ net_dhcp_acquire:
     mov byte [dhcp_ok], 1
     mov byte [dhcp_stage], 3
     mov byte [net_gw_mac_valid], 0
+    mov byte [net_lan_arp_valid], 0
     ; Pre-seed gateway MAC if DHCP server IS the gateway!
     mov eax, [net_gw_ip]
     test eax, eax
@@ -2205,9 +2361,216 @@ net_dhcp_acquire:
     ret
 
 ; ----------------------------------------------------------------------------
-; net_dns_resolve: UDP DNS Type-A resolver (handles 0xC0 compression + 8.8.8.8 fallback)
+; DNS Cache (16 entries, 5-minute TTL)
+; Entry layout (DNS_CACHE_SZ = 80 bytes):
+;   +0: valid (1B)   +4: ip (4B BE)   +8: tick (4B)   +12: host (68B NUL-term)
+; ----------------------------------------------------------------------------
+DNS_CACHE_MAX       equ 16
+DNS_CACHE_SZ        equ 80
+DNS_TTL_TICKS       equ 30000           ; ~5 minutes @ 100 Hz
+
+net_dns_cache_flush:
+    pushad
+    mov edi, dns_cache
+    xor eax, eax
+    mov ecx, (DNS_CACHE_MAX * DNS_CACHE_SZ) / 4
+    rep stosd
+    mov dword [dns_cache_next], 0
+    popad
+    ret
+
+; net_dns_cache_lookup: ESI=hostname (NUL-term) -> EAX=IPv4(BE), CF=1 on hit
+net_dns_cache_lookup:
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+    xor ecx, ecx
+.l:
+    cmp ecx, DNS_CACHE_MAX
+    jae .miss
+    imul edi, ecx, DNS_CACHE_SZ
+    add edi, dns_cache
+    cmp byte [edi + 0], 1
+    jne .nx
+    ; Check TTL expiration
+    mov eax, [pit_ticks]
+    sub eax, [edi + 8]
+    cmp eax, DNS_TTL_TICKS
+    jae .expire
+    ; Exact case-insensitive host match
+    push esi
+    push edi
+    add edi, 12
+    call dns_host_eq_ci
+    pop edi
+    pop esi
+    jc .hit
+.nx:
+    inc ecx
+    jmp .l
+.expire:
+    mov byte [edi + 0], 0
+    jmp .nx
+.hit:
+    mov eax, [edi + 4]
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    stc
+    ret
+.miss:
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    clc
+    ret
+
+; net_dns_cache_store: ESI=hostname (NUL-term), EAX=IPv4(BE)
+net_dns_cache_store:
+    pushad
+    mov [dns_tmp_ip], eax
+    mov [dns_tmp_host], esi
+    cmp byte [esi], 0
+    je .done
+
+    ; Update existing entry if present
+    xor ecx, ecx
+.find:
+    cmp ecx, DNS_CACHE_MAX
+    jae .alloc_new
+    imul edi, ecx, DNS_CACHE_SZ
+    add edi, dns_cache
+    cmp byte [edi + 0], 1
+    jne .fnx
+    push esi
+    push edi
+    add edi, 12
+    call dns_host_eq_ci
+    pop edi
+    pop esi
+    jc .write
+.fnx:
+    inc ecx
+    jmp .find
+
+.alloc_new:
+    mov ecx, [dns_cache_next]
+    imul edi, ecx, DNS_CACHE_SZ
+    add edi, dns_cache
+    inc ecx
+    cmp ecx, DNS_CACHE_MAX
+    jb .an_ok
+    xor ecx, ecx
+.an_ok:
+    mov [dns_cache_next], ecx
+
+.write:
+    mov byte [edi + 0], 1
+    mov eax, [dns_tmp_ip]
+    mov [edi + 4], eax
+    mov eax, [pit_ticks]
+    mov [edi + 8], eax
+    add edi, 12
+    mov esi, [dns_tmp_host]
+    mov ecx, 66
+.cp:
+    lodsb
+    test al, al
+    jz .cpd
+    cmp al, '/'
+    je .cpd
+    cmp al, ':'
+    je .cpd
+    cmp al, '?'
+    je .cpd
+    cmp al, '#'
+    je .cpd
+    cmp al, ' '
+    je .cpd
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .cp
+.cpd:
+    mov byte [edi], 0
+.done:
+    popad
+    ret
+
+; Exact case-insensitive match: ESI (stops at NUL/space/:/?/#/slash) vs EDI (NUL-term)
+dns_host_eq_ci:
+    push eax
+    push ebx
+    push esi
+    push edi
+.l:
+    mov al, [esi]
+    mov bl, [edi]
+    cmp al, 'A'
+    jb .a_ok
+    cmp al, 'Z'
+    ja .a_ok
+    add al, 32
+.a_ok:
+    cmp bl, 'A'
+    jb .b_ok
+    cmp bl, 'Z'
+    ja .b_ok
+    add bl, 32
+.b_ok:
+    test bl, bl
+    jz .end_b
+    cmp al, bl
+    jne .no
+    inc esi
+    inc edi
+    jmp .l
+.end_b:
+    test al, al
+    jz .yes
+    cmp al, ' '
+    je .yes
+    cmp al, ':'
+    je .yes
+    cmp al, '/'
+    je .yes
+    cmp al, '?'
+    je .yes
+    cmp al, '#'
+    je .yes
+.no:
+    pop edi
+    pop esi
+    pop ebx
+    pop eax
+    clc
+    ret
+.yes:
+    pop edi
+    pop esi
+    pop ebx
+    pop eax
+    stc
+    ret
+
+; ----------------------------------------------------------------------------
+; net_dns_resolve: Bulletproof UDP DNS Type-A resolver
+;   - 16-entry cache with 5-minute TTL
+;   - Fresh TXID + rotating ephemeral UDP source port per query
+;   - Strict IP dst / UDP dst_port / DNS ID / QR==1 / RCODE==0 validation
+;   - 3 UDP retries per server (700ms each) + fallback primary -> 8.8.8.8 -> 1.1.1.1
+;   - ALWAYS restores [net_dns_ip] to original primary server
+;   - Full bounds checks on QNAME and Answer RR walking
 ; Input:  ESI = hostname (NUL-terminated)
 ; Output: EAX = IPv4 (network order), CF=1 on success
+;         On failure: CF=0, [dns_last_err] = 1(no link), 2(no IP), 3(ARP), 4(timeout),
+;                     5(RCODE/no A), 6(empty host)
 ; ----------------------------------------------------------------------------
 net_dns_resolve:
     push ebx
@@ -2217,31 +2580,57 @@ net_dns_resolve:
     push edi
     push ebp
 
+    mov byte [dns_last_err], 0
+    mov byte [dns_last_rcode], 0
+    mov byte [dns_last_cached], 0
+
     call net_has_link
-    jnc .dns_fail
+    jnc .err_nolink
     cmp dword [net_my_ip], 0
-    je .dns_fail
+    je .err_noip
+    cmp byte [esi], 0
+    je .err_empty
+
+    ; Check 16-entry cache first!
+    call net_dns_cache_lookup
+    jc .cache_hit
+
     cmp dword [net_dns_ip], 0
     jne .dns_save
-    mov dword [net_dns_ip], 0x08080808  ; 8.8.8.8
+    mov dword [net_dns_ip], 0x08080808  ; default 8.8.8.8
 .dns_save:
     mov [dns_saved_host], esi
     mov eax, [net_dns_ip]
     mov [dns_saved_srv], eax
-    call .dns_try_once
+
+    ; 1. Try primary DNS server
+    call .dns_try_server
     jc .dns_ret_ok
-    ; Fallback to 8.8.8.8 if primary DNS differed
+
+    ; 2. Fallback to 8.8.8.8 (if different)
     cmp dword [dns_saved_srv], 0x08080808
-    je .dns_fail
+    je .try_cf
     mov dword [net_dns_ip], 0x08080808
     mov esi, [dns_saved_host]
-    call .dns_try_once
+    call .dns_try_server
     jc .dns_ret_ok
+
+.try_cf:
+    ; 3. Fallback to 1.1.1.1 (if different)
+    cmp dword [dns_saved_srv], 0x01010101
+    je .dns_restore_fail
+    mov dword [net_dns_ip], 0x01010101
+    mov esi, [dns_saved_host]
+    call .dns_try_server
+    jc .dns_ret_ok
+
+.dns_restore_fail:
     mov eax, [dns_saved_srv]
     mov [net_dns_ip], eax
     jmp .dns_fail
 
-.dns_ret_ok:
+.cache_hit:
+    mov byte [dns_last_cached], 1
     pop ebp
     pop edi
     pop esi
@@ -2251,24 +2640,68 @@ net_dns_resolve:
     stc
     ret
 
-.dns_try_once:
-    ; Resolve DNS server MAC (or gateway)
+.dns_ret_ok:
+    ; Store resolved IP in cache and ALWAYS restore primary net_dns_ip!
+    push eax
+    mov esi, [dns_saved_host]
+    call net_dns_cache_store
+    mov eax, [dns_saved_srv]
+    mov [net_dns_ip], eax
+    pop eax
+    pop ebp
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    stc
+    ret
+
+.dns_try_server:
     mov eax, [net_dns_ip]
+    mov [dns_last_srv], eax
+
+    ; Resolve DNS server MAC (or gateway)
     call net_arp_resolve
-    jnc .dto_fail
+    jc .arp_ok
+    mov byte [dns_last_err], 3
+    clc
+    ret
+.arp_ok:
+    ; Drain any stale RX packets before transmitting query
+    call net_flush_rx
+
+    ; Generate unique TXID and rotating ephemeral UDP src port (53000..60000)
+    inc word [dns_txid]
+    mov ax, [dns_txid]
+    xor ax, [pit_ticks]
+    test ax, ax
+    jnz .tx_nz
+    mov ax, 0x4831
+.tx_nz:
+    mov [dns_txid], ax
+    inc word [dns_sport]
+    cmp word [dns_sport], 60000
+    jb .sp_ok
+    mov word [dns_sport], 53000
+.sp_ok:
 
     ; Build DNS query in dns_buf
     mov edi, dns_buf
     xor eax, eax
     mov ecx, 64
     rep stosd
-    mov word [dns_buf + 0], 0x3412      ; ID
+    mov ax, [dns_txid]
+    mov [dns_buf + 0], ax               ; Unique TXID
     mov word [dns_buf + 2], 0x0001      ; Flags: RD=1 (BE)
     mov word [dns_buf + 4], 0x0100      ; QDCOUNT = 1 (BE)
 
-    ; Encode QNAME labels (stops at NUL, '/', ':', space)
+    ; Encode QNAME labels (stops at NUL, '/', ':', '?', '#', space; cap 63/label, 220 total)
     mov edi, dns_buf + 12
+    mov ebp, dns_buf + 12 + 220
 .lbl:
+    cmp edi, ebp
+    jae .qname_done
     push edi
     inc edi
     xor ecx, ecx
@@ -2282,8 +2715,16 @@ net_dns_resolve:
     je .lbl_end
     cmp al, ':'
     je .lbl_end
+    cmp al, '?'
+    je .lbl_end
+    cmp al, '#'
+    je .lbl_end
     cmp al, ' '
     je .lbl_end
+    cmp ecx, 63
+    jae .lbl_end
+    cmp edi, ebp
+    jae .lbl_end
     mov [edi], al
     inc edi
     inc esi
@@ -2292,11 +2733,15 @@ net_dns_resolve:
 .lbl_end:
     pop edx
     mov [edx], cl
+    test ecx, ecx
+    jz .qname_zero
     mov al, [esi]
     cmp al, '.'
     jne .qname_done
     inc esi
     jmp .lbl
+.qname_zero:
+    mov edi, edx
 .qname_done:
     mov byte [edi], 0
     inc edi
@@ -2304,18 +2749,22 @@ net_dns_resolve:
     mov word [edi + 2], 0x0100          ; QCLASS = IN (1 BE)
     add edi, 4
     sub edi, dns_buf
-    mov ecx, edi                        ; DNS query len
+    mov [dns_q_len], edi                ; save query len for retries
 
+    ; 3 UDP retry attempts (700ms timeout per attempt)
+    mov byte [dns_try_cnt], 0
+    mov byte [dns_last_err], 4          ; default timeout
+.retry_loop:
     mov eax, [net_dns_ip]
-    mov bx, 53531
+    mov bx, [dns_sport]
     mov dx, 53
     mov esi, dns_buf
+    mov ecx, [dns_q_len]
     mov edi, net_dst_mac
     call udp_send
 
-    ; Wait up to 2.5s for DNS reply
     mov ebp, [pit_ticks]
-    add ebp, 250
+    add ebp, 70                         ; 700ms wait per attempt
 .wait_dns:
     mov edi, NET_RX_BUF
     call net_rx_frame
@@ -2323,50 +2772,97 @@ net_dns_resolve:
     jz .dt
     mov esi, NET_RX_BUF
     call net_handle_arp_req
-    cmp word [esi + 12], 0x0008
+    call net_handle_icmp_req
+    cmp ecx, 54                         ; min Eth(14)+IP(20)+UDP(8)+DNS(12)
+    jb .wait_dns
+    cmp word [esi + 12], 0x0008         ; IPv4
     jne .wait_dns
-    cmp byte [esi + 23], 17
+    cmp byte [esi + 23], 17             ; UDP
     jne .wait_dns
-    ; Handle variable IPv4 header length (IHL * 4)
+    mov eax, [esi + 30]                 ; IPv4 dst_ip
+    cmp eax, [net_my_ip]
+    jne .wait_dns
+    lea edx, [esi + ecx]
+    mov [dns_pkt_end], edx
+
+    ; Variable IPv4 header length (IHL * 4)
     movzx eax, byte [esi + 14]
     and eax, 0x0F
     shl eax, 2
     lea esi, [esi + 14 + eax]           ; UDP header ptr
-    cmp word [esi + 0], 0x3500          ; src port 53 (BE)
+    lea eax, [esi + 20]
+    cmp eax, [dns_pkt_end]
+    ja .wait_dns
+    cmp word [esi + 0], 0x3500          ; src port == 53 (BE)
     jne .wait_dns
+    mov ax, [dns_sport]
+    call htons
+    cmp word [esi + 2], ax              ; dst port == dns_sport (BE)
+    jne .wait_dns
+
     add esi, 8                          ; DNS header ptr
-    cmp word [esi + 0], 0x3412          ; ID match
+    mov ax, [dns_txid]
+    cmp word [esi + 0], ax              ; TXID match
     jne .wait_dns
+    test byte [esi + 2], 0x80           ; QR == 1 (response)?
+    jz .wait_dns
 
-    ; Parse ANCOUNT (esi+6 BE)
+    ; Check RCODE (byte esi+3 low nibble) & ANCOUNT (esi+6 BE)
+    mov al, [esi + 3]
+    and al, 0x0F
+    mov [dns_last_rcode], al
+    test al, al
+    jnz .dto_rcode_fail
     movzx edx, word [esi + 6]
-    xchg dl, dh
+    xchg dl, dh                         ; ANCOUNT
     test edx, edx
-    jz .dto_fail
+    jz .dto_rcode_fail
 
-    ; Skip 12B DNS header + QNAME + 4B QTYPE/QCLASS
+    ; Save QDCOUNT (esi+4 BE) & skip 12B DNS header
+    movzx ecx, word [esi + 4]
+    xchg cl, ch
     lea esi, [esi + 12]
+.skip_q_cnt:
+    test ecx, ecx
+    jz .ans_l
 .skip_q:
-    movzx eax, byte [esi]
-    test eax, eax
+    cmp esi, [dns_pkt_end]
+    jae .wait_dns
+    mov al, [esi]
+    test al, al
     jz .skip_q_end
+    mov ah, al
+    and ah, 0xC0
+    cmp ah, 0xC0
+    je .skip_q_ptr
+    movzx eax, al
     lea esi, [esi + eax + 1]
     jmp .skip_q
+.skip_q_ptr:
+    add esi, 2
+    jmp .skip_q_f
 .skip_q_end:
-    add esi, 5
+    inc esi
+.skip_q_f:
+    add esi, 4                          ; QTYPE + QCLASS
+    dec ecx
+    jmp .skip_q_cnt
 
     ; Walk answers for Type A (1) RDLEN=4
 .ans_l:
     test edx, edx
-    jz .dto_fail
+    jz .dto_rcode_fail
 .an_skip:
+    cmp esi, [dns_pkt_end]
+    jae .dto_rcode_fail
     mov al, [esi]
     test al, al
     jz .an_end1
-    and al, 0xC0
-    cmp al, 0xC0
+    mov ah, al
+    and ah, 0xC0
+    cmp ah, 0xC0
     je .an_ptr
-    movzx eax, byte [esi]
+    movzx eax, al
     lea esi, [esi + eax + 1]
     jmp .an_skip
 .an_ptr:
@@ -2375,15 +2871,22 @@ net_dns_resolve:
 .an_end1:
     inc esi
 .an_fields:
+    lea eax, [esi + 10]
+    cmp eax, [dns_pkt_end]
+    ja .dto_rcode_fail
     mov ax, [esi + 0]                   ; TYPE
     movzx ecx, word [esi + 8]           ; RDLEN (BE)
     xchg cl, ch
     add esi, 10
+    lea ebx, [esi + ecx]
+    cmp ebx, [dns_pkt_end]
+    ja .dto_rcode_fail
     cmp ax, 0x0100                      ; Type A (1 BE)?
     jne .an_next
     cmp ecx, 4
     jne .an_next
     mov eax, [esi]                      ; Resolved IPv4 (BE)!
+    mov byte [dns_last_err], 0
     stc
     ret
 .an_next:
@@ -2393,13 +2896,29 @@ net_dns_resolve:
 
 .dt:
     cmp [pit_ticks], ebp
-    jae .dto_fail
+    jb .dt_hlt
+    inc byte [dns_try_cnt]
+    cmp byte [dns_try_cnt], 3
+    jb .retry_loop
+    clc
+    ret
+.dt_hlt:
     hlt
     jmp .wait_dns
-.dto_fail:
+
+.dto_rcode_fail:
+    mov byte [dns_last_err], 5
     clc
     ret
 
+.err_nolink:
+    mov byte [dns_last_err], 1
+    jmp .dns_fail
+.err_noip:
+    mov byte [dns_last_err], 2
+    jmp .dns_fail
+.err_empty:
+    mov byte [dns_last_err], 6
 .dns_fail:
     pop ebp
     pop edi
@@ -2425,6 +2944,23 @@ tcp_syn_retried:    db 0
 ping_err_code:      db 0
 dns_saved_host:     dd 0
 dns_saved_srv:      dd 0
+dns_last_srv:       dd 0
+dns_tmp_ip:         dd 0
+dns_tmp_host:       dd 0
+dns_pkt_end:        dd 0
+dns_q_len:          dd 0
+dns_cache_next:     dd 0
+dns_txid:           dw 0x4831
+dns_sport:          dw 53100
+ip_id_seq:          dw 0x0100
+dns_last_err:       db 0
+dns_last_rcode:     db 0
+dns_last_cached:    db 0
+dns_try_cnt:        db 0
+dns_cache:          times (DNS_CACHE_MAX * DNS_CACHE_SZ) db 0
+net_lan_arp_ip:     dd 0
+net_lan_arp_mac:    times 6 db 0
+net_lan_arp_valid:  db 0
 dhcp_saved_ip:      dd 0
 dhcp_offered_ip:    dd 0
 dhcp_srv_ip:        dd 0
@@ -2491,15 +3027,19 @@ http_is_chunked:    dd 0
 http_raw_dst:       dd HTML_BUF_ADDR
 http_body_dst:      dd HTML_BODY_BUF
 http_last_body_len: dd 0
+http_hdr_done:      db 0
+http_hdr_off:       dd 0
+http_clen:          dd -1
 
 str_alias_local:    db "localhost", 0
 str_alias_gw:       db "gateway", 0
 str_http_m_get:     db "GET", 0
 str_http_m_post:    db "POST", 0
 str_http_11_host:   db " HTTP/1.1", 13, 10, "Host: ", 0
-str_http_11_ua:     db 13, 10, "User-Agent: HackOS/0.7", 13, 10, "Accept-Encoding: identity", 13, 10, "Connection: close", 13, 10, 0
+str_http_11_ua:     db 13, 10, "User-Agent: HackOS/0.10", 13, 10, "Accept-Encoding: identity", 13, 10, "Connection: close", 13, 10, 0
 str_http_clen:      db "Content-Length: ", 0
 str_hdr_te_chunk:   db "transfer-encoding: chunked", 0
+str_hdr_clen_ci:    db "content-length:", 0
 
 str_err_nonic:      db "ERR: No active NIC/WiFi", 0
 str_err_arp:        db "ERR: ARP timeout", 0

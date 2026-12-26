@@ -294,6 +294,17 @@ gui_handle_mouse:
 .btn_up:
     mov byte [drag_win], 0xFF
     mov byte [paint_active], 0
+    ; Live hover URL preview when Web Browser is the active front window
+    movzx edx, byte [z_order + WIN_COUNT - 1]
+    cmp dl, WIN_WEB
+    jne .done
+    imul esi, edx, WIN_STRUCT_SZ
+    add esi, win_table
+    cmp byte [esi + WF_STATE], 1
+    jne .done
+    mov eax, [mouse_x]
+    mov ebx, [mouse_y]
+    call web_handle_hover
     jmp .done
 
 .left_down_edge:
@@ -2145,7 +2156,7 @@ str_title_web:    db "Cyber Browser", 0
 str_title_files:  db "File Manager", 0
 str_title_gemini: db "GEMINI // NEURAL LINK", 0
 str_menubar:      db "File  Options  Window  Help", 0
-str_corner_badge: db "HackOS v0.9 // X41T", 0
+str_corner_badge: db "HackOS v0.10 // X41T", 0
 
 str_dk_pm:        db "Prog", 0
 str_dk_cal:       db "Cal", 0

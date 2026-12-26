@@ -1,4 +1,4 @@
-# Booting & Installing HackOS v0.8 ("TLS 1.3 + RICH BROWSER + GEMINI AI + HDD INSTALLER") on an IBM ThinkPad X41 Tablet
+# Booting & Installing HackOS v0.10 ("DILLO/ARACHNE BROWSER + JPEG + BULLETPROOF DNS") on an IBM ThinkPad X41 Tablet
 
 HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% standalone on the **IBM ThinkPad X41 Tablet**:
 - Dual-theme **Cyber 3.11 / Classic 3.11** desktop (9 apps + featured Gemini AI bar in Program Manager)
@@ -19,6 +19,10 @@ HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% stan
 - **v0.7 — Pure-Assembly TLS 1.3 + Rich Browser:**
   - Verified live `https://example.com` (`HTTP/1.1 200 OK`, `[TLS1.3]`) and all 6 RFC/NIST crypto self-tests (`SHA-256`, `HMAC-SHA256`, `AES-128-GCM`, `X25519`).
   - Terminal `tls [host]` checks crypto self-test and probes live port-443 TLS 1.3 handshakes.
+- **v0.10 — Bulletproof DNS + Baseline JPEG + Dillo/Arachne Browser (`kernel.bin` = 157,966 / 262,144 B):**
+  - **DNS Failure Fix (`src/kernel/net.asm`):** 16-entry DNS cache (5-min TTL) + 1-slot LAN ARP cache, unique TXID & rotating UDP source port per query, incrementing IPv4 ID, strict response validation (`IP dst`, `UDP src=53`, `UDP dst=sport`, `DNS ID`, `QR==1`, `RCODE==0`, bounds checks), 3 UDP retries per server, fallback `primary → 8.8.8.8 → 1.1.1.1` (always restores `net_dns_ip`), HTTP/1.1 fast-close on `Content-Length` / chunked `0\r\n\r\n`, and new Terminal **`dns`** command (`dns`, `dns flush`, `dns <host>`).
+  - **Pure-Assembly Baseline JPEG Decoder (`src/kernel/img.asm`):** ITU-T T.81 / ChaN `TJpgDec` style sequential DCT decoder (`SOI/DQT/SOF0/DHT/DRI/SOS`, `FF 00` unstuffing, canonical Huffman, exact separable integer 8×8 IDCT, BT.601 YCbCr→RGB, grayscale/4:4:4/4:2:2/4:2:0, auto-downscale `<= 320×200`) + regenerated vivid `about:logo.gif` + embedded `about:photo.jpg` (`IMG:4` on `about:hackos`!).
+  - **Dillo + Arachne Browser Upgrades (`src/kernel/app_web.asm`):** 512 B URL buffers, RFC 3986 relative resolver (`?query`, `./`, `../`, ignores `javascript:`/`mailto:`/`#`), fixed host parser stopping at `?`/`#` and start-of-line `Location:` redirects, Dillo two-pass cell-bounded `<table>` layout w/ tinted `<th>` bars & full-height dividers, mini CSS `<style>` + `display:none` hiding, Arachne `GET`/`POST` + hidden/password/checkbox/`<button>` forms, margin collapsing, dynamic DNS diagnostic error page, numeric apostrophe/quote entities, dark-theme black-text luminance lift, and live hover URL preview in the status bar!
 - **v0.9 — Rich "Crunchy" Cyber Browser (`680×500`):**
   - **Pure-Assembly Inline Image Decoders:** Native **GIF87a/89a** (LZW, transparency, interlacing — renders live `http://frogfind.com/img/frogfind.gif`!), **BMP** (8/24/32-bit), and **PNG** (8-bit color types 0/2/3/4/6, all 5 filters, full RFC 1951 Inflate). Toggle with **`[Img]`/`[NoI]`**.
   - **Styled Typography & Layout:** 2× crunchy `<h1>`/`<font size=6|7>`, faux-bold, sheared italic, underline, strikethrough, `<mark>`, `<small>`, `<font color>` (with dark-theme luminance lift!), `<center>` alignment, aligned multi-column `<table>`, `<blockquote>` neon accent bars, `<ol>`/`<ul>`, real `<input type="submit" value="...">` labels, word-boundary wrapping, UTF-8 transliteration, multi-line clickable links, and proportional clickable scrollbar.

@@ -1,25 +1,25 @@
 ; ============================================================================
-; HackOS Kernel - Rich "Crunchy" Cyber Web Browser v0.9
+; HackOS Kernel - Rich "Crunchy" Cyber Web Browser v0.10
 ; ============================================================================
 ; Features:
 ;   - Native TLS 1.3 HTTPS + HTTP/1.1 chunked + file:// + about:*
-;   - Inline pure-assembly image decoders: GIF87a/89a, BMP (8/24/32), PNG
-;   - Crunchy multi-scale typography: 2x H1, faux-bold, sheared italic,
-;     underline, strikethrough, <mark>, <small>, <font color>, inline style
-;   - <center> alignment, aligned multi-column <table>, <blockquote> bar,
-;     <ol>/<ul>/<dl>, <pre>/<code>, real <input type="submit" value="...">
-;   - Word-boundary wrapping, UTF-8 transliteration, extended HTML entities
-;   - Multi-line clickable <a> links (128 hitboxes) + hover URL preview
-;   - Proportional clickable scrollbar + 16-slot history + HackFS bookmarks
+;   - Inline pure-assembly image decoders: GIF87a/89a, BMP, PNG, Baseline JPEG
+;   - Dillo-inspired two-pass cell-bounded <table> layout + mini CSS parser
+;   - Arachne-inspired forms: GET + POST, hidden, password, checkbox, <button>
+;   - RFC 3986 512-byte URL resolver, margin collapsing, live hover URL preview
 ; ============================================================================
 
 WEB_EDIT_MAX        equ 65536
 WEB_MAX_LINKS       equ 128
 WEB_LINK_SZ         equ 24              ; x1, y1, x2, y2, href_ptr, href_len
 WEB_HIST_MAX        equ 16
-WEB_HIST_SZ         equ 128
+WEB_HIST_SZ         equ 256
+WEB_URL_MAX         equ 512
+WEB_HOST_MAX        equ 128
 WEB_COL_STACK_MAX   equ 6
 WEB_MAX_HIDDEN      equ 4
+CSS_MAX_RULES       equ 32
+CSS_RULE_SZ         equ 40              ; kind(1), flags(1), pad(2), fg(4), bg(4), name(28)
 
 web_init:
     pushad
@@ -37,9 +37,15 @@ web_init:
     mov dword [web_hover_idx], -1
     mov byte [web_form_present], 0
     mov byte [web_form_focus], 0
+    mov byte [web_form_method], 0
+    mov byte [web_form_is_pwd], 0
+    mov byte [web_fchk_present], 0
+    mov byte [web_fchk_val], 0
+    mov byte [web_fchk_name], 0
     mov dword [web_form_val_len], 0
     mov byte [web_form_val], 0
     mov dword [web_hidden_cnt], 0
+    mov dword [css_rule_cnt], 0
     call img_cache_clear
     call web_load_home
     popad
@@ -101,6 +107,7 @@ web_load_home:
     mov byte [edi], 0
     mov dword [web_scroll_y], 0
     call web_extract_title
+    call web_parse_css_blocks
     call web_fetch_page_images
     call web_hist_push
     popad
@@ -280,24 +287,49 @@ web_add_bookmark:
     ret
 
 ; ----------------------------------------------------------------------------
-; URL Resolver & Navigation
+; RFC 3986 URL Resolver (512-byte buffers) & Navigation
 ; ----------------------------------------------------------------------------
-; Resolves src (ESI, len ECX) relative to current page -> web_res_url (NUL-terminated)
+; Resolves src (ESI, len ECX) relative to current page -> web_res_url (NUL-term)
+; Returns empty string (byte [web_res_url] == 0) for javascript:, mailto:, tel:, data:, #
 web_resolve_url:
     pushad
     mov edi, web_res_url
-    cmp ecx, 120
+    mov byte [edi], 0
+    ; Trim leading whitespace
+.ltrim:
+    test ecx, ecx
+    jz .done
+    mov al, [esi]
+    cmp al, ' '
+    je .lta
+    cmp al, 9
+    je .lta
+    cmp al, 10
+    je .lta
+    cmp al, 13
+    jne .len_cap
+.lta:
+    inc esi
+    dec ecx
+    jmp .ltrim
+.len_cap:
+    cmp ecx, WEB_URL_MAX - 2
     jbe .len_ok
-    mov ecx, 120
+    mov ecx, WEB_URL_MAX - 2
 .len_ok:
     test ecx, ecx
-    jz .end_zero
-    ; Copy raw src, unescaping &amp; -> &
-    push esi
+    jz .done
+    ; Ignore bare #fragment links
+    cmp byte [esi], '#'
+    je .done
+
+    ; Copy raw src into web_res_url, unescaping &amp; -> & and stopping at '#'
     push edi
 .un:
     test ecx, ecx
     jz .un_d
+    cmp byte [esi], '#'
+    je .un_d
     cmp ecx, 5
     jb .un_ch
     cmp dword [esi], 0x706D6126         ; "&amp"
@@ -317,12 +349,44 @@ web_resolve_url:
     dec ecx
     jmp .un
 .un_d:
+    ; Trim trailing whitespace
+.rtrim:
+    cmp edi, web_res_url
+    jbe .un_nul
+    mov al, [edi - 1]
+    cmp al, ' '
+    je .rta
+    cmp al, 9
+    je .rta
+    cmp al, 10
+    je .rta
+    cmp al, 13
+    jne .un_nul
+.rta:
+    dec edi
+    jmp .rtrim
+.un_nul:
     mov byte [edi], 0
     pop edi
-    pop esi
+    cmp byte [edi], 0
+    je .done
 
-    ; Check if already absolute (http://, https://, file://, about:)
+    ; Ignore non-navigable schemes: javascript:, mailto:, tel:, data:
     mov esi, web_res_url
+    mov edi, str_sch_js
+    call str_prefix_ci
+    jc .ret_empty
+    mov edi, str_sch_mailto
+    call str_prefix_ci
+    jc .ret_empty
+    mov edi, str_sch_tel
+    call str_prefix_ci
+    jc .ret_empty
+    mov edi, str_sch_data
+    call str_prefix_ci
+    jc .ret_empty
+
+    ; Already absolute (http://, https://, file://, about:)
     mov edi, str_web_http
     call str_prefix_ci
     jc .done
@@ -336,7 +400,7 @@ web_resolve_url:
     call str_prefix_ci
     jc .done
 
-    ; Copy raw into web_tmp_src
+    ; Save raw relative string into web_tmp_src
     mov esi, web_res_url
     mov edi, web_tmp_src
     call copy_z_adv
@@ -360,7 +424,7 @@ web_resolve_url:
 .chk_rootrel:
     ; Root-relative "/path"
     cmp byte [web_tmp_src], '/'
-    jne .chk_rel
+    jne .chk_queryrel
     mov edi, web_res_url
     mov esi, str_web_http
     cmp byte [web_cur_tls], 1
@@ -375,8 +439,44 @@ web_resolve_url:
     mov byte [edi], 0
     jmp .done
 
+.chk_queryrel:
+    ; Query-relative "?q=..." -> scheme://host + current_path_no_query + ?q=...
+    cmp byte [web_tmp_src], '?'
+    jne .chk_rel
+    mov edi, web_res_url
+    mov esi, str_web_http
+    cmp byte [web_cur_tls], 1
+    jne .qr_s
+    mov esi, str_web_https
+.qr_s:
+    call copy_z_adv
+    mov esi, web_host_buf
+    call copy_z_adv
+    mov esi, web_path_buf
+    cmp byte [esi], '/'
+    je .qr_pc
+    mov byte [edi], '/'
+    inc edi
+    jmp .qr_q
+.qr_pc:
+    lodsb
+    test al, al
+    jz .qr_q
+    cmp al, '?'
+    je .qr_q
+    cmp al, '#'
+    je .qr_q
+    mov [edi], al
+    inc edi
+    jmp .qr_pc
+.qr_q:
+    mov esi, web_tmp_src
+    call copy_z_adv
+    mov byte [edi], 0
+    jmp .done
+
 .chk_rel:
-    ; Simple relative path against current scheme://host/
+    ; Directory-relative path (handles ./ and ../ against current URL directory)
     mov edi, web_res_url
     mov esi, str_web_http
     cmp byte [web_cur_tls], 1
@@ -388,31 +488,97 @@ web_resolve_url:
     call copy_z_adv
     mov byte [edi], '/'
     inc edi
+    ; Remember start of path portion in web_res_url
+    mov ebp, edi
+    ; Copy current web_path_buf directory up to last '/' (before '?' or '#')
+    mov esi, web_path_buf
+    cmp byte [esi], '/'
+    jne .rl_app
+    inc esi
+    mov ebx, edi                        ; last slash position + 1
+.rl_dir:
+    lodsb
+    test al, al
+    jz .rl_dir_end
+    cmp al, '?'
+    je .rl_dir_end
+    cmp al, '#'
+    je .rl_dir_end
+    mov [edi], al
+    inc edi
+    cmp al, '/'
+    jne .rl_dir
+    mov ebx, edi
+    jmp .rl_dir
+.rl_dir_end:
+    mov edi, ebx
+.rl_app:
     mov esi, web_tmp_src
-    call copy_z_adv
+.rl_norm:
+    ; Skip leading "./"
+    cmp word [esi], './'
+    jne .rl_dotdot
+    add esi, 2
+    jmp .rl_norm
+.rl_dotdot:
+    ; Handle leading "../"
+    cmp word [esi], '..'
+    jne .rl_copy_rest
+    cmp byte [esi + 2], '/'
+    jne .rl_copy_rest
+    add esi, 3
+    cmp edi, ebp
+    jbe .rl_norm
+    dec edi
+.rl_back:
+    cmp edi, ebp
+    jbe .rl_norm
+    cmp byte [edi - 1], '/'
+    je .rl_norm
+    dec edi
+    jmp .rl_back
+.rl_copy_rest:
+    mov ecx, web_res_url + WEB_URL_MAX - 1
+    sub ecx, edi
+    jbe .rl_nul
+.rl_cr:
+    lodsb
+    test al, al
+    jz .rl_nul
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .rl_cr
+.rl_nul:
     mov byte [edi], 0
     jmp .done
 
-.end_zero:
-    mov byte [edi], 0
+.ret_empty:
+    mov byte [web_res_url], 0
 .done:
     popad
     ret
 
-; Navigate to URL string at ESI
+; Navigate to URL string at ESI (GET)
 web_navigate_str:
     pushad
     mov dword [web_redir_depth], 0
     mov byte [web_skip_hist], 0
+    mov byte [web_req_is_post], 0
 .nav_enter:
 .trim_sp:
     cmp byte [esi], ' '
-    jne .copy_url
+    jne .chk_empty
     inc esi
     jmp .trim_sp
+.chk_empty:
+    cmp byte [esi], 0
+    jne .copy_url
+    popad
+    ret
 .copy_url:
     mov edi, web_url_buf
-    mov ecx, 120
+    mov ecx, WEB_URL_MAX - 2
 .cp:
     lodsb
     test al, al
@@ -420,6 +586,8 @@ web_navigate_str:
     cmp al, 13
     je .cp_d
     cmp al, 10
+    je .cp_d
+    cmp al, '#'
     je .cp_d
     mov [edi], al
     inc edi
@@ -436,9 +604,15 @@ web_navigate_str:
     mov dword [web_hover_idx], -1
     mov byte [web_form_present], 0
     mov byte [web_form_focus], 0
+    mov byte [web_form_method], 0
+    mov byte [web_form_is_pwd], 0
+    mov byte [web_fchk_present], 0
+    mov byte [web_fchk_val], 0
+    mov byte [web_fchk_name], 0
     mov dword [web_form_val_len], 0
     mov byte [web_form_val], 0
     mov dword [web_hidden_cnt], 0
+    mov dword [css_rule_cnt], 0
 
     ; about:hackos
     mov esi, web_url_buf
@@ -481,6 +655,7 @@ web_navigate_str:
     call copy_z_adv
     mov byte [edi], 0
     call web_extract_title
+    call web_parse_css_blocks
     call web_fetch_page_images
     cmp byte [web_skip_hist], 1
     je .fl_nh
@@ -511,7 +686,7 @@ web_navigate_str:
     mov [web_host_ptr], esi
     push esi
     mov edi, web_host_buf
-    mov ecx, 46
+    mov ecx, WEB_HOST_MAX - 2
 .hc:
     lodsb
     test al, al
@@ -519,6 +694,12 @@ web_navigate_str:
     cmp al, '/'
     je .hc_d
     cmp al, ':'
+    je .hc_d
+    cmp al, '?'
+    je .hc_d
+    cmp al, '#'
+    je .hc_d
+    cmp al, ' '
     je .hc_d
     mov [edi], al
     inc edi
@@ -536,6 +717,10 @@ web_navigate_str:
     je .parse_port
     cmp al, '/'
     je .got_path
+    cmp al, '?'
+    je .got_qpath
+    cmp al, '#'
+    je .def_path
     inc esi
     jmp .adv
 .parse_port:
@@ -560,11 +745,34 @@ web_navigate_str:
 .chk_slash:
     cmp byte [esi], '/'
     je .got_path
+    cmp byte [esi], '?'
+    je .got_qpath
 .def_path:
-    mov dword [web_path_ptr], str_web_root
+    mov word [web_path_buf], 0x002F   ; "/"
+    mov dword [web_path_ptr], web_path_buf
     jmp .resolve_ip
+.got_qpath:
+    mov edi, web_path_buf
+    mov byte [edi], '/'
+    inc edi
+    mov ecx, WEB_URL_MAX - 3
+    jmp .gp_cp
 .got_path:
-    mov [web_path_ptr], esi
+    mov edi, web_path_buf
+    mov ecx, WEB_URL_MAX - 2
+.gp_cp:
+    lodsb
+    test al, al
+    jz .gp_d
+    cmp al, '#'
+    je .gp_d
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .gp_cp
+.gp_d:
+    mov byte [edi], 0
+    mov dword [web_path_ptr], web_path_buf
 
 .resolve_ip:
     mov esi, web_host_buf
@@ -577,13 +785,7 @@ web_navigate_str:
     mov edi, http_status_str
     call copy_z_adv
     mov byte [edi], 0
-    mov esi, html_dns_err_doc
-    mov edi, HTML_BODY_BUF
-    call copy_z_adv
-    mov byte [edi], 0
-    mov dword [html_body_ptr], HTML_BODY_BUF
-    sub edi, HTML_BODY_BUF
-    mov [html_body_len], edi
+    call web_build_dns_err_html
     call web_extract_title
     popad
     ret
@@ -603,20 +805,30 @@ web_navigate_str:
     mov [http_req_port], ax
     mov al, [web_cur_tls]
     mov [http_req_use_tls], al
+    cmp byte [web_req_is_post], 1
+    jne .req_get
+    mov dword [http_req_method], str_http_m_post
+    mov dword [http_req_hdrs], str_hdr_form_ct
+    mov dword [http_req_body], web_form_body
+    mov eax, [web_form_body_len]
+    mov [http_req_body_len], eax
+    jmp .req_go
+.req_get:
     mov dword [http_req_method], str_http_m_get
-    mov dword [http_req_host], web_host_buf
-    mov eax, [web_path_ptr]
-    mov [http_req_path], eax
     mov dword [http_req_hdrs], 0
     mov dword [http_req_body], 0
     mov dword [http_req_body_len], 0
+.req_go:
+    mov dword [http_req_host], web_host_buf
+    mov eax, [web_path_ptr]
+    mov [http_req_path], eax
     mov dword [http_req_timeout], 800
     mov dword [http_raw_dst], HTML_BUF_ADDR
     mov dword [http_body_dst], HTML_BODY_BUF
     call net_http_request
     jnc .fetch_fail
 
-    ; Follow 301/302/303/307/308 redirects (up to 4 hops)
+    ; Follow 301/302/303/307/308 redirects (up to 4 hops, always GET after redirect)
     mov eax, [http_status_code]
     cmp eax, 301
     je .try_redir
@@ -633,8 +845,9 @@ web_navigate_str:
 .try_redir:
     cmp dword [web_redir_depth], 4
     jae .render_ok
+    ; Strict start-of-line Location: header scanner!
     mov esi, HTML_BUF_ADDR
-.loc_scan:
+.loc_line:
     cmp byte [esi], 0
     je .render_ok
     cmp dword [esi], 0x0A0D0A0D
@@ -644,82 +857,62 @@ web_navigate_str:
     mov edi, str_hdr_loc
     call str_prefix_ci
     jc .got_loc
-    inc esi
-    jmp .loc_scan
+.loc_skip:
+    lodsb
+    test al, al
+    jz .render_ok
+    cmp al, 10
+    jne .loc_skip
+    jmp .loc_line
 .got_loc:
     add esi, 9
 .loc_sp:
     cmp byte [esi], ' '
+    je .loc_spn
+    cmp byte [esi], 9
     jne .loc_val
+.loc_spn:
     inc esi
     jmp .loc_sp
 .loc_val:
-    cmp word [esi], '//'
-    jne .chk_rel
+    ; Measure length to CR/LF/NUL
+    mov edx, esi
+    xor ecx, ecx
+.loc_len:
+    mov al, [edx]
+    test al, al
+    jz .loc_res
+    cmp al, 13
+    je .loc_res
+    cmp al, 10
+    je .loc_res
+    inc edx
+    inc ecx
+    cmp ecx, WEB_URL_MAX - 2
+    jb .loc_len
+.loc_res:
+    test ecx, ecx
+    jz .render_ok
     inc dword [web_redir_depth]
+    call web_resolve_url                ; resolves abs, //, /, ? and relative!
+    cmp byte [web_res_url], 0
+    je .render_ok
+    mov esi, web_res_url
     mov edi, web_redir_buf
-    push esi
-    mov esi, str_web_http
-    cmp byte [web_cur_tls], 1
-    jne .pr_s
-    mov esi, str_web_https
-.pr_s:
     call copy_z_adv
-    pop esi
-    add esi, 2
-    jmp .la_cp_go
-.chk_rel:
-    cmp byte [esi], '/'
-    jne .loc_abs
-    inc dword [web_redir_depth]
-    mov edi, web_redir_buf
-    mov ecx, 100
-.rl_cp:
-    lodsb
-    test al, al
-    jz .rl_d
-    cmp al, 13
-    je .rl_d
-    cmp al, 10
-    je .rl_d
-    mov [edi], al
-    inc edi
-    dec ecx
-    jnz .rl_cp
-.rl_d:
     mov byte [edi], 0
-    mov dword [web_path_ptr], web_redir_buf
-    jmp .do_fetch
-.loc_abs:
-    inc dword [web_redir_depth]
-    mov edi, web_redir_buf
-.la_cp_go:
-    mov ecx, 120
-.la_cp:
-    lodsb
-    test al, al
-    jz .la_d
-    cmp al, 13
-    je .la_d
-    cmp al, 10
-    je .la_d
-    mov [edi], al
-    inc edi
-    dec ecx
-    jnz .la_cp
-.la_d:
-    mov byte [edi], 0
+    mov byte [web_req_is_post], 0
     mov esi, web_redir_buf
     jmp .nav_enter
 
 .render_ok:
-    ; Preserve main page HTTP status string across image fetches!
     mov esi, http_status_str
     mov edi, web_saved_status
     call copy_z_adv
     mov byte [edi], 0
 
     call web_extract_title
+    call web_parse_css_blocks
     call web_fetch_page_images
 
     mov esi, web_saved_status
@@ -743,6 +936,51 @@ web_navigate_str:
     sub edi, HTML_BODY_BUF
     mov [html_body_len], edi
     call web_extract_title
+    popad
+    ret
+
+; Build rich diagnostic DNS error HTML showing exact host, DNS IP, client IP, err & rcode
+web_build_dns_err_html:
+    pushad
+    mov edi, HTML_BODY_BUF
+    mov esi, str_dnse_1
+    call copy_z_adv
+    mov esi, web_host_buf
+    call copy_z_adv
+    mov esi, str_dnse_2
+    call copy_z_adv
+    mov eax, [net_dns_ip]
+    call net_fmt_ip
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov esi, str_dnse_3
+    call copy_z_adv
+    mov eax, [net_my_ip]
+    call net_fmt_ip
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov esi, str_dnse_4
+    call copy_z_adv
+    movzx eax, byte [dns_last_err]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov esi, str_dnse_5
+    call copy_z_adv
+    movzx eax, byte [dns_last_rcode]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov esi, str_dnse_6
+    call copy_z_adv
+    mov byte [edi], 0
+    mov dword [html_body_ptr], HTML_BODY_BUF
+    sub edi, HTML_BODY_BUF
+    mov [html_body_len], edi
     popad
     ret
 
@@ -782,6 +1020,8 @@ web_fetch_page_images:
     mov esi, edx
     call web_resolve_url
     pop esi
+    cmp byte [web_res_url], 0
+    je .next
     ; Already cached?
     push esi
     mov esi, web_res_url
@@ -836,12 +1076,27 @@ web_load_single_image:
     mov esi, web_res_url
     mov edi, str_ast_bmp
     call str_icmp_eq
-    jnc .chk_file
+    jnc .chk_jpg
     mov esi, web_res_url
     call img_cache_alloc
     jnc .done
     mov esi, asset_chip_bmp
     mov ecx, asset_chip_bmp_len
+    call img_decode_into_slot
+    jnc .done
+    inc dword [web_img_loaded_cnt]
+    jmp .done
+
+.chk_jpg:
+    mov esi, web_res_url
+    mov edi, str_ast_jpg
+    call str_icmp_eq
+    jnc .chk_file
+    mov esi, web_res_url
+    call img_cache_alloc
+    jnc .done
+    mov esi, asset_photo_jpg
+    mov ecx, asset_photo_jpg_len
     call img_decode_into_slot
     jnc .done
     inc dword [web_img_loaded_cnt]
@@ -886,7 +1141,7 @@ web_load_single_image:
     add esi, 7
 .cn_host:
     mov edi, img_host_buf
-    mov ecx, 46
+    mov ecx, WEB_HOST_MAX - 2
 .ih:
     lodsb
     test al, al
@@ -894,6 +1149,12 @@ web_load_single_image:
     cmp al, '/'
     je .ih_d
     cmp al, ':'
+    je .ih_d
+    cmp al, '?'
+    je .ih_d
+    cmp al, '#'
+    je .ih_d
+    cmp al, ' '
     je .ih_d
     mov [edi], al
     inc edi
@@ -904,8 +1165,34 @@ web_load_single_image:
     dec esi
     cmp byte [esi], '/'
     je .ih_path
-    mov esi, str_web_root
+    cmp byte [esi], '?'
+    je .ih_qpath
+    mov word [img_path_buf], 0x002F
+    mov esi, img_path_buf
+    jmp .ih_path_ok
+.ih_qpath:
+    mov edi, img_path_buf
+    mov byte [edi], '/'
+    inc edi
+    mov ecx, WEB_URL_MAX - 3
+    jmp .ih_pcp
 .ih_path:
+    mov edi, img_path_buf
+    mov ecx, WEB_URL_MAX - 2
+.ih_pcp:
+    lodsb
+    test al, al
+    jz .ih_pd
+    cmp al, '#'
+    je .ih_pd
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .ih_pcp
+.ih_pd:
+    mov byte [edi], 0
+    mov esi, img_path_buf
+.ih_path_ok:
     mov [img_path_ptr], esi
 
     ; Quick DNS / IP resolve
@@ -1278,6 +1565,12 @@ web_parse_color:
     mov esi, ebx
     add esi, edx
     add esi, ecx
+    cmp esi, 64
+    jae .lift_mid
+    ; Very dark / black text (e.g. #000000) -> bright readable ice-white on dark Cyber theme
+    mov eax, 0x00C8E8FF
+    jmp .ok
+.lift_mid:
     cmp esi, 200
     jae .ok
     ; Lift brightness gently
@@ -1369,57 +1662,212 @@ web_col_pop:
 .done:
     ret
 
-; Submit active inline HTML form via GET ?name=urlencoded(val) (+ hidden params)
+; Append URL-encoded string ESI -> EDI (cap EBX = end ptr)
+web_urlencode_adv:
+    push eax
+    push ecx
+.l:
+    cmp edi, ebx
+    jae .done
+    lodsb
+    test al, al
+    jz .done
+    cmp al, ' '
+    jne .chk_sp
+    mov byte [edi], '+'
+    inc edi
+    jmp .l
+.chk_sp:
+    cmp al, '&'
+    je .esc
+    cmp al, '='
+    je .esc
+    cmp al, '?'
+    je .esc
+    cmp al, '%'
+    je .esc
+    cmp al, '#'
+    je .esc
+    cmp al, '/'
+    je .esc
+    cmp al, '+'
+    je .esc
+    mov [edi], al
+    inc edi
+    jmp .l
+.esc:
+    lea ecx, [edi + 3]
+    cmp ecx, ebx
+    ja .done
+    mov byte [edi], '%'
+    inc edi
+    call fmt_hex8_raw
+    add edi, 2
+    jmp .l
+.done:
+    pop ecx
+    pop eax
+    ret
+
+; Submit active inline HTML form via GET or POST (with hidden params + checkbox!)
 web_submit_form:
     pushad
-    mov edi, web_redir_buf
-    mov esi, web_form_action
-    cmp byte [esi], 0
-    jne .have_act
-    mov esi, web_url_buf
-.have_act:
-    cmp byte [esi], '/'
-    jne .abs_act
-    push esi
-    mov esi, str_web_http
-    cmp byte [web_cur_tls], 1
-    jne .fs1
-    mov esi, str_web_https
-.fs1:
-    call copy_z_adv
-    mov esi, web_host_buf
-    call copy_z_adv
-    pop esi
-.abs_act:
-    call copy_z_adv
-    mov byte [edi], '?'
+    ; 1. Build application/x-www-form-urlencoded body in web_form_body
+    mov edi, web_form_body
+    mov ebx, web_form_body + 500
+    xor ebp, ebp                        ; param count written
+
+    ; Hidden inputs
+    xor ecx, ecx
+.hid_l:
+    cmp ecx, [web_hidden_cnt]
+    jae .chk_cb
+    test ebp, ebp
+    jz .hid_sep_ok
+    cmp edi, ebx
+    jae .chk_cb
+    mov byte [edi], '&'
     inc edi
+.hid_sep_ok:
+    mov esi, ecx
+    shl esi, 5                          ; * 32
+    add esi, web_hidden_names
+    call web_urlencode_adv
+    cmp edi, ebx
+    jae .chk_cb
+    mov byte [edi], '='
+    inc edi
+    mov esi, ecx
+    shl esi, 6                          ; * 64
+    add esi, web_hidden_vals
+    call web_urlencode_adv
+    inc ebp
+    inc ecx
+    jmp .hid_l
+
+.chk_cb:
+    ; Optional checkbox if checked
+    cmp byte [web_fchk_present], 1
+    jne .main_inp
+    cmp byte [web_fchk_val], 1
+    jne .main_inp
+    cmp byte [web_fchk_name], 0
+    je .main_inp
+    test ebp, ebp
+    jz .cb_sep_ok
+    cmp edi, ebx
+    jae .main_inp
+    mov byte [edi], '&'
+    inc edi
+.cb_sep_ok:
+    mov esi, web_fchk_name
+    call web_urlencode_adv
+    mov esi, str_eq_on
+    call copy_z_adv
+    inc ebp
+
+.main_inp:
+    test ebp, ebp
+    jz .mi_sep_ok
+    cmp edi, ebx
+    jae .body_done
+    mov byte [edi], '&'
+    inc edi
+.mi_sep_ok:
     mov esi, web_form_name
     cmp byte [esi], 0
     jne .fn_ok
     mov esi, str_def_q
 .fn_ok:
-    call copy_z_adv
+    call web_urlencode_adv
+    cmp edi, ebx
+    jae .body_done
     mov byte [edi], '='
     inc edi
     mov esi, web_form_val
-.ue:
+    call web_urlencode_adv
+.body_done:
+    mov byte [edi], 0
+    sub edi, web_form_body
+    mov [web_form_body_len], edi
+
+    ; 2. Resolve form action URL against current page
+    mov esi, web_form_action
+    cmp byte [esi], 0
+    jne .have_act
+    mov esi, web_url_buf
+.have_act:
+    call str_len
+    mov ecx, eax
+    call web_resolve_url
+    cmp byte [web_res_url], 0
+    je .done
+
+    ; 3. Dispatch POST vs GET
+    cmp byte [web_form_method], 1
+    je .do_post
+
+    ; GET: append '?' (or '&' if action already has '?') + web_form_body
+    mov esi, web_res_url
+    mov edi, web_redir_buf
+    xor dl, dl
+.act_cp:
     lodsb
     test al, al
-    jz .ue_d
-    cmp al, ' '
-    jne .ue_ch
-    mov byte [edi], '+'
-    inc edi
-    jmp .ue
-.ue_ch:
+    jz .act_d
+    cmp al, '?'
+    jne .act_st
+    mov dl, 1
+.act_st:
     mov [edi], al
     inc edi
-    jmp .ue
-.ue_d:
+    jmp .act_cp
+.act_d:
+    mov byte [edi], '?'
+    test dl, dl
+    jz .sep_ok
+    mov byte [edi], '&'
+.sep_ok:
+    inc edi
+    mov esi, web_form_body
+    mov ecx, web_redir_buf + WEB_URL_MAX - 1
+    sub ecx, edi
+    jbe .g_nul
+.g_cp:
+    lodsb
+    test al, al
+    jz .g_nul
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .g_cp
+.g_nul:
     mov byte [edi], 0
     mov esi, web_redir_buf
     call web_navigate_str
+    jmp .done
+
+.do_post:
+    mov esi, web_res_url
+    mov edi, web_redir_buf
+    call copy_z_adv
+    mov byte [edi], 0
+    mov byte [web_req_is_post], 1
+    mov dword [web_redir_depth], 0
+    mov byte [web_skip_hist], 0
+    mov esi, web_redir_buf
+    call web_navigate_post
+.done:
+    popad
+    ret
+
+web_navigate_post:
+    pushad
+    mov dword [web_redir_depth], 0
+    mov byte [web_skip_hist], 0
+    mov byte [web_req_is_post], 1
+    call web_navigate_str.nav_enter
+    mov byte [web_req_is_post], 0
     popad
     ret
 
@@ -1515,7 +1963,7 @@ web_handle_key:
     cmp al, 126
     ja .done
     mov ecx, [web_url_len]
-    cmp ecx, 120
+    cmp ecx, WEB_URL_MAX - 2
     jae .done
     mov [web_url_buf + ecx], al
     inc ecx
@@ -1808,14 +2256,29 @@ web_handle_click:
 
 .chk_fbtn:
     cmp eax, [web_fbtn_x1]
-    jl .chk_links
+    jl .chk_fchk
     cmp eax, [web_fbtn_x2]
-    jg .chk_links
+    jg .chk_fchk
     cmp ebx, [web_fbtn_y1]
-    jl .chk_links
+    jl .chk_fchk
     cmp ebx, [web_fbtn_y2]
-    jg .chk_links
+    jg .chk_fchk
     call web_submit_form
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.chk_fchk:
+    cmp byte [web_fchk_present], 1
+    jne .chk_links
+    cmp eax, [web_fchk_x1]
+    jl .chk_links
+    cmp eax, [web_fchk_x2]
+    jg .chk_links
+    cmp ebx, [web_fchk_y1]
+    jl .chk_links
+    cmp ebx, [web_fchk_y2]
+    jg .chk_links
+    xor byte [web_fchk_val], 1
     mov byte [gui_full_dirty], 1
     jmp .done
 
@@ -1834,13 +2297,15 @@ web_handle_click:
     jl .lk_nx
     cmp ebx, [esi + 12]
     jg .lk_nx
-    ; Hit! Resolve href and navigate
+    ; Hit! Resolve href and navigate (ignore empty/javascript:/mailto:/#)
     push esi
     mov edx, [esi + 16]
     mov ecx, [esi + 20]
     mov esi, edx
     call web_resolve_url
     pop esi
+    cmp byte [web_res_url], 0
+    je .done
     mov esi, web_res_url
     call web_navigate_str
     mov byte [gui_full_dirty], 1
@@ -1851,6 +2316,40 @@ web_handle_click:
 .vp_unfocus:
     mov byte [web_url_focus], 0
     mov byte [web_form_focus], 0
+    mov byte [gui_full_dirty], 1
+.done:
+    popad
+    ret
+
+; Live hover URL preview: EAX=screen_x, EBX=screen_y
+web_handle_hover:
+    pushad
+    mov edx, -1
+    cmp byte [web_edit_mode], 1
+    je .cmp_old
+    xor ecx, ecx
+.hl:
+    cmp ecx, [web_link_cnt]
+    jae .cmp_old
+    imul esi, ecx, WEB_LINK_SZ
+    add esi, web_links
+    cmp eax, [esi + 0]
+    jl .hnx
+    cmp eax, [esi + 8]
+    jg .hnx
+    cmp ebx, [esi + 4]
+    jl .hnx
+    cmp ebx, [esi + 12]
+    jg .hnx
+    mov edx, ecx
+    jmp .cmp_old
+.hnx:
+    inc ecx
+    jmp .hl
+.cmp_old:
+    cmp edx, [web_hover_idx]
+    je .done
+    mov [web_hover_idx], edx
     mov byte [gui_full_dirty], 1
 .done:
     popad
@@ -2081,9 +2580,37 @@ draw_client_web:
 
     add eax, 6
     add ebx, 2
+    ; Show hovered link URL preview if hovering over a link!
+    mov ecx, [web_hover_idx]
+    test ecx, ecx
+    js .st_title
+    cmp ecx, [web_link_cnt]
+    jae .st_title
+    imul esi, ecx, WEB_LINK_SZ
+    add esi, web_links
+    mov edx, [esi + 16]
+    mov ecx, [esi + 20]
+    cmp ecx, 28
+    jbe .hv_ok
+    mov ecx, 28
+.hv_ok:
+    mov edi, web_hover_buf
+    mov byte [edi], '-'
+    mov byte [edi + 1], '>'
+    mov byte [edi + 2], ' '
+    add edi, 3
+    mov esi, edx
+    rep movsb
+    mov byte [edi], 0
+    mov esi, web_hover_buf
+    mov edi, COL_NAVY
+    call gfx_draw_string
+    jmp .st_after_t
+.st_title:
     mov esi, web_page_title
     mov edi, COL_BLACK
     call gfx_draw_string
+.st_after_t:
 
     ; Image count badge (e.g. IMG:3)
     cmp dword [web_img_loaded_cnt], 0
@@ -2214,16 +2741,25 @@ web_render_html:
     mov byte [wb_in_script], 0
     mov byte [wb_center], 0
     mov byte [wb_in_table], 0
+    mov byte [wb_in_cell], 0
     mov dword [wb_ol_num], 0
     mov dword [wb_tbl_cols], 0
     mov dword [wb_tbl_col], 0
     mov dword [wb_col_sp], 0
+    mov dword [wb_hide_depth], 0
+    mov dword [wb_page_fg], 0
+    mov dword [wb_page_link], 0
     mov byte [wb_last_sp], 1
+    mov byte [wb_at_line_start], 1
     mov dword [wb_line_h], 18
     mov dword [wb_link_slot], 0
     mov dword [wb_cur_href], 0
     mov dword [wb_cur_hlen], 0
     mov byte [wb_line_centered], 0
+    mov eax, [wb_left]
+    mov [wb_tbl_outer_l], eax
+    mov eax, [wb_right]
+    mov [wb_tbl_outer_r], eax
 
     mov esi, [html_body_ptr]
     test esi, esi
@@ -2260,12 +2796,14 @@ web_render_html:
     jmp .sk_cmt
 
 .not_tag:
-    ; Skip inside head/style/script
+    ; Skip inside head/style/script or display:none element
     cmp byte [wb_in_head], 0
     jne .next_ch
     cmp byte [wb_in_style], 0
     jne .next_ch
     cmp byte [wb_in_script], 0
+    jne .next_ch
+    cmp dword [wb_hide_depth], 0
     jne .next_ch
 
     cmp al, ' '
@@ -2324,6 +2862,7 @@ web_render_html:
     call web_newline
 .no_wrap_chk:
     mov byte [wb_last_sp], 0
+    mov byte [wb_at_line_start], 0
 .emit_al:
     ; Center new line if wb_center > 0 and not yet centered
     cmp byte [wb_center], 0
@@ -2488,6 +3027,43 @@ web_render_html:
     cmp byte [wb_in_script], 0
     jne .skip_tag_end
 
+    ; Track display:none nesting depth if currently hidden
+    cmp dword [wb_hide_depth], 0
+    je .not_hidden_tag
+    test dl, dl
+    jz .h_open
+    dec dword [wb_hide_depth]
+    jmp .skip_tag_end
+.h_open:
+    ; Void tags don't increment hide depth
+    mov edi, str_tg_br
+    call tag_match_ci
+    jc .skip_tag_end
+    mov edi, str_tg_hr
+    call tag_match_ci
+    jc .skip_tag_end
+    mov edi, str_tg_img
+    call tag_match_ci
+    jc .skip_tag_end
+    mov edi, str_tg_input
+    call tag_match_ci
+    jc .skip_tag_end
+    inc dword [wb_hide_depth]
+    jmp .skip_tag_end
+.not_hidden_tag:
+
+    ; Check inline style="display:none" or matching CSS rule display:none on open tags
+    test dl, dl
+    jnz .dispatch_tag
+    call web_check_display_none
+    jnc .dispatch_tag
+    mov dword [wb_hide_depth], 1
+    jmp .skip_tag_end
+
+.dispatch_tag:
+    mov edi, str_tg_body
+    call tag_match_ci
+    jc .t_body
     mov edi, str_tg_h1
     call tag_match_ci
     jc .t_h1
@@ -2545,6 +3121,9 @@ web_render_html:
     mov edi, str_tg_input
     call tag_match_ci
     jc .t_input
+    mov edi, str_tg_button
+    call tag_match_ci
+    jc .t_button
     mov edi, str_tg_img
     call tag_match_ci
     jc .t_img
@@ -2606,6 +3185,24 @@ web_render_html:
     test dl, dl
     jz .skip_tag_end
     mov byte [wb_in_script], 0
+    jmp .skip_tag_end
+
+.t_body:
+    test dl, dl
+    jnz .skip_tag_end
+    mov edi, str_attr_text
+    call web_get_attr
+    jnc .bd_lnk
+    call web_parse_color
+    jnc .bd_lnk
+    mov [wb_page_fg], eax
+.bd_lnk:
+    mov edi, str_attr_link
+    call web_get_attr
+    jnc .skip_tag_end
+    call web_parse_color
+    jnc .skip_tag_end
+    mov [wb_page_link], eax
     jmp .skip_tag_end
 
 .t_center:
@@ -2680,9 +3277,17 @@ web_render_html:
     jmp .skip_tag_end
 
 .t_br:
-    call web_newline
-    add dword [wb_cy], 0
+    ; Explicit <br> always advances vertically even on an empty line
+    push eax
+    mov eax, [wb_left]
+    mov [wb_cx], eax
+    mov eax, [wb_line_h]
+    add [wb_cy], eax
+    mov dword [wb_line_h], 18
+    mov byte [wb_last_sp], 1
+    mov byte [wb_at_line_start], 1
     mov byte [wb_line_centered], 0
+    pop eax
     jmp .skip_tag_end
 
 .t_hr:
@@ -2784,35 +3389,51 @@ web_render_html:
     call web_newline
     test dl, dl
     jnz .tb_off
+    cmp byte [wb_in_table], 1
+    je .skip_tag_end
     mov byte [wb_in_table], 1
+    mov byte [wb_in_cell], 0
+    mov dword [wb_tbl_row_idx], 0
+    mov eax, [wb_left]
+    mov [wb_tbl_outer_l], eax
+    mov eax, [wb_right]
+    mov [wb_tbl_outer_r], eax
     call web_calc_table_cols
     jmp .skip_tag_end
 .tb_off:
+    cmp byte [wb_in_table], 0
+    je .skip_tag_end
+    call web_table_close_row
+    mov eax, [wb_tbl_outer_l]
+    mov [wb_left], eax
+    mov [wb_cx], eax
+    mov eax, [wb_tbl_outer_r]
+    mov [wb_right], eax
     mov byte [wb_in_table], 0
+    mov byte [wb_in_cell], 0
     add dword [wb_cy], 4
+    mov byte [wb_at_line_start], 1
     jmp .skip_tag_end
 
 .t_tr:
-    call web_newline
+    cmp byte [wb_in_table], 1
+    jne .skip_tag_end
     test dl, dl
     jnz .tr_close
+    ; Auto-close previous row if </tr> was omitted
+    cmp byte [wb_in_cell], 1
+    jne .tr_start
+    call web_table_close_row
+.tr_start:
+    mov eax, [wb_cy]
+    mov [wb_row_top_y], eax
+    add eax, 18
+    mov [wb_row_max_y], eax
     mov dword [wb_tbl_col], 0
+    inc dword [wb_tbl_row_idx]
     jmp .skip_tag_end
 .tr_close:
-    mov ebx, [wb_cy]
-    cmp ebx, [web_vp_y]
-    jl .skip_tag_end
-    mov edx, [web_vp_y]
-    add edx, [web_vp_h]
-    cmp ebx, edx
-    jge .skip_tag_end
-    push esi
-    mov eax, [wb_left]
-    mov ecx, [wb_right]
-    sub ecx, eax
-    mov esi, [thm_grid_line]
-    call gfx_hline
-    pop esi
+    call web_table_close_row
     jmp .skip_tag_end
 
 .t_th:
@@ -2827,28 +3448,58 @@ web_render_html:
     test dl, dl
     jnz .skip_tag_end
 .cell_snap:
+    cmp byte [wb_in_table], 1
+    jne .skip_tag_end
+    ; Finalize previous cell's height before switching to next column
+    cmp byte [wb_in_cell], 1
+    jne .cs_no_prev
+    mov eax, [wb_cy]
+    add eax, [wb_line_h]
+    cmp eax, [wb_row_max_y]
+    jbe .cs_no_prev
+    mov [wb_row_max_y], eax
+.cs_no_prev:
     mov eax, [wb_tbl_col]
     cmp eax, 6
     jae .cs_nx
     mov ebx, [wb_tbl_x + eax*4]
-    mov [wb_cx], ebx
-    ; Draw vertical divider for col > 0
-    test eax, eax
-    jz .cs_pad
+    mov ecx, [wb_tbl_w + eax*4]
+    lea edx, [ebx + 4]
+    mov [wb_left], edx
+    mov [wb_cx], edx
+    lea edx, [ebx + ecx - 4]
+    cmp edx, [wb_left]
+    ja .cs_rok
+    mov edx, [wb_left]
+    add edx, 24
+.cs_rok:
+    mov [wb_right], edx
+    mov edx, [wb_row_top_y]
+    mov [wb_cy], edx
+    mov dword [wb_line_h], 18
+    mov byte [wb_in_cell], 1
+    mov byte [wb_at_line_start], 1
+    ; Draw subtle tinted header bar for <th> cells
+    cmp byte [wb_th], 1
+    jne .cs_pad
+    cmp edx, [web_vp_y]
+    jl .cs_pad
     push esi
-    mov ebx, [wb_cy]
-    cmp ebx, [web_vp_y]
-    jl .cs_pd2
-    mov edx, [web_vp_y]
-    add edx, [web_vp_h]
-    cmp ebx, edx
-    jge .cs_pd2
-    mov eax, [wb_cx]
-    sub eax, 4
-    mov edx, 18
-    mov esi, [thm_grid_line]
-    call gfx_vline
-.cs_pd2:
+    mov esi, [web_vp_y]
+    add esi, [web_vp_h]
+    cmp edx, esi
+    pop esi
+    jge .cs_pad
+    push esi
+    mov eax, ebx
+    mov ebx, edx
+    mov edx, 20
+    mov esi, 0x00102838
+    cmp byte [theme_id], 1
+    jne .th_bg
+    mov esi, 0x00D8E4F0
+.th_bg:
+    call gfx_fill_rect
     pop esi
 .cs_pad:
     inc dword [wb_tbl_col]
@@ -2954,24 +3605,41 @@ web_render_html:
 .t_form:
     test dl, dl
     jnz .skip_tag_end
+    mov byte [web_form_method], 0
+    mov dword [web_hidden_cnt], 0
+    mov byte [web_form_is_pwd], 0
+    mov byte [web_fchk_present], 0
+    mov byte [web_form_action], 0
     mov edi, str_attr_action
     call web_get_attr
-    jnc .skip_tag_end
+    jnc .fm_meth
     push esi
     mov esi, edx
     mov edi, web_form_action
-    cmp ecx, 90
+    cmp ecx, 250
     jbe .fa_ok
-    mov ecx, 90
+    mov ecx, 250
 .fa_ok:
     rep movsb
     mov byte [edi], 0
     pop esi
+.fm_meth:
+    mov edi, str_attr_method
+    call web_get_attr
+    jnc .skip_tag_end
+    push esi
+    mov esi, edx
+    mov edi, str_val_post
+    call str_prefix_ci
+    pop esi
+    jnc .skip_tag_end
+    mov byte [web_form_method], 1
     jmp .skip_tag_end
 
 .t_input:
     test dl, dl
     jnz .skip_tag_end
+    mov byte [web_cur_inp_pwd], 0
     mov edi, str_attr_type
     call web_get_attr
     jnc .inp_text
@@ -2986,7 +3654,117 @@ web_render_html:
     mov edi, str_val_hidden
     call str_prefix_ci
     pop esi
-    jc .skip_tag_end
+    jc .inp_hidden
+    push esi
+    mov esi, edx
+    mov edi, str_val_password
+    call str_prefix_ci
+    pop esi
+    jc .inp_pwd
+    push esi
+    mov esi, edx
+    mov edi, str_val_checkbox
+    call str_prefix_ci
+    pop esi
+    jc .inp_checkbox
+    jmp .inp_text
+
+.inp_hidden:
+    mov eax, [web_hidden_cnt]
+    cmp eax, WEB_MAX_HIDDEN
+    jae .skip_tag_end
+    push esi
+    push eax
+    mov edi, str_attr_name
+    call web_get_attr
+    pop eax
+    jnc .ih_pop
+    mov edi, eax
+    shl edi, 5
+    add edi, web_hidden_names
+    cmp ecx, 30
+    jbe .ihn_ok
+    mov ecx, 30
+.ihn_ok:
+    push eax
+    mov esi, edx
+    rep movsb
+    mov byte [edi], 0
+    pop eax
+    pop esi
+    push esi
+    push eax
+    mov edi, str_attr_value
+    call web_get_attr
+    pop eax
+    jnc .ih_nov
+    mov edi, eax
+    shl edi, 6
+    add edi, web_hidden_vals
+    cmp ecx, 62
+    jbe .ihv_ok
+    mov ecx, 62
+.ihv_ok:
+    mov esi, edx
+    rep movsb
+    mov byte [edi], 0
+    jmp .ih_inc
+.ih_nov:
+    mov edi, eax
+    shl edi, 6
+    add edi, web_hidden_vals
+    mov byte [edi], 0
+.ih_inc:
+    inc dword [web_hidden_cnt]
+.ih_pop:
+    pop esi
+    jmp .skip_tag_end
+
+.inp_checkbox:
+    mov byte [web_fchk_present], 1
+    mov edi, str_attr_name
+    call web_get_attr
+    jnc .cb_draw
+    push esi
+    mov esi, edx
+    mov edi, web_fchk_name
+    cmp ecx, 24
+    jbe .cbn_ok
+    mov ecx, 24
+.cbn_ok:
+    rep movsb
+    mov byte [edi], 0
+    pop esi
+.cb_draw:
+    mov eax, [wb_cx]
+    mov ebx, [wb_cy]
+    mov [web_fchk_x1], eax
+    mov [web_fchk_y1], ebx
+    lea edx, [eax + 24]
+    mov [web_fchk_x2], edx
+    lea edx, [ebx + 18]
+    mov [web_fchk_y2], edx
+    cmp ebx, [web_vp_y]
+    jl .cb_adv
+    mov edx, [web_vp_y]
+    add edx, [web_vp_h]
+    cmp ebx, edx
+    jge .cb_adv
+    push esi
+    mov esi, str_chk_off
+    cmp byte [web_fchk_val], 1
+    jne .cb_s
+    mov esi, str_chk_on
+.cb_s:
+    mov edi, [thm_accent]
+    call gfx_draw_string
+    pop esi
+.cb_adv:
+    add dword [wb_cx], 28
+    jmp .skip_tag_end
+
+.inp_pwd:
+    mov byte [web_form_is_pwd], 1
 .inp_text:
     mov edi, str_attr_name
     call web_get_attr
@@ -3030,7 +3808,26 @@ web_render_html:
     call gfx_rect_outline
     add eax, 4
     add ebx, 3
+    cmp byte [web_form_is_pwd], 1
+    jne .it_plain
+    mov ecx, [web_form_val_len]
+    cmp ecx, 23
+    jbe .pw_l
+    mov ecx, 23
+.pw_l:
+    push edi
+    mov edi, web_pwd_mask
+    push ecx
+    mov al, '*'
+    rep stosb
+    mov byte [edi], 0
+    pop ecx
+    pop edi
+    mov esi, web_pwd_mask
+    jmp .it_str
+.it_plain:
     mov esi, web_form_val
+.it_str:
     mov edi, COL_BLACK
     call gfx_draw_string
     pop esi
@@ -3040,6 +3837,46 @@ web_render_html:
     jae .skip_tag_end
     mov dword [wb_line_h], 26
     jmp .skip_tag_end
+
+.t_button:
+    test dl, dl
+    jnz .skip_tag_end
+    ; Extract inner text of <button>Label</button> into web_sub_lbl
+    push esi
+.bt_gt:
+    mov al, [esi]
+    test al, al
+    jz .bt_def
+    inc esi
+    cmp al, '>'
+    jne .bt_gt
+    mov edi, web_sub_lbl
+    mov ecx, 20
+.bt_cp:
+    mov al, [esi]
+    test al, al
+    jz .bt_d
+    cmp al, '<'
+    je .bt_d
+    mov [edi], al
+    inc esi
+    inc edi
+    dec ecx
+    jnz .bt_cp
+.bt_d:
+    mov byte [edi], 0
+    cmp byte [web_sub_lbl], 0
+    jne .bt_ok
+.bt_def:
+    mov esi, str_inp_go
+    mov edi, web_sub_lbl
+    call copy_z_adv
+    mov byte [edi], 0
+.bt_ok:
+    mov esi, web_sub_lbl
+    call str_len
+    pop esi
+    jmp .sub_draw_btn
 
 .inp_submit:
     ; Use real value="..." label if present!
@@ -3065,6 +3902,7 @@ web_render_html:
     mov esi, web_sub_lbl
     call str_len
     pop esi
+.sub_draw_btn:
     lea ecx, [eax*8 + 20]              ; button width
     mov [wb_btn_w], ecx
     mov eax, [wb_cx]
@@ -3210,12 +4048,20 @@ web_render_html:
 ; ----------------------------------------------------------------------------
 web_newline:
     push eax
+    ; Margin collapsing: skip advancing if already at an empty line start
+    mov eax, [wb_cx]
+    cmp eax, [wb_left]
+    jne .adv
+    cmp byte [wb_at_line_start], 1
+    je .d
+.adv:
     mov eax, [wb_left]
     mov [wb_cx], eax
     mov eax, [wb_line_h]
     add [wb_cy], eax
     mov dword [wb_line_h], 18
     mov byte [wb_last_sp], 1
+    mov byte [wb_at_line_start], 1
     mov byte [wb_line_centered], 0
     ; Continue active <a> hitbox on new line
     cmp byte [wb_link], 1
@@ -3223,6 +4069,301 @@ web_newline:
     call web_alloc_link_slot
 .d:
     pop eax
+    ret
+
+; Finalize active table row: compute max cell Y, draw full-height dividers, restore bounds
+web_table_close_row:
+    pushad
+    mov eax, [wb_cy]
+    add eax, [wb_line_h]
+    cmp eax, [wb_row_max_y]
+    jbe .rm_ok
+    mov [wb_row_max_y], eax
+.rm_ok:
+    mov esi, [wb_row_top_y]
+    mov edi, [wb_row_max_y]
+    add edi, 2                          ; bottom Y of row
+    ; Draw vertical dividers between columns if row is visible
+    cmp edi, [web_vp_y]
+    jl .no_div
+    mov eax, [web_vp_y]
+    add eax, [web_vp_h]
+    cmp esi, eax
+    jge .no_div
+    mov ecx, 1
+.vd_l:
+    cmp ecx, [wb_tbl_cols]
+    jae .h_div
+    mov eax, [wb_tbl_x + ecx*4]
+    mov ebx, esi
+    mov edx, edi
+    sub edx, esi
+    push esi
+    mov esi, [thm_grid_line]
+    call gfx_vline
+    pop esi
+    inc ecx
+    jmp .vd_l
+.h_div:
+    mov eax, [wb_tbl_outer_l]
+    mov ebx, edi
+    mov ecx, [wb_tbl_outer_r]
+    sub ecx, eax
+    mov esi, [thm_grid_line]
+    call gfx_hline
+.no_div:
+    mov [wb_cy], edi
+    mov dword [wb_line_h], 18
+    mov eax, [wb_tbl_outer_l]
+    mov [wb_left], eax
+    mov [wb_cx], eax
+    mov eax, [wb_tbl_outer_r]
+    mov [wb_right], eax
+    mov byte [wb_in_cell], 0
+    mov byte [wb_at_line_start], 1
+    mov byte [wb_th], 0
+    popad
+    ret
+
+; Dillo-style mini CSS parser: scans <style>...</style> for simple selector { display:none } rules
+web_parse_css_blocks:
+    pushad
+    mov dword [css_rule_cnt], 0
+    mov esi, [html_body_ptr]
+    test esi, esi
+    jz .done
+.find_st:
+    mov al, [esi]
+    test al, al
+    jz .done
+    cmp al, '<'
+    jne .fnx
+    inc esi
+    mov edi, str_tg_style
+    call tag_match_ci
+    jnc .find_st
+.skip_gt:
+    lodsb
+    test al, al
+    jz .done
+    cmp al, '>'
+    jne .skip_gt
+    ; Parse rules inside <style> until </style>
+.rule_l:
+    mov al, [esi]
+    test al, al
+    jz .done
+    cmp al, '<'
+    jne .skip_ws
+    cmp byte [esi + 1], '/'
+    je .find_st
+    inc esi
+    jmp .rule_l
+.skip_ws:
+    cmp al, ' '
+    je .sw_n
+    cmp al, 9
+    je .sw_n
+    cmp al, 10
+    je .sw_n
+    cmp al, 13
+    jne .got_sel
+.sw_n:
+    inc esi
+    jmp .rule_l
+.got_sel:
+    ; Selector kind: '.' = class (2), '#' = id (3), else tag (1)
+    mov byte [css_tmp_kind], 1
+    cmp al, '.'
+    jne .chk_id
+    mov byte [css_tmp_kind], 2
+    inc esi
+    jmp .cp_sel
+.chk_id:
+    cmp al, '#'
+    jne .cp_sel
+    mov byte [css_tmp_kind], 3
+    inc esi
+.cp_sel:
+    mov edi, css_tmp_name
+    mov ecx, 26
+.cs_l:
+    mov al, [esi]
+    test al, al
+    jz .done
+    cmp al, '{'
+    je .cs_d
+    cmp al, ' '
+    je .cs_d
+    cmp al, ','
+    je .cs_d
+    cmp al, ':'
+    je .cs_d
+    mov [edi], al
+    inc esi
+    inc edi
+    dec ecx
+    jnz .cs_l
+.cs_d:
+    mov byte [edi], 0
+.find_brace:
+    mov al, [esi]
+    test al, al
+    jz .done
+    cmp al, '<'
+    je .find_st
+    inc esi
+    cmp al, '{'
+    jne .find_brace
+    ; Scan declaration block for "display:none" / "display: none"
+    xor bl, bl                          ; flags
+.dec_l:
+    mov al, [esi]
+    test al, al
+    jz .done
+    cmp al, '<'
+    je .find_st
+    cmp al, '}'
+    je .dec_end
+    mov edi, str_css_disp
+    call str_prefix_ci
+    jnc .dec_nx
+    add esi, 7
+.ds_sp:
+    mov al, [esi]
+    cmp al, ' '
+    je .ds_a
+    cmp al, ':'
+    je .ds_a
+    cmp al, 9
+    jne .ds_chk
+.ds_a:
+    inc esi
+    jmp .ds_sp
+.ds_chk:
+    mov edi, str_css_none
+    call str_prefix_ci
+    jnc .dec_nx
+    or bl, 1                            ; bit 0 = display:none
+.dec_nx:
+    inc esi
+    jmp .dec_l
+.dec_end:
+    inc esi
+    test bl, bl
+    jz .rule_l
+    mov ecx, [css_rule_cnt]
+    cmp ecx, CSS_MAX_RULES
+    jae .rule_l
+    imul edi, ecx, CSS_RULE_SZ
+    add edi, css_rules
+    mov al, [css_tmp_kind]
+    mov [edi + 0], al
+    mov [edi + 1], bl
+    push esi
+    mov esi, css_tmp_name
+    add edi, 12
+    call copy_z_adv
+    mov byte [edi], 0
+    pop esi
+    inc dword [css_rule_cnt]
+    jmp .rule_l
+.fnx:
+    inc esi
+    jmp .find_st
+.done:
+    popad
+    ret
+
+; Check if current open tag at ESI has inline style="display:none" or matches a CSS display:none rule
+web_check_display_none:
+    push eax
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+    ; 1. Inline style="...display:none..."
+    mov edi, str_attr_style
+    call web_get_attr
+    jnc .chk_class
+    push esi
+    mov esi, edx
+.is_l:
+    test ecx, ecx
+    jz .is_no
+    mov edi, str_css_disp
+    call str_prefix_ci
+    jnc .is_nx
+    add esi, 7
+.is_sp:
+    mov al, [esi]
+    cmp al, ' '
+    je .is_sa
+    cmp al, ':'
+    je .is_sa
+    jmp .is_ch
+.is_sa:
+    inc esi
+    jmp .is_sp
+.is_ch:
+    mov edi, str_css_none
+    call str_prefix_ci
+    pop esi
+    jc .yes
+    jmp .chk_class
+.is_nx:
+    inc esi
+    dec ecx
+    jmp .is_l
+.is_no:
+    pop esi
+
+.chk_class:
+    ; 2. Match class="..." against parsed CSS rules (kind == 2)
+    cmp dword [css_rule_cnt], 0
+    je .no
+    mov edi, str_attr_class
+    call web_get_attr
+    jnc .no
+    xor ebx, ebx
+.cr_l:
+    cmp ebx, [css_rule_cnt]
+    jae .no
+    imul eax, ebx, CSS_RULE_SZ
+    add eax, css_rules
+    cmp byte [eax + 0], 2
+    jne .cr_nx
+    test byte [eax + 1], 1
+    jz .cr_nx
+    push esi
+    push edi
+    mov esi, edx
+    lea edi, [eax + 12]
+    call str_prefix_ci
+    pop edi
+    pop esi
+    jc .yes
+.cr_nx:
+    inc ebx
+    jmp .cr_l
+.no:
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    pop eax
+    clc
+    ret
+.yes:
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    pop eax
+    stc
     ret
 
 web_alloc_link_slot:
@@ -3369,59 +4510,149 @@ web_center_current_line:
     popad
     ret
 
-; Peeks ahead from ESI inside <table> to count columns in first <tr> -> fills wb_tbl_x[0..5]
+; Dillo-style two-pass table column auto-width measurement
+; Scans up to 16 rows in current <table>...</table> -> fills wb_tbl_w[0..5] & wb_tbl_x[0..5]
 web_calc_table_cols:
     pushad
+    xor eax, eax
+    mov ecx, 6
+    mov edi, wb_tbl_maxc
+    rep stosd
     mov dword [wb_tbl_cols], 0
-    xor ecx, ecx
+    xor ecx, ecx                        ; current col in row
+    xor ebp, ebp                        ; rows scanned
+    xor bl, bl                          ; inside tag flag
+    xor bh, bh                          ; inside cell flag
+    xor edx, edx                        ; current cell char count
 .scan:
     mov al, [esi]
     test al, al
     jz .layout
     cmp al, '<'
-    jne .nx
+    jne .not_lt
     inc esi
-    mov edi, str_tg_th
-    call tag_match_ci
-    jc .inc_c
-    mov edi, str_tg_td
-    call tag_match_ci
-    jc .inc_c
     cmp byte [esi], '/'
-    jne .scan
+    jne .open_t
     inc esi
-    mov edi, str_tg_tr
+    mov edi, str_tg_table
     call tag_match_ci
     jc .layout
-    jmp .scan
-.inc_c:
-    inc ecx
+    mov edi, str_tg_tr
+    call tag_match_ci
+    jc .end_row
+    mov edi, str_tg_td
+    call tag_match_ci
+    jc .end_cell
+    mov edi, str_tg_th
+    call tag_match_ci
+    jc .end_cell
+    jmp .sk_gt
+.open_t:
+    mov edi, str_tg_tr
+    call tag_match_ci
+    jc .start_row
+    mov edi, str_tg_td
+    call tag_match_ci
+    jc .start_cell
+    mov edi, str_tg_th
+    call tag_match_ci
+    jc .start_cell
+    jmp .sk_gt
+.start_row:
+    xor ecx, ecx
+    jmp .sk_gt
+.end_row:
+    inc ebp
+    cmp ebp, 16
+    jae .layout
+    jmp .sk_gt
+.start_cell:
+    mov bh, 1
+    xor edx, edx
+    jmp .sk_gt
+.end_cell:
     cmp ecx, 6
-    jb .scan
-    jmp .layout
+    jae .ec_d
+    cmp edx, [wb_tbl_maxc + ecx*4]
+    jbe .ec_i
+    mov [wb_tbl_maxc + ecx*4], edx
+.ec_i:
+    inc ecx
+    cmp ecx, [wb_tbl_cols]
+    jbe .ec_d
+    mov [wb_tbl_cols], ecx
+.ec_d:
+    xor bh, bh
+    xor edx, edx
+.sk_gt:
+    mov al, [esi]
+    test al, al
+    jz .layout
+    inc esi
+    cmp al, '>'
+    jne .sk_gt
+    jmp .scan
+.not_lt:
+    cmp bh, 1
+    jne .nx
+    cmp al, 10
+    je .nx
+    cmp al, 13
+    je .nx
+    inc edx
 .nx:
     inc esi
     jmp .scan
+
 .layout:
-    cmp ecx, 0
-    jne .c_ok
+    mov ecx, [wb_tbl_cols]
+    test ecx, ecx
+    jnz .c_ok
     mov ecx, 3
-.c_ok:
     mov [wb_tbl_cols], ecx
-    mov eax, [wb_right]
-    sub eax, [wb_left]
-    xor edx, edx
-    div ecx                             ; col width
-    mov ebx, eax
-    mov eax, [wb_left]
-    xor ecx, ecx
-.fill:
-    cmp ecx, 6
+.c_ok:
+    ; Clamp each column weight to [6..40] chars & sum weights
+    xor eax, eax                        ; total weight
+    xor ebx, ebx
+.wt_l:
+    cmp ebx, ecx
+    jae .alloc_w
+    mov edx, [wb_tbl_maxc + ebx*4]
+    cmp edx, 6
+    jae .w_lo
+    mov edx, 6
+.w_lo:
+    cmp edx, 40
+    jbe .w_hi
+    mov edx, 40
+.w_hi:
+    mov [wb_tbl_maxc + ebx*4], edx
+    add eax, edx
+    inc ebx
+    jmp .wt_l
+
+.alloc_w:
+    mov [wb_tbl_wsum], eax
+    mov ebp, [wb_tbl_outer_r]
+    sub ebp, [wb_tbl_outer_l]           ; total available width px
+    mov edi, [wb_tbl_outer_l]           ; current x cursor
+    xor ebx, ebx
+.aw_l:
+    cmp ebx, ecx
     jae .done
-    mov [wb_tbl_x + ecx*4], eax
-    add eax, ebx
-    inc ecx
-    jmp .fill
+    mov [wb_tbl_x + ebx*4], edi
+    mov eax, [wb_tbl_maxc + ebx*4]
+    imul eax, ebp
+    xor edx, edx
+    div dword [wb_tbl_wsum]
+    cmp eax, 48                         ; min col width 48px
+    jae .aw_min
+    mov eax, 48
+.aw_min:
+    mov [wb_tbl_w + ebx*4], eax
+    add edi, eax
+    inc ebx
+    jmp .aw_l
 .done:
     popad
     ret
@@ -3711,7 +4942,26 @@ web_decode_entity:
     mov esi, edx
     cmp eax, 126
     jbe .n_ok
+    cmp eax, 160
+    jne .n_sq
+    mov eax, ' '
+    jmp .n_ok
+.n_sq:
+    cmp eax, 8216
+    je .n_ap
+    cmp eax, 8217
+    je .n_ap
+    cmp eax, 8220
+    je .n_dq
+    cmp eax, 8221
+    je .n_dq
     mov eax, '-'
+    jmp .n_ok
+.n_ap:
+    mov eax, "'"
+    jmp .n_ok
+.n_dq:
+    mov eax, '"'
 .n_ok:
     pop edx
     pop ebx
@@ -3789,7 +5039,8 @@ web_img_loaded_cnt: dd 0
 img_use_tls:        db 0
 img_port:           dw 80
 img_path_ptr:       dd 0
-img_host_buf:       times 48 db 0
+img_host_buf:       times WEB_HOST_MAX db 0
+img_path_buf:       times WEB_URL_MAX db 0
 
 wb_link_slot:       dd 0
 wb_attr_needle:     dd 0
@@ -3802,14 +5053,45 @@ wb_cur_flags:       dd 0
 wb_ol_num:          dd 0
 wb_tbl_cols:        dd 0
 wb_tbl_col:         dd 0
+wb_tbl_row_idx:     dd 0
+wb_tbl_outer_l:     dd 0
+wb_tbl_outer_r:     dd 0
+wb_row_top_y:       dd 0
+wb_row_max_y:       dd 0
+wb_tbl_wsum:        dd 1
+wb_tbl_maxc:        times 6 dd 0
+wb_tbl_w:           times 6 dd 0
 wb_tbl_x:           times 6 dd 0
+wb_in_cell:         db 0
+wb_at_line_start:   db 1
 wb_col_sp:          dd 0
 wb_col_stack:       times WEB_COL_STACK_MAX dd 0
-web_hidden_cnt:     dd 0
+wb_hide_depth:      dd 0
+wb_page_fg:         dd 0
+wb_page_link:       dd 0
+css_rule_cnt:       dd 0
+css_tmp_kind:       db 0
+css_tmp_name:       times 32 db 0
+css_rules:          times (CSS_MAX_RULES * CSS_RULE_SZ) db 0
 
+web_hidden_cnt:     dd 0
+web_hidden_names:   times (WEB_MAX_HIDDEN * 32) db 0
+web_hidden_vals:    times (WEB_MAX_HIDDEN * 64) db 0
 web_form_present:   db 0
 web_form_focus:     db 0
+web_form_method:    db 0
+web_req_is_post:    db 0
+web_form_is_pwd:    db 0
+web_cur_inp_pwd:    db 0
+web_fchk_present:   db 0
+web_fchk_val:       db 0
+web_fchk_name:      times 28 db 0
+web_fchk_x1:        dd 0
+web_fchk_y1:        dd 0
+web_fchk_x2:        dd 0
+web_fchk_y2:        dd 0
 web_form_val_len:   dd 0
+web_form_body_len:  dd 0
 web_fbox_x1:        dd 0
 web_fbox_y1:        dd 0
 web_fbox_x2:        dd 0
@@ -3818,10 +5100,13 @@ web_fbtn_x1:        dd 0
 web_fbtn_y1:        dd 0
 web_fbtn_x2:        dd 0
 web_fbtn_y2:        dd 0
-web_form_action:    times 96 db 0
+web_form_action:    times 256 db 0
 web_form_name:      times 28 db 0
 web_form_val:       times 64 db 0
+web_form_body:      times 512 db 0
+web_pwd_mask:       times 28 db 0
 web_sub_lbl:        times 24 db 0
+web_hover_buf:      times 36 db 0
 
 web_vp_x:           dd 0
 web_vp_y:           dd 0
@@ -3854,16 +5139,45 @@ wb_last_sp:         db 1
 wb_cur_href:        dd 0
 wb_cur_hlen:        dd 0
 
-web_url_buf:        times 128 db 0
-web_redir_buf:      times 128 db 0
-web_res_url:        times 128 db 0
-web_tmp_src:        times 128 db 0
-web_host_buf:       times 48 db 0
+web_url_buf:        times WEB_URL_MAX db 0
+web_redir_buf:      times WEB_URL_MAX db 0
+web_res_url:        times WEB_URL_MAX db 0
+web_tmp_src:        times WEB_URL_MAX db 0
+web_path_buf:       times WEB_URL_MAX db 0
+web_host_buf:       times WEB_HOST_MAX db 0
 web_page_title:     times 40 db 0
 web_saved_status:   times 44 db 0
 web_hist_buf:       times (WEB_HIST_MAX * WEB_HIST_SZ) db 0
 web_links:          times (WEB_MAX_LINKS * WEB_LINK_SZ) db 0
 web_bkm_raw:        times 4096 db 0
+
+str_sch_js:         db "javascript:", 0
+str_sch_mailto:     db "mailto:", 0
+str_sch_tel:        db "tel:", 0
+str_sch_data:       db "data:", 0
+str_hdr_form_ct:    db "Content-Type: application/x-www-form-urlencoded", 13, 10, 0
+str_eq_on:          db "=on", 0
+str_chk_off:        db "[ ]", 0
+str_chk_on:         db "[x]", 0
+str_css_disp:       db "display", 0
+str_css_none:       db "none", 0
+str_tg_body:        db "body", 0
+str_tg_button:      db "button", 0
+str_attr_method:    db "method=", 0
+str_attr_style:     db "style=", 0
+str_attr_class:     db "class=", 0
+str_attr_text:      db "text=", 0
+str_attr_link:      db "link=", 0
+str_val_post:       db "post", 0
+str_val_password:   db "password", 0
+str_val_checkbox:   db "checkbox", 0
+
+str_dnse_1:         db "<html><head><title>DNS Error</title></head><body><h1>DNS Lookup Failed</h1><hr><p>Host: <b>", 0
+str_dnse_2:         db "</b><br>DNS Server: <code>", 0
+str_dnse_3:         db "</code> | Client IP: <code>", 0
+str_dnse_4:         db "</code><br>Stage/Err: <code>", 0
+str_dnse_5:         db "</code> | RCODE: <code>", 0
+str_dnse_6:         db "</code></p><p>Try <code>dns</code> or <code>dhcp</code> in Terminal.</p></body></html>", 0
 
 str_web_home_url:   db "about:hackos", 0
 str_web_bkm_url:    db "about:bookmarks", 0
@@ -3976,26 +5290,28 @@ str_bkm_li_close:   db "</a></li>", 0
 str_bkm_ftr_html:
     db "</ul><hr><p>Click <b>*</b> on any page to save to <code>bookmarks.txt</code>.</p></body></html>", 0
 str_bkm_default:
-    db "https://example.com|Example Domain (TLS 1.3)", 10
     db "http://frogfind.com|FrogFind Search (GIF!)", 10
     db "http://68k.news|68k News Headlines", 10
+    db "https://lite.duckduckgo.com/lite/|DuckDuckGo Lite (TLS 1.3)", 10
+    db "https://example.com|Example Domain (TLS 1.3)", 10
     db "file://index.htm|HackFS Local Home", 10, 0
 
 html_home_doc:
-    db "<html><head><title>HackOS Web v0.9</title></head><body>"
-    db '<center><h1><font color="#00F0FF">HackOS</font> Browser v0.9</h1></center>'
-    db '<center><img src="about:logo.gif" alt="GIF"> <img src="about:badge.png" alt="PNG"> <img src="about:chip.bmp" alt="BMP"></center>'
-    db '<center><small>Decoded natively: <b>GIF89a</b> &bull; <b>PNG (zlib)</b> &bull; <b>24-bit BMP</b></small></center>'
+    db "<html><head><title>HackOS Web v0.10</title></head><body>"
+    db '<center><h1><font color="#00F0FF">HackOS</font> Browser v0.10</h1></center>'
+    db '<center><img src="about:logo.gif" alt="GIF"> <img src="about:badge.png" alt="PNG"> <img src="about:chip.bmp" alt="BMP"> <img src="about:photo.jpg" alt="JPG"></center>'
+    db '<center><small>Decoded natively: <b>GIF89a</b> &bull; <b>PNG</b> &bull; <b>BMP</b> &bull; <b>Baseline JPEG</b></small></center>'
     db "<hr>"
-    db "<p>Rich styles: <b>Bold</b>, <i>Italic</i>, <u>Underline</u>, <s>Strike</s>, <mark>Highlight</mark>, <code>code</code>!</p>"
+    db "<p>Dillo-style tables &amp; CSS + Arachne forms + 16-entry DNS cache!</p>"
     db "<table><tr><th>Site</th><th>Proto</th><th>Highlights</th></tr>"
     db '<tr><td><a href="http://frogfind.com">frogfind.com</a></td><td>HTTP</td><td>Centered + live GIF logo!</td></tr>'
     db '<tr><td><a href="http://68k.news">68k.news</a></td><td>HTTP</td><td>Word-wrap + clean UTF-8</td></tr>'
+    db '<tr><td><a href="https://lite.duckduckgo.com/lite/">DDG Lite</a></td><td>TLS 1.3</td><td>Search + POST + tables</td></tr>'
     db '<tr><td><a href="https://example.com">example.com</a></td><td>TLS 1.3</td><td>Encrypted HTTPS 200 OK</td></tr>'
     db '<tr><td><a href="file://index.htm">index.htm</a></td><td>HackFS</td><td>Local editable HTML page</td></tr>'
     db "</table>"
     db '<form action="http://frogfind.com/"><center>Search: <input type="text" name="q"> <input type="submit" value="Ribbbit!"></center></form>'
-    db "<blockquote><b>Tip:</b> Click <b>Img</b> to toggle inline images, <b>*</b> to bookmark, or <b>HTML</b> to edit!</blockquote>"
+    db "<blockquote><b>Tip:</b> Hover any link to preview URL. Run <code>dns</code> in Terminal to inspect cache!</blockquote>"
     db "</body></html>", 0
 
 html_err_doc:

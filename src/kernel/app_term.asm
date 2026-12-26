@@ -867,6 +867,110 @@ cmd_nslookup:
     call term_print
     ret
 
+cmd_dns:
+    cmp byte [esi], 0
+    je .dns_list
+    mov edi, str_dns_flush
+    call str_icmp_eq
+    jnc .dns_query
+    call net_dns_cache_flush
+    mov esi, str_dns_flushed
+    mov al, 2
+    call term_print
+    ret
+
+.dns_list:
+    mov edi, term_tmp_line
+    mov esi, str_dns_srv_lbl
+    call copy_z_adv
+    mov eax, [net_dns_ip]
+    call net_fmt_ip
+    mov esi, term_tmp_line
+    mov al, 1
+    call term_print
+
+    xor ecx, ecx
+    xor ebx, ebx
+.dl_l:
+    cmp ecx, DNS_CACHE_MAX
+    jae .dl_end
+    imul edx, ecx, DNS_CACHE_SZ
+    add edx, dns_cache
+    cmp byte [edx + 0], 1
+    jne .dl_nx
+    inc ebx
+    push ecx
+    push ebx
+    mov edi, term_tmp_line
+    mov byte [edi], ' '
+    mov byte [edi + 1], ' '
+    add edi, 2
+    lea esi, [edx + 12]
+    call copy_z_adv
+    mov byte [edi], ' '
+    mov byte [edi + 1], '='
+    mov byte [edi + 2], ' '
+    add edi, 3
+    mov eax, [edx + 4]
+    call net_fmt_ip
+    mov esi, term_tmp_line
+    mov al, 2
+    call term_print
+    pop ebx
+    pop ecx
+.dl_nx:
+    inc ecx
+    jmp .dl_l
+.dl_end:
+    test ebx, ebx
+    jnz .dl_ret
+    mov esi, str_dns_empty
+    mov al, 0
+    call term_print
+.dl_ret:
+    ret
+
+.dns_query:
+    call net_dns_resolve
+    jnc .dq_fail
+    mov edi, term_tmp_line
+    call net_fmt_ip
+    push esi
+    mov esi, term_tmp_line
+    call str_len
+    add edi, eax
+    mov esi, str_dns_tag_live
+    cmp byte [dns_last_cached], 1
+    jne .dq_t
+    mov esi, str_dns_tag_cache
+.dq_t:
+    call copy_z_adv
+    mov byte [edi], 0
+    pop esi
+    mov esi, term_tmp_line
+    mov al, 2
+    call term_print
+    ret
+.dq_fail:
+    mov edi, term_tmp_line
+    mov esi, str_dns_err_pfx
+    call copy_z_adv
+    movzx eax, byte [dns_last_err]
+    call fmt_dec
+    push esi
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov esi, str_dns_rc_lbl
+    call copy_z_adv
+    movzx eax, byte [dns_last_rcode]
+    call fmt_dec
+    pop esi
+    mov esi, term_tmp_line
+    mov al, 4
+    call term_print
+    ret
+
 cmd_browse:
     cmp byte [esi], 0
     je .open_only
@@ -1496,6 +1600,7 @@ term_cmd_table:
     dd str_c_inst,   cmd_install,   str_h_inst
     dd str_c_dhcp,   cmd_dhcp,      str_h_dhcp
     dd str_c_ns,     cmd_nslookup,  str_h_ns
+    dd str_c_dns,    cmd_dns,       str_h_dns
     dd str_c_arp,    cmd_arp,       str_h_arp
     dd str_c_browse, cmd_browse,    str_h_browse
     dd str_c_disk,   cmd_diskinfo,  str_h_disk
@@ -1543,6 +1648,16 @@ str_c_dhcp:     db "dhcp", 0
 str_h_dhcp:     db "request IP via DHCP", 0
 str_c_ns:       db "nslookup", 0
 str_h_ns:       db "<host> resolve DNS", 0
+str_c_dns:      db "dns", 0
+str_h_dns:      db "[flush|<host>] cache", 0
+str_dns_flush:  db "flush", 0
+str_dns_flushed: db "DNS cache flushed.", 0
+str_dns_srv_lbl: db "DNS server: ", 0
+str_dns_empty:  db "  (cache empty)", 0
+str_dns_tag_cache: db " (cached)", 0
+str_dns_tag_live:  db " (live)", 0
+str_dns_err_pfx:   db "DNS fail err=", 0
+str_dns_rc_lbl:    db " rcode=", 0
 str_wf_fw:      db "  FW ipw2200-bss.fw: ", 0
 str_wf_bytes:   db " bytes", 0
 str_wf_rf_ok:   db "  RF Switch: RADIO ON", 0
@@ -1605,7 +1720,7 @@ str_h_cls:      db "clear screen", 0
 str_c_reb:      db "reboot", 0
 str_h_reb:      db "restart machine", 0
 
-str_tm_ban1:    db "HackOS Shell v0.8 // TLS 1.3 + Gemini + HackFS", 0
+str_tm_ban1:    db "HackOS Shell v0.10 // TLS 1.3 + DNS Cache + JPEG", 0
 str_c_gem:      db "gemini", 0
 str_h_gem:      db "[key <k>|model <0-3>|ask <p>]", 0
 str_c_inst:     db "install", 0

@@ -14,7 +14,7 @@ IMG_MAX_SLOTS       equ 8
 IMG_SLOT_PIX_SZ     equ 262144          ; 256 KB (max 65,536 pixels)
 IMG_MAX_W           equ 320
 IMG_MAX_H           equ 200
-IMG_SLOT_SZ         equ 144             ; used(1), ok(1), pad(2), w(4), h(4), pix_ptr(4), url(128)
+IMG_SLOT_SZ         equ 272             ; used(1), ok(1), pad(2), w(4), h(4), pix_ptr(4), url(256)
 IS_USED             equ 0
 IS_OK               equ 1
 IS_W                equ 4
@@ -110,7 +110,7 @@ img_cache_alloc:
     push esi
     push edi
     add edi, IS_URL
-    mov ecx, 126
+    mov ecx, 254
 .cu:
     lodsb
     test al, al
@@ -150,6 +150,9 @@ img_decode_into_slot:
     ; Check "\x89PNG"
     cmp dword [esi], 0x474E5089
     je .do_png
+    ; Check "\xFF\xD8" (JPEG SOI)
+    cmp word [esi], 0xD8FF
+    je .do_jpg
     jmp .fail
 
 .do_gif:
@@ -162,6 +165,10 @@ img_decode_into_slot:
     jmp .fail
 .do_png:
     call img_decode_png
+    jc .ok
+    jmp .fail
+.do_jpg:
+    call img_decode_jpeg
     jc .ok
 .fail:
     popad
@@ -1545,7 +1552,955 @@ inf_decode_sym:
     ret
 
 ; ============================================================================
-; 5. Embedded Assets & Boot Self-Test (GIF + PNG + BMP)
+; 4. Pure-Assembly Baseline JPEG Decoder (ChaN TJpgDec / ITU-T T.81)
+; ============================================================================
+; Supports: SOF0 Baseline Sequential DCT, 8-bit precision, grayscale (1 comp)
+;           or YCbCr (3 comp: 4:4:4, 4:2:2, 4:2:0), DQT (8/16-bit), DHT, DRI.
+; Workspace inside IMG_WORK_BUF (0x00A00000):
+;   +0x0000: jpg_qt[4][64] dwords    (1024 B)
+;   +0x0400: jpg_huff[8][512]        (4096 B: mincode[17] dd, maxcode[17] dd, valptr[17] dd, huffval[256] db)
+;   +0x1400: jpg_mcu[6][64] dwords   (1536 B: up to 4 Y + 1 Cb + 1 Cr)
+;   +0x1A00: jpg_idct_tmp[64] dwords (256 B)
+; ============================================================================
+JPG_QT_PTR          equ (IMG_WORK_BUF + 0x0000)
+JPG_HUFF_PTR        equ (IMG_WORK_BUF + 0x0400)
+JPG_MCU_PTR         equ (IMG_WORK_BUF + 0x1400)
+JPG_IDCT_TMP        equ (IMG_WORK_BUF + 0x1A00)
+
+img_decode_jpeg:
+    pushad
+    lea eax, [esi + ecx]
+    mov [jpg_end], eax
+    mov [jpg_ptr], esi
+
+    ; Reset JPEG state & clear workspace tables (0x1C00 bytes)
+    mov edi, IMG_WORK_BUF
+    xor eax, eax
+    mov ecx, 0x1C00 / 4
+    rep stosd
+    mov dword [jpg_w], 0
+    mov dword [jpg_h], 0
+    mov dword [jpg_ncomp], 0
+    mov dword [jpg_hmax], 1
+    mov dword [jpg_vmax], 1
+    mov dword [jpg_rst_int], 0
+    mov dword [jpg_bb], 0
+    mov dword [jpg_bc], 0
+    mov byte [jpg_hit_marker], 0
+    mov byte [jpg_got_sof], 0
+    mov dword [jpg_dc_pred + 0], 0
+    mov dword [jpg_dc_pred + 4], 0
+    mov dword [jpg_dc_pred + 8], 0
+
+    ; Verify SOI (FF D8)
+    add esi, 2
+    mov [jpg_ptr], esi
+
+    ; Marker scan loop
+.mk_loop:
+    mov esi, [jpg_ptr]
+    cmp esi, [jpg_end]
+    jae .fail
+    lodsb
+    cmp al, 0xFF
+    jne .mk_loop
+.mk_ff:
+    cmp esi, [jpg_end]
+    jae .fail
+    lodsb
+    cmp al, 0xFF
+    je .mk_ff                           ; skip 0xFF fill bytes
+    cmp al, 0x00
+    je .mk_loop
+    cmp al, 0xD9                        ; EOI
+    je .fail
+    cmp al, 0xD8                        ; SOI
+    je .mk_loop
+    mov [jpg_ptr], esi
+
+    ; Segment markers with 2-byte length
+    cmp al, 0xDB                        ; DQT
+    je .mk_dqt
+    cmp al, 0xC0                        ; SOF0 (Baseline DCT)
+    je .mk_sof0
+    cmp al, 0xC2                        ; SOF2 (Progressive - unsupported)
+    je .fail
+    cmp al, 0xC4                        ; DHT
+    je .mk_dht
+    cmp al, 0xDD                        ; DRI
+    je .mk_dri
+    cmp al, 0xDA                        ; SOS (start of entropy scan)
+    je .mk_sos
+    ; Skip other marker segment (APP0..15, COM, etc.)
+    call jpg_read_be16
+    jnc .fail
+    cmp eax, 2
+    jb .fail
+    sub eax, 2
+    add [jpg_ptr], eax
+    jmp .mk_loop
+
+.mk_dqt:
+    call jpg_read_be16
+    jnc .fail
+    cmp eax, 2
+    jb .fail
+    mov edx, [jpg_ptr]
+    add edx, eax
+    sub edx, 2                          ; segment end
+    cmp edx, [jpg_end]
+    ja .fail
+    mov [jpg_seg_end], edx
+.dqt_tbl:
+    mov esi, [jpg_ptr]
+    cmp esi, [jpg_seg_end]
+    jae .mk_loop
+    lodsb
+    mov [jpg_ptr], esi
+    mov bl, al
+    shr bl, 4                           ; Pq (0=8-bit, 1=16-bit)
+    and al, 0x03                        ; Tq (0..3)
+    movzx eax, al
+    shl eax, 8                          ; * 256 bytes (64 dwords)
+    lea edi, [JPG_QT_PTR + eax]
+    xor ecx, ecx
+.dqt_val:
+    cmp ecx, 64
+    jae .dqt_tbl
+    test bl, bl
+    jnz .dqt_16
+    mov esi, [jpg_ptr]
+    cmp esi, [jpg_seg_end]
+    jae .fail
+    movzx eax, byte [esi]
+    inc dword [jpg_ptr]
+    jmp .dqt_st
+.dqt_16:
+    call jpg_read_be16
+    jnc .fail
+.dqt_st:
+    mov [edi + ecx*4], eax
+    inc ecx
+    jmp .dqt_val
+
+.mk_sof0:
+    call jpg_read_be16
+    jnc .fail
+    cmp eax, 8
+    jb .fail
+    mov esi, [jpg_ptr]
+    lea edx, [esi + eax - 2]
+    cmp edx, [jpg_end]
+    ja .fail
+    mov [jpg_seg_end], edx
+    ; Precision must be 8
+    cmp byte [esi], 8
+    jne .fail
+    inc esi
+    movzx eax, byte [esi]
+    shl eax, 8
+    movzx ebx, byte [esi + 1]
+    or eax, ebx
+    mov [jpg_h], eax
+    add esi, 2
+    movzx eax, byte [esi]
+    shl eax, 8
+    movzx ebx, byte [esi + 1]
+    or eax, ebx
+    mov [jpg_w], eax
+    add esi, 2
+    movzx ecx, byte [esi]
+    inc esi
+    mov [jpg_ncomp], ecx
+    cmp ecx, 1
+    je .sof_cok
+    cmp ecx, 3
+    jne .fail
+.sof_cok:
+    cmp dword [jpg_w], 0
+    je .fail
+    cmp dword [jpg_h], 0
+    je .fail
+    mov dword [jpg_hmax], 1
+    mov dword [jpg_vmax], 1
+    xor ebx, ebx
+.sof_comp:
+    cmp ebx, [jpg_ncomp]
+    jae .sof_done
+    mov al, [esi + 0]                   ; component ID
+    mov [jpg_cid + ebx], al
+    mov al, [esi + 1]                   ; (H << 4) | V
+    mov dl, al
+    shr dl, 4
+    and al, 0x0F
+    cmp dl, 1
+    jb .fail
+    cmp dl, 2
+    ja .fail
+    cmp al, 1
+    jb .fail
+    cmp al, 2
+    ja .fail
+    mov [jpg_hsamp + ebx], dl
+    mov [jpg_vsamp + ebx], al
+    movzx edx, dl
+    cmp edx, [jpg_hmax]
+    jbe .sh_ok
+    mov [jpg_hmax], edx
+.sh_ok:
+    movzx eax, al
+    cmp eax, [jpg_vmax]
+    jbe .sv_ok
+    mov [jpg_vmax], eax
+.sv_ok:
+    mov al, [esi + 2]                   ; QT selector
+    and al, 0x03
+    mov [jpg_qt_sel + ebx], al
+    add esi, 3
+    inc ebx
+    jmp .sof_comp
+.sof_done:
+    mov eax, [jpg_seg_end]
+    mov [jpg_ptr], eax
+    ; Verify only Y can be subsampled (total blocks <= 6)
+    cmp dword [jpg_ncomp], 3
+    jne .sof_mcus
+    cmp byte [jpg_hsamp + 1], 1
+    jne .fail
+    cmp byte [jpg_vsamp + 1], 1
+    jne .fail
+    cmp byte [jpg_hsamp + 2], 1
+    jne .fail
+    cmp byte [jpg_vsamp + 2], 1
+    jne .fail
+.sof_mcus:
+    mov eax, [jpg_hmax]
+    shl eax, 3
+    mov [jpg_mcu_w], eax
+    mov eax, [jpg_vmax]
+    shl eax, 3
+    mov [jpg_mcu_h], eax
+    mov eax, [jpg_w]
+    add eax, [jpg_mcu_w]
+    dec eax
+    xor edx, edx
+    div dword [jpg_mcu_w]
+    mov [jpg_mcus_x], eax
+    mov eax, [jpg_h]
+    add eax, [jpg_mcu_h]
+    dec eax
+    xor edx, edx
+    div dword [jpg_mcu_h]
+    mov [jpg_mcus_y], eax
+    ; Compute auto-downscale factor <= 320x200
+    mov eax, [jpg_w]
+    mov ebx, [jpg_h]
+    call img_calc_scale
+    mov edi, [img_cur_slot]
+    mov eax, [img_dst_w]
+    mov [edi + IS_W], eax
+    mov eax, [img_dst_h]
+    mov [edi + IS_H], eax
+    mov byte [jpg_got_sof], 1
+    jmp .mk_loop
+
+.mk_dht:
+    call jpg_read_be16
+    jnc .fail
+    cmp eax, 2
+    jb .fail
+    mov edx, [jpg_ptr]
+    add edx, eax
+    sub edx, 2
+    cmp edx, [jpg_end]
+    ja .fail
+    mov [jpg_seg_end], edx
+.dht_tbl:
+    mov esi, [jpg_ptr]
+    cmp esi, [jpg_seg_end]
+    jae .mk_loop
+    lodsb
+    mov [jpg_ptr], esi
+    mov bl, al
+    shr bl, 4                           ; Tc (0=DC, 1=AC)
+    and al, 0x03                        ; Th (0..3)
+    cmp bl, 1
+    ja .fail
+    movzx eax, al
+    test bl, bl
+    jz .dht_dc
+    add eax, 4                          ; AC tables at index 4..7
+.dht_dc:
+    shl eax, 9                          ; * 512 bytes
+    lea edi, [JPG_HUFF_PTR + eax]
+    ; Save 16-byte BITS array on stack/var
+    mov esi, [jpg_ptr]
+    lea edx, [esi + 16]
+    cmp edx, [jpg_seg_end]
+    ja .fail
+    push edi
+    mov edi, jpg_bits
+    mov ecx, 16
+    rep movsb
+    pop edi
+    mov [jpg_ptr], esi
+
+    ; Build ITU-T T.81 canonical mincode[1..16], maxcode[1..16], valptr[1..16]
+    xor eax, eax                        ; code = 0
+    xor edx, edx                        ; k = 0 (huffval index)
+    mov ecx, 1                          ; bit length i = 1..16
+.dht_bl:
+    movzx ebx, byte [jpg_bits + ecx - 1]
+    test ebx, ebx
+    jz .dht_empty
+    mov [edi + 136 + ecx*4], edx        ; valptr[i] = k
+    mov [edi + 0 + ecx*4], eax          ; mincode[i] = code
+    add eax, ebx
+    dec eax
+    mov [edi + 68 + ecx*4], eax         ; maxcode[i] = code + count - 1
+    inc eax
+    add edx, ebx
+    jmp .dht_next
+.dht_empty:
+    mov dword [edi + 68 + ecx*4], -1    ; maxcode[i] = -1 (none)
+.dht_next:
+    shl eax, 1
+    inc ecx
+    cmp ecx, 16
+    jbe .dht_bl
+
+    ; Copy k huffval bytes (cap 256)
+    cmp edx, 256
+    ja .fail
+    mov esi, [jpg_ptr]
+    lea ecx, [esi + edx]
+    cmp ecx, [jpg_seg_end]
+    ja .fail
+    push edi
+    add edi, 204
+    mov ecx, edx
+    rep movsb
+    pop edi
+    mov [jpg_ptr], esi
+    jmp .dht_tbl
+
+.mk_dri:
+    call jpg_read_be16
+    jnc .fail
+    cmp eax, 4
+    jb .fail
+    call jpg_read_be16
+    jnc .fail
+    mov [jpg_rst_int], eax
+    jmp .mk_loop
+
+.mk_sos:
+    cmp byte [jpg_got_sof], 1
+    jne .fail
+    call jpg_read_be16
+    jnc .fail
+    mov esi, [jpg_ptr]
+    lea edx, [esi + eax - 2]
+    cmp edx, [jpg_end]
+    ja .fail
+    mov [jpg_seg_end], edx
+    movzx ecx, byte [esi]               ; Ns
+    inc esi
+    xor ebx, ebx
+.sos_c:
+    cmp ebx, ecx
+    jae .sos_done
+    mov al, [esi + 0]                   ; Cs
+    mov ah, [esi + 1]                   ; (Td << 4) | Ta
+    add esi, 2
+    ; Match component ID in jpg_cid[]
+    xor edx, edx
+.sos_m:
+    cmp edx, [jpg_ncomp]
+    jae .sos_nx
+    cmp [jpg_cid + edx], al
+    je .sos_set
+    inc edx
+    jmp .sos_m
+.sos_set:
+    push eax
+    shr ah, 4
+    and ah, 0x03
+    mov [jpg_dc_tbl + edx], ah
+    pop eax
+    and ah, 0x03
+    add ah, 4
+    mov [jpg_ac_tbl + edx], ah
+.sos_nx:
+    inc ebx
+    jmp .sos_c
+.sos_done:
+    mov eax, [jpg_seg_end]
+    mov [jpg_ptr], eax
+
+    ; Initialize entropy scan
+    mov dword [jpg_bb], 0
+    mov dword [jpg_bc], 0
+    mov byte [jpg_hit_marker], 0
+    mov eax, [jpg_rst_int]
+    mov [jpg_rst_cnt], eax
+    mov dword [jpg_dc_pred + 0], 0
+    mov dword [jpg_dc_pred + 4], 0
+    mov dword [jpg_dc_pred + 8], 0
+
+    ; Clear output pixel buffer
+    mov edi, [img_cur_slot]
+    mov edi, [edi + IS_PIX]
+    mov eax, [img_dst_w]
+    imul eax, [img_dst_h]
+    mov ecx, eax
+    xor eax, eax
+    rep stosd
+
+    ; Decode MCU grid (my = 0..mcus_y-1, mx = 0..mcus_x-1)
+    mov dword [jpg_my], 0
+.mcu_y_l:
+    mov eax, [jpg_my]
+    cmp eax, [jpg_mcus_y]
+    jae .done_ok
+    mov dword [jpg_mx], 0
+.mcu_x_l:
+    mov eax, [jpg_mx]
+    cmp eax, [jpg_mcus_x]
+    jae .mcu_y_nx
+
+    ; Handle DRI restart interval if enabled
+    cmp dword [jpg_rst_int], 0
+    je .no_rst
+    cmp dword [jpg_rst_cnt], 0
+    jne .dec_rst
+    call jpg_handle_restart
+    mov eax, [jpg_rst_int]
+    mov [jpg_rst_cnt], eax
+.dec_rst:
+    dec dword [jpg_rst_cnt]
+.no_rst:
+
+    ; Decode Y blocks (hmax * vmax), then Cb, then Cr
+    mov dword [jpg_blk_idx], 0
+    mov eax, [jpg_hmax]
+    imul eax, [jpg_vmax]
+    mov [jpg_y_blks], eax
+    xor ecx, ecx
+.y_blk_l:
+    cmp ecx, [jpg_y_blks]
+    jae .cbcr_blks
+    push ecx
+    mov eax, ecx
+    shl eax, 8                          ; * 256 bytes (64 dwords)
+    lea edi, [JPG_MCU_PTR + eax]
+    mov ebx, 0                          ; component 0 = Y
+    call jpg_decode_block
+    call jpg_idct_8x8
+    pop ecx
+    inc ecx
+    jmp .y_blk_l
+
+.cbcr_blks:
+    cmp dword [jpg_ncomp], 3
+    jne .emit_mcu
+    ; Cb block -> slot 4
+    lea edi, [JPG_MCU_PTR + 4*256]
+    mov ebx, 1
+    call jpg_decode_block
+    call jpg_idct_8x8
+    ; Cr block -> slot 5
+    lea edi, [JPG_MCU_PTR + 5*256]
+    mov ebx, 2
+    call jpg_decode_block
+    call jpg_idct_8x8
+
+.emit_mcu:
+    call jpg_emit_mcu_pixels
+    inc dword [jpg_mx]
+    jmp .mcu_x_l
+.mcu_y_nx:
+    inc dword [jpg_my]
+    jmp .mcu_y_l
+
+.done_ok:
+    popad
+    stc
+    ret
+.fail:
+    popad
+    clc
+    ret
+
+; Read big-endian 16-bit word from [jpg_ptr] -> EAX, CF=1
+jpg_read_be16:
+    push esi
+    mov esi, [jpg_ptr]
+    lea eax, [esi + 2]
+    cmp eax, [jpg_end]
+    ja .bad
+    movzx eax, byte [esi]
+    shl eax, 8
+    movzx esi, byte [esi + 1]
+    or eax, esi
+    add dword [jpg_ptr], 2
+    pop esi
+    stc
+    ret
+.bad:
+    pop esi
+    clc
+    ret
+
+; Fetch 1 MSB-first bit from entropy stream -> EAX (0 or 1)
+jpg_get_bit:
+    cmp dword [jpg_bc], 0
+    jne .have
+    push esi
+    cmp byte [jpg_hit_marker], 1
+    je .feed_zero
+    mov esi, [jpg_ptr]
+    cmp esi, [jpg_end]
+    jae .feed_zero
+    movzx eax, byte [esi]
+    inc esi
+    cmp al, 0xFF
+    jne .store_b
+    cmp esi, [jpg_end]
+    jae .mark_hit
+    cmp byte [esi], 0x00
+    je .unstuff
+    ; Hit a marker (e.g. RSTn or EOI): back up to 0xFF
+    dec esi
+.mark_hit:
+    mov byte [jpg_hit_marker], 1
+    mov [jpg_ptr], esi
+.feed_zero:
+    pop esi
+    xor eax, eax
+    mov dword [jpg_bb], 0
+    mov dword [jpg_bc], 7
+    ret
+.unstuff:
+    inc esi                             ; skip stuffed 0x00
+.store_b:
+    mov [jpg_ptr], esi
+    mov [jpg_bb], eax
+    mov dword [jpg_bc], 8
+    pop esi
+.have:
+    dec dword [jpg_bc]
+    mov eax, [jpg_bb]
+    push ecx
+    mov ecx, [jpg_bc]
+    shr eax, cl
+    and eax, 1
+    pop ecx
+    ret
+
+; Fetch ECX bits (0..16) MSB-first -> EAX
+jpg_get_bits:
+    push ebx
+    push ecx
+    xor ebx, ebx
+    test ecx, ecx
+    jz .done
+.l:
+    call jpg_get_bit
+    shl ebx, 1
+    or ebx, eax
+    dec ecx
+    jnz .l
+.done:
+    mov eax, ebx
+    pop ecx
+    pop ebx
+    ret
+
+; Canonical ITU-T T.81 Huffman decode from table EDI -> EAX (symbol byte 0..255)
+jpg_huff_decode:
+    push ebx
+    push ecx
+    push edx
+    xor ebx, ebx                        ; code = 0
+    mov ecx, 1                          ; len = 1..16
+.l:
+    call jpg_get_bit
+    shl ebx, 1
+    or ebx, eax
+    mov edx, [edi + 68 + ecx*4]         ; maxcode[len]
+    cmp edx, -1
+    je .nx
+    cmp ebx, edx
+    jg .nx
+    sub ebx, [edi + 0 + ecx*4]          ; code - mincode[len]
+    add ebx, [edi + 136 + ecx*4]        ; + valptr[len]
+    movzx eax, byte [edi + 204 + ebx]   ; huffval[...]
+    pop edx
+    pop ecx
+    pop ebx
+    ret
+.nx:
+    inc ecx
+    cmp ecx, 16
+    jbe .l
+    xor eax, eax
+    pop edx
+    pop ecx
+    pop ebx
+    ret
+
+; ITU-T T.81 EXTEND(value=EAX, nbits=ECX) -> signed EAX
+jpg_extend:
+    test ecx, ecx
+    jz .z
+    push edx
+    mov edx, 1
+    push ecx
+    dec ecx
+    shl edx, cl
+    pop ecx
+    cmp eax, edx
+    jge .pos
+    shl edx, 1
+    dec edx
+    sub eax, edx
+.pos:
+    pop edx
+.z:
+    ret
+
+; Handle DRI restart marker (align to FF D0..D7, reset bit buffer & DC predictors)
+jpg_handle_restart:
+    pushad
+    mov esi, [jpg_ptr]
+.scan:
+    cmp esi, [jpg_end]
+    jae .rst_d
+    lodsb
+    cmp al, 0xFF
+    jne .scan
+    cmp esi, [jpg_end]
+    jae .rst_d
+    mov al, [esi]
+    cmp al, 0xD0
+    jb .scan
+    cmp al, 0xD7
+    ja .scan
+    inc esi
+.rst_d:
+    mov [jpg_ptr], esi
+    mov dword [jpg_bb], 0
+    mov dword [jpg_bc], 0
+    mov byte [jpg_hit_marker], 0
+    mov dword [jpg_dc_pred + 0], 0
+    mov dword [jpg_dc_pred + 4], 0
+    mov dword [jpg_dc_pred + 8], 0
+    popad
+    ret
+
+; Decode 1 dequantized 8x8 block: EBX=component (0..2), EDI=block ptr (64 dwords)
+jpg_decode_block:
+    pushad
+    mov [jpg_cur_blk], edi
+    mov [jpg_cur_comp], ebx
+    ; Zero block
+    xor eax, eax
+    mov ecx, 64
+    rep stosd
+
+    ; Quantization table ptr for this component
+    movzx eax, byte [jpg_qt_sel + ebx]
+    shl eax, 8
+    lea ebp, [JPG_QT_PTR + eax]
+
+    ; DC coefficient
+    movzx eax, byte [jpg_dc_tbl + ebx]
+    shl eax, 9
+    lea edi, [JPG_HUFF_PTR + eax]
+    call jpg_huff_decode
+    mov ecx, eax
+    and ecx, 0x0F
+    call jpg_get_bits
+    call jpg_extend
+    add [jpg_dc_pred + ebx*4], eax
+    mov eax, [jpg_dc_pred + ebx*4]
+    imul eax, [ebp + 0]
+    mov esi, [jpg_cur_blk]
+    mov [esi + 0], eax
+
+    ; AC coefficients k = 1..63
+    movzx eax, byte [jpg_ac_tbl + ebx]
+    shl eax, 9
+    lea edi, [JPG_HUFF_PTR + eax]
+    mov edx, 1                          ; k
+.ac_l:
+    cmp edx, 64
+    jae .done
+    call jpg_huff_decode                ; AL = rs
+    test al, al
+    jz .done                            ; 0x00 = EOB
+    cmp al, 0xF0
+    jne .ac_nz
+    add edx, 16                         ; ZRL (16 zeros)
+    jmp .ac_l
+.ac_nz:
+    movzx ecx, al
+    shr ecx, 4                          ; run of zeros
+    add edx, ecx
+    cmp edx, 64
+    jae .done
+    movzx ecx, al
+    and ecx, 0x0F                       ; size
+    call jpg_get_bits
+    call jpg_extend
+    imul eax, [ebp + edx*4]             ; dequantize
+    movzx ecx, byte [jpg_zigzag + edx]
+    mov esi, [jpg_cur_blk]
+    mov [esi + ecx*4], eax
+    inc edx
+    jmp .ac_l
+.done:
+    popad
+    ret
+
+; Exact separable integer 8x8 IDCT in-place on block EDI (64 dwords)
+; Pass 1 (rows): tmp[y*8+x] = (sum_u blk[y*8+u] * cos[u*8+x] + 512) >> 10
+; Pass 2 (cols): out[y*8+x] = (sum_v tmp[v*8+x] * cos[v*8+y] + 8192) >> 14
+jpg_idct_8x8:
+    pushad
+    mov [jpg_cur_blk], edi
+    ; Pass 1: rows
+    xor ebp, ebp                        ; y = 0..7
+.p1_y:
+    xor ebx, ebx                        ; x = 0..7
+.p1_x:
+    xor eax, eax                        ; sum
+    xor ecx, ecx                        ; u = 0..7
+.p1_u:
+    mov edx, ebp
+    shl edx, 3
+    add edx, ecx                        ; y*8 + u
+    mov esi, [edi + edx*4]              ; blk[y*8+u]
+    test esi, esi
+    jz .p1_sk
+    mov edx, ecx
+    shl edx, 3
+    add edx, ebx                        ; u*8 + x
+    movsx edx, word [jpg_idct_cos + edx*2]
+    imul esi, edx
+    add eax, esi
+.p1_sk:
+    inc ecx
+    cmp ecx, 8
+    jb .p1_u
+    add eax, 512
+    sar eax, 10
+    mov edx, ebp
+    shl edx, 3
+    add edx, ebx
+    mov [JPG_IDCT_TMP + edx*4], eax
+    inc ebx
+    cmp ebx, 8
+    jb .p1_x
+    inc ebp
+    cmp ebp, 8
+    jb .p1_y
+
+    ; Pass 2: cols
+    xor ebx, ebx                        ; x = 0..7
+.p2_x:
+    xor ebp, ebp                        ; y = 0..7
+.p2_y:
+    xor eax, eax                        ; sum
+    xor ecx, ecx                        ; v = 0..7
+.p2_v:
+    mov edx, ecx
+    shl edx, 3
+    add edx, ebx                        ; v*8 + x
+    mov esi, [JPG_IDCT_TMP + edx*4]
+    test esi, esi
+    jz .p2_sk
+    mov edx, ecx
+    shl edx, 3
+    add edx, ebp                        ; v*8 + y
+    movsx edx, word [jpg_idct_cos + edx*2]
+    imul esi, edx
+    add eax, esi
+.p2_sk:
+    inc ecx
+    cmp ecx, 8
+    jb .p2_v
+    add eax, 8192
+    sar eax, 14
+    mov edx, ebp
+    shl edx, 3
+    add edx, ebx
+    mov [edi + edx*4], eax
+    inc ebp
+    cmp ebp, 8
+    jb .p2_y
+    inc ebx
+    cmp ebx, 8
+    jb .p2_x
+    popad
+    ret
+
+; Convert current decoded MCU in JPG_MCU_PTR -> scaled ARGB output pixels
+jpg_emit_mcu_pixels:
+    pushad
+    mov edi, [img_cur_slot]
+    mov edi, [edi + IS_PIX]
+    mov [jpg_pix_base], edi
+
+    xor ebp, ebp                        ; ly = 0..mcu_h-1
+.ly_l:
+    cmp ebp, [jpg_mcu_h]
+    jae .done
+    mov eax, [jpg_my]
+    imul eax, [jpg_mcu_h]
+    add eax, ebp                        ; py
+    cmp eax, [jpg_h]
+    jae .done
+    mov [jpg_py], eax
+    ; Check vertical scale step
+    xor edx, edx
+    div dword [img_scale]
+    test edx, edx
+    jnz .ly_nx
+    mov [jpg_dy], eax
+
+    xor ebx, ebx                        ; lx = 0..mcu_w-1
+.lx_l:
+    cmp ebx, [jpg_mcu_w]
+    jae .ly_nx
+    mov eax, [jpg_mx]
+    imul eax, [jpg_mcu_w]
+    add eax, ebx                        ; px
+    cmp eax, [jpg_w]
+    jae .ly_nx
+    ; Check horizontal scale step
+    xor edx, edx
+    div dword [img_scale]
+    test edx, edx
+    jnz .lx_nx
+    mov [jpg_dx], eax
+
+    ; Sample Y from sub-block ((ly>>3)*hmax + (lx>>3)) at (ly&7, lx&7)
+    mov eax, ebp
+    shr eax, 3
+    imul eax, [jpg_hmax]
+    mov edx, ebx
+    shr edx, 3
+    add eax, edx
+    shl eax, 8
+    lea esi, [JPG_MCU_PTR + eax]
+    mov eax, ebp
+    and eax, 7
+    shl eax, 3
+    mov edx, ebx
+    and edx, 7
+    add eax, edx
+    mov eax, [esi + eax*4]
+    add eax, 128
+    call jpg_clamp8
+    mov [jpg_yv], eax
+
+    cmp dword [jpg_ncomp], 1
+    jne .color_ycbcr
+    mov edx, eax
+    shl edx, 16
+    mov ecx, eax
+    shl ecx, 8
+    or eax, edx
+    or eax, ecx
+    jmp .store_px
+
+.color_ycbcr:
+    ; Sample Cb/Cr at (lx >> (hmax-1), ly >> (vmax-1))
+    mov eax, ebp
+    mov ecx, [jpg_vmax]
+    dec ecx
+    shr eax, cl
+    shl eax, 3
+    mov edx, ebx
+    mov ecx, [jpg_hmax]
+    dec ecx
+    shr edx, cl
+    add eax, edx
+    mov esi, [JPG_MCU_PTR + 4*256 + eax*4] ; Cb (signed)
+    mov edi, [JPG_MCU_PTR + 5*256 + eax*4] ; Cr (signed)
+    mov [jpg_cb], esi
+    mov [jpg_cr], edi
+
+    ; R = clamp(Y + ((cr*359 + 128) >> 8))
+    mov eax, edi
+    imul eax, 359
+    add eax, 128
+    sar eax, 8
+    add eax, [jpg_yv]
+    call jpg_clamp8
+    mov [jpg_rv], eax
+
+    ; G = clamp(Y - ((cb*88 + cr*183 + 128) >> 8))
+    mov eax, [jpg_cb]
+    imul eax, 88
+    mov edx, [jpg_cr]
+    imul edx, 183
+    add eax, edx
+    add eax, 128
+    sar eax, 8
+    mov edx, [jpg_yv]
+    sub edx, eax
+    mov eax, edx
+    call jpg_clamp8
+    mov [jpg_gv], eax
+
+    ; B = clamp(Y + ((cb*454 + 128) >> 8))
+    mov eax, [jpg_cb]
+    imul eax, 454
+    add eax, 128
+    sar eax, 8
+    add eax, [jpg_yv]
+    call jpg_clamp8
+    mov edx, [jpg_rv]
+    shl edx, 16
+    mov ecx, [jpg_gv]
+    shl ecx, 8
+    or eax, edx
+    or eax, ecx
+
+.store_px:
+    mov edx, [jpg_dy]
+    imul edx, [img_dst_w]
+    add edx, [jpg_dx]
+    mov edi, [jpg_pix_base]
+    mov [edi + edx*4], eax
+
+.lx_nx:
+    inc ebx
+    jmp .lx_l
+.ly_nx:
+    inc ebp
+    jmp .ly_l
+.done:
+    popad
+    ret
+
+jpg_clamp8:
+    test eax, eax
+    jns .hi
+    xor eax, eax
+    ret
+.hi:
+    cmp eax, 255
+    jbe .ok
+    mov eax, 255
+.ok:
+    ret
+
+; ============================================================================
+; 5. Embedded Assets & Boot Self-Test (GIF + PNG + BMP + JPEG)
 ; ============================================================================
 %include "src/kernel/img_assets.inc"
 
@@ -1584,6 +2539,18 @@ img_selftest:
     cmp dword [edi + IS_W], 16
     jne .done
 
+    mov esi, str_ast_jpg
+    call img_cache_alloc
+    jnc .done
+    mov esi, asset_photo_jpg
+    mov ecx, asset_photo_jpg_len
+    call img_decode_into_slot
+    jnc .done
+    cmp dword [edi + IS_W], 48
+    jne .done
+    cmp dword [edi + IS_H], 32
+    jne .done
+
     call img_cache_clear
     mov byte [img_selftest_ok], 1
 .done:
@@ -1603,6 +2570,63 @@ img_slots:          times (IMG_MAX_SLOTS * IMG_SLOT_SZ) db 0
 str_ast_gif:        db "about:logo.gif", 0
 str_ast_png:        db "about:badge.png", 0
 str_ast_bmp:        db "about:chip.bmp", 0
+str_ast_jpg:        db "about:photo.jpg", 0
+
+jpg_end:            dd 0
+jpg_ptr:            dd 0
+jpg_seg_end:        dd 0
+jpg_w:              dd 0
+jpg_h:              dd 0
+jpg_ncomp:          dd 0
+jpg_hmax:           dd 1
+jpg_vmax:           dd 1
+jpg_mcu_w:          dd 8
+jpg_mcu_h:          dd 8
+jpg_mcus_x:         dd 0
+jpg_mcus_y:         dd 0
+jpg_rst_int:        dd 0
+jpg_rst_cnt:        dd 0
+jpg_bb:             dd 0
+jpg_bc:             dd 0
+jpg_mx:             dd 0
+jpg_my:             dd 0
+jpg_blk_idx:        dd 0
+jpg_y_blks:         dd 1
+jpg_cur_blk:        dd 0
+jpg_cur_comp:       dd 0
+jpg_pix_base:       dd 0
+jpg_py:             dd 0
+jpg_dy:             dd 0
+jpg_dx:             dd 0
+jpg_yv:             dd 0
+jpg_cb:             dd 0
+jpg_cr:             dd 0
+jpg_rv:             dd 0
+jpg_gv:             dd 0
+jpg_got_sof:        db 0
+jpg_hit_marker:     db 0
+jpg_cid:            times 4 db 0
+jpg_hsamp:          times 4 db 1
+jpg_vsamp:          times 4 db 1
+jpg_qt_sel:         times 4 db 0
+jpg_dc_tbl:         times 4 db 0
+jpg_ac_tbl:         times 4 db 4
+jpg_dc_pred:        times 4 dd 0
+jpg_bits:           times 16 db 0
+jpg_zigzag:
+    db  0, 1, 8,16, 9, 2, 3,10,17,24,32,25,18,11, 4, 5
+    db 12,19,26,33,40,48,41,34,27,20,13, 6, 7,14,21,28
+    db 35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51
+    db 58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63
+jpg_idct_cos:
+    dw 1448,1448,1448,1448,1448,1448,1448,1448
+    dw 2009,1703,1138,400,-400,-1138,-1703,-2009
+    dw 1892,784,-784,-1892,-1892,-784,784,1892
+    dw 1703,-400,-2009,-1138,1138,2009,400,-1703
+    dw 1448,-1448,-1448,1448,1448,-1448,-1448,1448
+    dw 1138,-2009,400,1703,-1703,-400,2009,-1138
+    dw 784,-1892,1892,-784,-784,1892,-1892,784
+    dw 400,-1138,1703,-2009,2009,-1703,1138,-400
 
 gif_end:            dd 0
 gif_ptr:            dd 0
