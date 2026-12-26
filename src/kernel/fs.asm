@@ -733,6 +733,79 @@ fs_read_large:
     clc
     ret
 
+fs_save_smb:
+    pushad
+    cmp byte [fs_mounted], 1
+    jne .done
+    mov edi, fs_cfg_buf
+    mov esi, smb_host
+    call copy_z_adv
+    mov byte [edi], 10
+    inc edi
+    mov esi, smb_share
+    call copy_z_adv
+    mov byte [edi], 10
+    inc edi
+    mov esi, smb_user
+    call copy_z_adv
+    mov byte [edi], 10
+    inc edi
+    mov esi, smb_pass
+    call copy_z_adv
+    mov byte [edi], 10
+    inc edi
+    mov byte [edi], 0
+    sub edi, fs_cfg_buf
+    mov ecx, edi
+    mov esi, str_fn_smb
+    mov edx, fs_cfg_buf
+    mov bl, 3
+    call fs_write_file
+.done:
+    popad
+    ret
+
+fs_load_smb:
+    pushad
+    cmp byte [fs_mounted], 1
+    jne .done
+    mov esi, str_fn_smb
+    mov edi, fs_cfg_buf
+    mov ecx, 240
+    call fs_read_file
+    jnc .done
+    mov esi, fs_cfg_buf
+    mov edi, smb_host
+    call .rd_line
+    mov edi, smb_share
+    call .rd_line
+    mov edi, smb_user
+    call .rd_line
+    mov edi, smb_pass
+    call .rd_line
+.done:
+    popad
+    ret
+.rd_line:
+    mov ecx, 46
+.rl_l:
+    lodsb
+    test al, al
+    jz .rl_d
+    cmp al, 10
+    je .rl_d
+    cmp al, 13
+    je .rl_l
+    test ecx, ecx
+    jz .rl_l
+    mov [edi], al
+    inc edi
+    dec ecx
+    jmp .rl_l
+.rl_d:
+    mov byte [edi], 0
+    ret
+
 fs_save_all_state:
     call fs_save_wifi
     call fs_save_wacom
@@ -740,6 +813,10 @@ fs_save_all_state:
     call fs_save_notes
     call fs_save_ui
     call fs_save_buttons
+    cmp byte [smb_host], 0
+    je .sg_chk_gem
+    call fs_save_smb
+.sg_chk_gem:
     cmp dword [gem_key_len], 0
     je .sg_gcal
     call gem_save_key
@@ -924,6 +1001,7 @@ fs_load_all_state:
 
 .try_buttons:
     call fs_load_buttons
+    call fs_load_smb
 
 .done:
     popad
@@ -956,6 +1034,7 @@ str_fn_gcal:    db "gcal.cfg", 0
 str_fn_notes:   db "notes.txt", 0
 str_fn_ui:      db "ui.cfg", 0
 str_fn_buttons: db "buttons.cfg", 0
+str_fn_smb:     db "smb.cfg", 0
 
 str_seed_welcome:
     db "Welcome to HackOS v0.6 (HackFS v1)!", 10

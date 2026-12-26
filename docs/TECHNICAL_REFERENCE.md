@@ -1,7 +1,7 @@
-# HackOS 95 (v0.13.0) — Technical Reference Manual
+# HackOS 95 (v0.13.5) — Technical Reference Manual
 
-> **Milestone Baseline:** Built on proven real-hardware **v0.5.4** (`v0.5.4-internet-ok`) — adds **HackOS 95 (`v0.13.0-ac97-mp3-media`)** with **Intel ICH6 AC'97 audio driver**, **5 pure-assembly decoders (WAV, IMA-ADPCM, QOA, MOD, MP3)**, **Media Player 95**, **relocated high-RAM `.bss` (`0x01320000`)**, and **x87 FPU enabled**.
-> **Git Tags:** `v0.5.4-internet-ok` → `v0.6.0-storage-fs` → `v0.7.0-tls-web` → `v0.8.0-gemini-hdd` → `v0.9.0-rich-browser` → `v0.10.0-dillo-jpeg-dns` → `v0.11.0-hackos95` → `v0.11.1-hardened` → `v0.12.0-perf-input-buttons` → `v0.13.0-ac97-mp3-media` | **Golden Image:** `archives/hackos-v0.5.4-working-internet.img`
+> **Milestone Baseline:** Built on proven real-hardware **v0.5.4** (`v0.5.4-internet-ok`) — adds **HackOS 95 (`v0.13.5-smb2-lan`)** with **native SMB2 / Samba LAN share client (MD4/MD5/HMAC-MD5/NTLMv2)**, **File Manager `[SMB LAN]` tab**, **`smb.cfg` persistence**, **Terminal `smb` CLI**, and **LAN audio streaming to Media Player 95 / AC'97**.
+> **Git Tags:** `v0.5.4-internet-ok` → `v0.6.0-storage-fs` → `v0.7.0-tls-web` → `v0.8.0-gemini-hdd` → `v0.9.0-rich-browser` → `v0.10.0-dillo-jpeg-dns` → `v0.11.0-hackos95` → `v0.11.1-hardened` → `v0.12.0-perf-input-buttons` → `v0.13.0-ac97-mp3-media` → `v0.13.5-smb2-lan` | **Golden Image:** `archives/hackos-v0.5.4-working-internet.img`
 
 ---
 
@@ -16,7 +16,7 @@
 | :--- | ---: | ---: | :--- |
 | `build/mbr.bin` | `512` B | `512` B (exact) | Untouched since v0.1; proven on real X41 Tablet BIOS USB-HDD |
 | `build/stage2.bin` | `1,331` B | `8,192` B (16 sectors) | Real-mode loader, E820/E801 RAM detect (`BI_MEM_KB`), VBE, font, A20, PM switch |
-| `build/kernel.bin` | `286,178` B | `311,296` B (608 sectors) | **25,118 B free on disk**; `.bss` relocated to `0x01320000` (`[absolute]`) |
+| `build/kernel.bin` | `296,502` B | `311,296` B (608 sectors) | **14,794 B free on disk**; SMB2 buffers in high RAM (`0x01780000`) |
 | `firmware/ipw2200-bss.fw` | `191,154` B | `196,608` B (384 sectors) | Official Intel/Debian `v3.0` (`OLD=1.0`, `VER=3.0`, `BOOT=6464`, `UCODE=16254`, `MAIN=168420`) |
 | `build/hackos.img` | `1,474,560` B | `1,474,560` B (2,880 sectors) | Raw 1.44 MB-sized image flashed via Rufus DD mode |
 
@@ -78,6 +78,7 @@
 | `0x01440000 - 0x0153FFFF` | `1` MB | Media file/stream buffer (`MEDIA_FILE_BUF`) |
 | `0x01540000 - 0x0173FFFF` | `2` MB | Decoded 16-bit stereo PCM staging buffer (`MEDIA_PCM_BUF`) |
 | `0x01740000 - 0x0177FFFF` | `256` KB | MP3 math tables, bit reservoir & polyphase filterbank (`MP3_WORK_BASE`) |
+| `0x01780000 - 0x017FFFFF` | `512` KB | SMB2 TX/RX buffers, 256-entry dir table & NTLMv2 work (`SMB_RAM_BASE`) |
 
 ---
 

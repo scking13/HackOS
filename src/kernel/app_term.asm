@@ -4489,6 +4489,7 @@ term_colors:
 
 term_cmd_table:
     dd str_c_help,    cmd_help,      str_h_help
+    dd str_c_smb,     cmd_smb,       str_h_smb
     dd str_c_ssh,     cmd_ssh,       str_h_ssh
     dd str_c_scp,     cmd_scp,       str_h_scp
     dd str_c_sftp,    cmd_sftp,      str_h_sftp
@@ -4535,6 +4536,285 @@ term_cmd_table:
     dd 0, 0, 0
 
 ; Command names & short help
+str_c_smb:      db "smb", 0
+str_h_smb:      db "SMB2/Samba share (status|connect|ls|cd|play|get)", 0
+
+; Helper: read next space-delimited token from [ESI] -> EDI (max ECX), advances ESI
+smb_tok:
+    push eax
+    push ecx
+    push edi
+.sk:
+    mov al, [esi]
+    cmp al, ' '
+    jne .cp
+    inc esi
+    jmp .sk
+.cp:
+    test ecx, ecx
+    jz .end
+    mov al, [esi]
+    test al, al
+    jz .end
+    cmp al, ' '
+    je .end
+    mov [edi], al
+    inc esi
+    inc edi
+    dec ecx
+    jmp .cp
+.end:
+    mov byte [edi], 0
+    pop edi
+    pop ecx
+    pop eax
+    ret
+
+cmd_smb:
+    pushad
+    mov [smb_cli_arg], esi
+    cmp byte [esi], 0
+    je .status
+
+    ; Extract subcommand token into smb_cli_tok
+    mov edi, smb_cli_tok
+    mov ecx, 31
+    call smb_tok
+
+    ; "status"
+    mov esi, smb_cli_tok
+    mov edi, str_smbc_stat
+    call str_icmp_eq
+    jc .status
+
+    ; "connect <host[:port]> <share> [user] [pass]"
+    mov edi, str_smbc_conn
+    call str_icmp_eq
+    jc .connect
+
+    ; "ls"
+    mov edi, str_smbc_ls
+    call str_icmp_eq
+    jc .list
+
+    ; "cd <dir>"
+    mov edi, str_smbc_cd
+    call str_icmp_eq
+    jc .cd
+
+    ; "play <file>"
+    mov edi, str_smbc_play
+    call str_icmp_eq
+    jc .play
+
+    ; "get <remote> [local]"
+    mov edi, str_smbc_get
+    call str_icmp_eq
+    jc .get
+
+.status:
+    mov esi, str_smbc_hdr
+    mov al, 1
+    call term_print
+    mov esi, str_smbc_cr_ok
+    mov al, 2
+    cmp byte [smb_crypto_ok], 1
+    je .st_cr
+    mov esi, str_smbc_cr_no
+    mov al, 4
+.st_cr:
+    call term_print
+    mov esi, [smb_status_ptr]
+    mov al, 0
+    call term_print
+    popad
+    ret
+
+.connect:
+    mov esi, [smb_cli_arg]
+    mov edi, smb_cli_tok
+    mov ecx, 31
+    call smb_tok                        ; skip "connect"
+    mov edi, smb_host
+    mov ecx, 62
+    call smb_tok
+    mov edi, smb_share
+    mov ecx, 46
+    call smb_tok
+    mov edi, smb_user
+    mov ecx, 46
+    call smb_tok
+    mov edi, smb_pass
+    mov ecx, 46
+    call smb_tok
+    mov esi, str_smb_st_conn
+    mov al, 3
+    call term_print
+    call term_live_flush
+    call smb_connect_share
+    jnc .conn_fail
+    mov esi, str_smbc_auth_ok
+    mov al, 2
+    call term_print
+    jmp .list_show
+.conn_fail:
+    mov esi, [smb_status_ptr]
+    mov al, 4
+    call term_print
+    popad
+    ret
+
+.cd:
+    mov esi, [smb_cli_arg]
+    mov edi, smb_cli_tok
+    mov ecx, 31
+    call smb_tok
+    mov edi, smb_cli_tok
+    mov ecx, 60
+    call smb_tok
+    cmp byte [smb_cli_tok], 0
+    je .list_show
+    mov esi, smb_cli_tok
+    call smb_cd
+    call smb_list_dir
+    jmp .list_show
+
+.list:
+    call smb_list_dir
+.list_show:
+    cmp byte [smb_connected], 1
+    jne .not_conn
+    xor ecx, ecx
+.ls_l:
+    cmp ecx, [smb_dir_count]
+    jae .done
+    cmp ecx, 24
+    jae .done
+    imul esi, ecx, SMB_DIR_ENT_SZ
+    add esi, SMB_DIR_TABLE
+    mov edi, term_tmp_line
+    cmp byte [esi + 108], 1
+    jne .ls_f
+    push esi
+    mov esi, str_smbc_dirp
+    call copy_z_adv
+    pop esi
+    call copy_z_adv
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    mov al, 1
+    call term_print
+    jmp .ls_nx
+.ls_f:
+    push esi
+    mov esi, str_smbc_filp
+    call copy_z_adv
+    pop esi
+    call copy_z_adv
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    mov al, 0
+    call term_print
+.ls_nx:
+    inc ecx
+    jmp .ls_l
+
+.play:
+    mov esi, [smb_cli_arg]
+    mov edi, smb_cli_tok
+    mov ecx, 31
+    call smb_tok
+    mov edi, smb_cli_tok
+    mov ecx, 90
+    call smb_tok
+    cmp byte [smb_cli_tok], 0
+    je .done
+    mov esi, smb_cli_tok
+    call smb_build_rel_path
+    mov esi, SMB_WORK_BUF + SMBW_PATH_REL
+    mov edi, MEDIA_FILE_BUF
+    mov ecx, MEDIA_FILE_MAX
+    call smb_read_file
+    jnc .io_err
+    push eax
+    mov esi, MEDIA_FILE_BUF
+    pop ecx
+    call audio_open_mem
+    jnc .fmt_err
+    mov dword [media_track_ptr], smb_cli_tok
+    call media_play_loaded
+    mov edi, WIN_MEDIA
+    call win_restore_and_focus
+    mov esi, str_smbc_playing
+    mov al, 2
+    call term_print
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+
+.get:
+    mov esi, [smb_cli_arg]
+    mov edi, smb_cli_tok
+    mov ecx, 31
+    call smb_tok
+    mov edi, smb_cli_tok
+    mov ecx, 90
+    call smb_tok
+    cmp byte [smb_cli_tok], 0
+    je .done
+    mov esi, smb_cli_tok
+    call smb_build_rel_path
+    mov esi, SMB_WORK_BUF + SMBW_PATH_REL
+    mov edi, MEDIA_FILE_BUF
+    mov ecx, 65536
+    call smb_read_file
+    jnc .io_err
+    mov esi, smb_cli_tok
+    mov edx, MEDIA_FILE_BUF
+    mov ecx, eax
+    mov bl, 1
+    call fs_write_file
+    mov esi, str_smb_st_got
+    mov al, 2
+    call term_print
+    popad
+    ret
+
+.not_conn:
+    mov esi, str_smb_st_idle
+    mov al, 4
+    call term_print
+    jmp .done
+.io_err:
+    mov esi, str_smbc_ioerr
+    mov al, 4
+    call term_print
+    jmp .done
+.fmt_err:
+    mov esi, str_md_st_fmt_err
+    mov al, 4
+    call term_print
+.done:
+    popad
+    ret
+
+smb_cli_arg:    dd 0
+smb_cli_tok:    times 96 db 0
+str_smbc_stat:  db "status", 0
+str_smbc_conn:  db "connect", 0
+str_smbc_ls:    db "ls", 0
+str_smbc_cd:    db "cd", 0
+str_smbc_play:  db "play", 0
+str_smbc_get:   db "get", 0
+str_smbc_hdr:   db "SMB2 / Samba LAN Client (NTLMv2)", 0
+str_smbc_cr_ok: db "Crypto: MD4/MD5/HMAC-MD5 PASS", 0
+str_smbc_cr_no: db "Crypto: SELF-TEST FAIL", 0
+str_smbc_auth_ok: db "SMB2 AUTH OK! Share mounted.", 0
+str_smbc_dirp:  db "[DIR] ", 0
+str_smbc_filp:  db "      ", 0
+str_smbc_playing: db "Streaming SMB2 audio via AC'97!", 0
+str_smbc_ioerr: db "ERR: SMB2 read failed.", 0
+
 str_c_help:     db "help", 0
 str_h_help:     db "[ssh|fs|net]", 0
 str_c_ssh:      db "ssh", 0

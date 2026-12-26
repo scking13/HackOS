@@ -493,6 +493,22 @@ media_handle_click:
     jmp .done
 
 .chk_list:
+    ; [SMB LAN] quick button on HackFS header bar (y in [198..218), x >= cli_w-88)
+    cmp ebx, 198
+    jl .done
+    cmp ebx, 218
+    jge .chk_fs_rows
+    mov ecx, [cli_w]
+    sub ecx, 88
+    cmp eax, ecx
+    jl .done
+    mov byte [files_mode], 1
+    mov edi, WIN_FILES
+    call win_restore_and_focus
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.chk_fs_rows:
     ; HackFS playlist rows: y in [220..340) (6 rows x 20px)
     cmp ebx, 220
     jl .done
@@ -827,6 +843,13 @@ draw_client_media:
     mov edi, [thm_accent]
     call gfx_draw_string
 
+    mov eax, [cli_w]
+    sub eax, 84
+    mov ebx, 199
+    mov ecx, 74
+    mov esi, str_md_b_smb
+    call gem_draw_sbtn
+
     ; 6 visible HackFS rows (y=220..340)
     xor ecx, ecx
 .fl:
@@ -1017,6 +1040,7 @@ str_md_d4:          db "Demo: ProTracker MOD", 0
 str_md_d5:          db "Demo: MPEG-1 Layer III", 0
 str_md_url_hint:    db "http://host/track.mp3 (or .wav/.qoa/.mod)", 0
 str_md_b_stream:    db "Stream", 0
+str_md_b_smb:       db "SMB LAN", 0
 str_md_fs_hdr:      db "HACKFS AUDIO FILES (CLICK TO PLAY)", 0
 str_md_b_lbl:       db "B", 0
 

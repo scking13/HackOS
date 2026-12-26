@@ -1675,6 +1675,17 @@ gui_handle_wheel:
     jmp .done
 
 .w_files:
+    cmp byte [files_mode], 1
+    jne .wf_loc
+    add eax, [smb_dir_scroll]
+    cmp eax, 0
+    jge .ws_ok
+    xor eax, eax
+.ws_ok:
+    mov [smb_dir_scroll], eax
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.wf_loc:
     add eax, [files_scroll]
     cmp eax, 0
     jge .wf_ok

@@ -3434,6 +3434,9 @@ dlg_run_execute:
     mov edi, str_al_audio
     call run_str_eq
     jc .re_media
+    mov edi, str_al_smb
+    call run_str_eq
+    jc .re_smb
 
     ; Default: execute in Terminal
     mov edi, WIN_TERM
@@ -3478,6 +3481,10 @@ dlg_run_execute:
           jmp .re_open
 .re_media:
           mov edi, WIN_MEDIA
+          jmp .re_open
+.re_smb:
+          mov byte [files_mode], 1
+          mov edi, WIN_FILES
           jmp .re_open
 .re_buttons:
           mov byte [diag_tab], 4
@@ -3893,3 +3900,4 @@ str_al_mp3:         db "mp3", 0
 str_al_play:        db "play", 0
 str_al_music:       db "music", 0
 str_al_audio:       db "audio", 0
+str_al_smb:         db "smb", 0

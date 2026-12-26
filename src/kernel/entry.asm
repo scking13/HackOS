@@ -53,6 +53,8 @@ kernel_entry:
     call mp3_init
     call audio_selftest
     call media_init
+    call smb_init
+    call smb_selftest
     call img_selftest
     call term_init
     call web_init
@@ -204,6 +206,7 @@ main_loop:
 %include "src/kernel/iwi2915.asm"
 %include "src/kernel/e1000.asm"
 %include "src/kernel/net.asm"
+%include "src/kernel/smb2.asm"
 %include "src/kernel/ssh.asm"
 %include "src/kernel/wacom.asm"
 %include "src/kernel/idt.asm"

@@ -73,6 +73,7 @@
 ;   0x01440000 - 0x0153FFFF  (1 MB)   Media file/stream buffer (MEDIA_FILE_BUF)
 ;   0x01540000 - 0x0173FFFF  (2 MB)   Decoded 16-bit stereo PCM staging buffer
 ;   0x01740000 - 0x0177FFFF  (256 KB) MP3 math tables, bit reservoir & filterbank
+;   0x01780000 - 0x017FFFFF  (512 KB) SMB2 TX/RX buffers, dir table & NTLMv2 work
 ; ============================================================================
 
 FONT_ADDR       equ 0x00005000
@@ -150,6 +151,11 @@ MEDIA_FILE_MAX     equ 1048576
 MEDIA_PCM_BUF      equ 0x01540000
 MEDIA_PCM_MAX      equ 2097152
 MP3_WORK_BASE      equ 0x01740000
+SMB_RAM_BASE       equ 0x01780000
+SMB_TX_BUF         equ (SMB_RAM_BASE + 0x00000)
+SMB_RX_BUF         equ (SMB_RAM_BASE + 0x10000)
+SMB_DIR_TABLE      equ (SMB_RAM_BASE + 0x20000)
+SMB_WORK_BUF       equ (SMB_RAM_BASE + 0x28000)
 
 ; BootInfo field offsets (all dwords, 32-bit)
 BI_FB_ADDR      equ 0x00    ; physical linear framebuffer pointer
