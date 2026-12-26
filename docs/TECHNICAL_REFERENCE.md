@@ -184,7 +184,12 @@ ch:06 au:09 as:0C eap:4 gtk:1 dh:3 ok:04 er:00
 
 ## 9. Known Architectural Limits & Expansion Notes
 
-- **Current Binary Sizes (v0.14.0):** `mbr.bin = 512 / 512` B (untouched), `stage2.bin = 1,331 / 8,192` B, `kernel.bin = 304,159 / 311,296` B (`7,137` B free on disk). Kernel `.bss` zero arrays live in high RAM (`[absolute KERNEL_BSS_HIGH]` at `0x01320000+`).
+- **Current Binary Sizes (v0.14.1):** `mbr.bin = 512 / 512` B (untouched), `stage2.bin = 1,331 / 8,192` B, `kernel.bin = 308,122 / 311,296` B (`3,174` B free on disk). Kernel `.bss` zero arrays live in high RAM (`[absolute KERNEL_BSS_HIGH]` at `0x01320000+`).
+- **v0.14.1 Smart Codec Selection & Audio Architecture:**
+  - `MEDIA_FILE_BUF = 0x01800000` (8 MB), `MEDIA_PCM_BUF = 0x02000000` (24 MB).
+  - `audio_probe_mem` (`src/kernel/audio_dec.asm`): content-first magic/container probe checking unsupported containers (`fLaC`, `OggS`, `ftyp`, WMA/ASF) before `RIFF....WAVE` (`0xFFFE` unwrap, tags `1`/`3`/`0x11`/`0x55`), `FORM....AIFF`/`AIFC`, `qoaf`, MOD (`M.K.`/`M!K!`/`4CHN`/`FLT4`), and `ID3`/2-frame strict MP3 sync (`mp3_check_hdr_at`, `mp3_strict_sync`).
+  - Added 24/32-bit PCM, 32-bit IEEE Float (`fmt=3`), stereo IMA-ADPCM (`fmt=0x11`), MP3-in-WAV (`fmt=0x55`), AIFF (8/16/24-bit BE mono/stereo with x87 80-bit extended sample rate), and live 16.16 linear-interpolation resampling in `media_fill_dma_buf`.
+  - Unified `media_open_and_play_mem` + 4 KB SMB2 pre-flight probe in `files_smb_open_sel` + `[Codec: AUTO]` override pill (`c` hotkey) + 6-codec boot self-test (`WAV ADP QOA MOD MP3 AIF`).
 - **v0.14.0 UI & File Manager Architecture:**
   - Standardized UI primitives in `src/kernel/gui.asm`: `gui_set_cli_from_win`, `ui_draw_btn`, `ui_draw_tab`, `ui_draw_status_bar`, `ui_draw_panel`. Bottom-right Win95 resize grip renders **after** client dispatch.
   - `win_min_dims` enforces `WIN_PERFMON` minimum height `420` so the CPU waveform graph (`max(56, cli_h - 292)`) and docked Memory Allocation Map never overlap.

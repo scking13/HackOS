@@ -4969,18 +4969,25 @@ cmd_smb:
     mov ecx, MEDIA_FILE_MAX
     call smb_read_file
     jnc .io_err
-    push eax
     mov esi, MEDIA_FILE_BUF
-    pop ecx
-    call audio_open_mem
-    jnc .fmt_err
-    mov dword [media_track_ptr], smb_cli_tok
-    call media_play_loaded
+    mov ecx, eax
+    mov edx, smb_cli_tok
+    call media_open_and_play_mem
+    jnc .play_err
     mov edi, WIN_MEDIA
     call win_restore_and_focus
     mov esi, str_smbc_playing
     mov al, 2
     call term_print
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+.play_err:
+    mov esi, [audio_err_ptr]
+    mov al, 1
+    call term_print
+    mov edi, WIN_MEDIA
+    call win_restore_and_focus
     mov byte [gui_full_dirty], 1
     popad
     ret

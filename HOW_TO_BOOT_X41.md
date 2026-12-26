@@ -1,4 +1,4 @@
-# Booting & Installing HackOS 95 (v0.14.0 — Responsive UI Kit + File Manager Nested SMB2 & App Routing) on an IBM ThinkPad X41 Tablet
+# Booting & Installing HackOS 95 (v0.14.1 — Smart Codec Selection + Responsive UI & Nested SMB2) on an IBM ThinkPad X41 Tablet
 
 HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% standalone on the **IBM ThinkPad X41 Tablet**:
 - Dual-theme **Cyber 3.11 / Classic 3.11** desktop (9 apps + featured Gemini AI bar in Program Manager)
@@ -14,7 +14,21 @@ HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% stan
 
 ---
 
-## 1. What's New in v0.14.0 (Standardized Responsive UI Kit + File Manager Nested SMB2 & App Routing)
+## 1. What's New in v0.14.1 (Intelligent Multi-Layer Codec Selection & Media Player 95 Upgrade)
+
+- **Content-First Codec Probe (`audio_probe_mem` in `src/kernel/audio_dec.asm`):** Never trusts file extensions — checks unsupported container signatures first (`fLaC`, `OggS`, `ftyp`/M4A, WMA/ASF), then `RIFF....WAVE` (unwrapping `0xFFFE` `WAVE_FORMAT_EXTENSIBLE` for tags `1`/`3`/`0x0011`/`0x0055`), `FORM....AIFF`/`AIFC`, `qoaf`, ProTracker MOD (`M.K.`/`M!K!`/`4CHN`/`FLT4`), and `ID3`/strict 2-frame MP3 sync (rejecting random `0xFF 0xFB` false positives and distinguishing MPEG-2/L2 audio).
+- **Hardened MP3 Sync & ID3v2.4 Footer Skipping (`src/kernel/mp3.asm`):** Handles stacked `ID3` tags and ID3v2.4 footer flag (`0x10`), caps strict probes to 16 KB, and requires consecutive 2-frame header validation during probing.
+- **Expanded Audio Decoders & Live Resampling (`src/kernel/audio_dec.asm`):**
+  - Added **24-bit PCM**, **32-bit PCM**, **32-bit IEEE Float (`fmt=3`)**, **Stereo IMA-ADPCM (`fmt=0x0011`, 2ch)**, **MP3-in-WAV (`fmt=0x0055`)**, and **AIFF** (`8/16/24-bit` big-endian mono/stereo with x87 80-bit extended sample-rate decoding + boot self-test bit 5 `AIF`).
+  - Added **16.16 fixed-point linear-interpolation resampler** in `media_fill_dma_buf` (with zero-overhead `rep movsd` fast path when source rate matches AC'97 hardware rate).
+- **Expanded High-RAM Audio Arenas (`src/kernel/bootinfo.inc`):** `MEDIA_FILE_BUF` = **8 MB** (`0x01800000`), `MEDIA_PCM_BUF` = **24 MB** (`0x02000000`, ~131 s at 48 kHz / ~142 s at 44.1 kHz).
+- **4 KB SMB2 Pre-Flight Probe & Unified Launcher (`app_media.asm`, `app_files.asm`, `app_term.asm`):**
+  - Unified `media_open_and_play_mem` resets stale codec/visualizer state on error and shows exact diagnostics (e.g., `FLAC detected (codec not installed)`).
+  - SMB2 `.open_audio` inspects the first **4 KB** before downloading the rest — unsupported formats abort immediately without transferring megabytes over Wi-Fi.
+  - Media Player 95 adds a **Now Playing** title overlay, channel/resample (`RS`) badges, right-aligned **`[Codec: AUTO]`** override pill (hotkey `c` cycles `AUTO → WAV → ADP → QOA → MOD → MP3 → AIFF`), responsive playlist sizes, and 6-codec self-test badges (`ST: WAV ADP QOA MOD MP3 AIF`).
+- `kernel.bin` = **`308,122 / 311,296` B** (`3,174` B free on disk; `mbr.asm` untouched!).
+
+## 2. Previous Milestone: v0.14.0 (Standardized Responsive UI Kit + File Manager Nested SMB2 & App Routing)
 
 - **Standardized Responsive UI Kit (`src/kernel/gui.asm`):** Added `gui_set_cli_from_win` (live client bounds synced on key/mouse/wheel events), 4 shared Win95/Cyber primitives (`ui_draw_btn`, `ui_draw_tab`, `ui_draw_status_bar`, `ui_draw_panel`), and moved the bottom-right diagonal resize grip **on top** of client rendering.
 - **Responsive Window Resizing (`app_files.asm`, `app_perf.asm`, `app_media.asm`, `app_diag.asm`):** File Manager (50/50 split SMB inputs, right-aligned pills/scroll/columns, dynamic row count, wheel scrolling across all 3 SMB views + Local), Performance Monitor (dynamic CPU waveform height, proportional magenta threshold, docked Memory Map, unified status bar across all 3 tabs, min height raised to `420`), Media Player 95 (dynamic spectrum bars & rows), and System Diagnostics (docked PCI controls).

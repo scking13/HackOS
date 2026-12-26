@@ -88,30 +88,102 @@ media_play_demo:
     popad
     ret
 
+; Unified launcher: stops AC'97, copies track title, runs smart codec probe/decode
+;   Input:  ESI = buffer, ECX = len, EDX = track_name_ptr
+;   Output: CF=1 if playing, CF=0 on error (with [media_status_ptr] = [audio_err_ptr])
+media_open_and_play_mem:
+    pushad
+    push esi
+    push ecx
+    call ac97_stop_stream
+    ; Copy track name into media_ext_track unless already pointing at it or url buf
+    cmp edx, media_ext_track
+    je .set_ptr
+    cmp edx, media_url_buf
+    je .set_ptr
+    test edx, edx
+    jz .no_name
+    push esi
+    push edi
+    mov esi, edx
+    mov edi, media_ext_track
+    mov ecx, 90
+.cn_l:
+    lodsb
+    mov [edi], al
+    test al, al
+    jz .cn_d
+    inc edi
+    dec ecx
+    jnz .cn_l
+    mov byte [edi], 0
+.cn_d:
+    pop edi
+    pop esi
+    mov edx, media_ext_track
+.set_ptr:
+    mov [media_track_ptr], edx
+.no_name:
+    pop ecx
+    pop esi
+    call audio_open_mem
+    jnc .err
+    call media_play_loaded
+    popad
+    stc
+    ret
+.err:
+    mov byte [media_state], MEDIA_STOPPED
+    mov dword [audio_codec], CODEC_NONE
+    mov dword [audio_total_frames], 0
+    mov dword [audio_play_frame], 0
+    push edi
+    mov edi, media_vis_pcm
+    xor eax, eax
+    mov ecx, 64
+    rep stosd
+    pop edi
+    mov eax, [audio_err_ptr]
+    mov [media_status_ptr], eax
+    mov byte [gui_full_dirty], 1
+    popad
+    clc
+    ret
+
+; Cycles forced codec override: AUTO -> WAV -> ADPCM -> QOA -> MOD -> MP3 -> AIFF
+media_cycle_codec_mode:
+    push eax
+    mov eax, [audio_forced_codec]
+    inc eax
+    cmp eax, 6
+    jbe .st
+    xor eax, eax
+.st:
+    mov [audio_forced_codec], eax
+    mov byte [gui_full_dirty], 1
+    pop eax
+    ret
+
 ; Load & play a HackFS file (ESI = filename)
 media_play_file:
     pushad
-    call ac97_stop_stream
+    push esi
     mov edi, MEDIA_FILE_BUF
     mov ecx, MEDIA_FILE_MAX
     call fs_read_large
+    pop edx                             ; EDX = filename ptr
     jnc .err
     test eax, eax
     jz .err
     mov esi, MEDIA_FILE_BUF
     mov ecx, eax
-    call audio_open_mem
-    jnc .fmt_err
-    call media_play_loaded
+    call media_open_and_play_mem
     popad
     ret
 .err:
+    call ac97_stop_stream
+    mov byte [media_state], MEDIA_STOPPED
     mov dword [media_status_ptr], str_md_st_fs_err
-    mov byte [gui_full_dirty], 1
-    popad
-    ret
-.fmt_err:
-    mov dword [media_status_ptr], str_md_st_fmt_err
     mov byte [gui_full_dirty], 1
     popad
     ret
@@ -207,10 +279,8 @@ media_stream_url:
     jz .net_err
     mov esi, HTML_BODY_BUF
     mov ecx, eax
-    call audio_open_mem
-    jnc .fmt_err
-    mov dword [media_track_ptr], media_url_buf
-    call media_play_loaded
+    mov edx, media_url_buf
+    call media_open_and_play_mem
     popad
     ret
 .bad_url:
@@ -300,12 +370,20 @@ media_handle_key:
     cmp al, 'm'
     je .tog_mute
     cmp al, 'M'
-    jne .done
+    jne .k_c
 .tog_mute:
     mov al, [ac97_muted]
     xor al, 1
     call ac97_set_mute
     mov byte [gui_full_dirty], 1
+    jmp .done
+.k_c:
+    cmp al, 'c'
+    je .cyc_c
+    cmp al, 'C'
+    jne .done
+.cyc_c:
+    call media_cycle_codec_mode
     jmp .done
 
 .url_key:
@@ -454,38 +532,45 @@ media_handle_click:
     jmp .done
 
 .chk_demos:
-    ; Demo buttons row: y in [142..166)
+    ; Demo buttons row + right-aligned [Mode:AUTO] button: y in [142..166)
     cmp ebx, 142
     jl .done
     cmp ebx, 166
     jge .chk_url
+    mov ecx, [cli_w]
+    sub ecx, 134
+    cmp eax, ecx
+    jl .dm_chk
+    call media_cycle_codec_mode
+    jmp .done
+.dm_chk:
     cmp eax, 10
     jl .done
-    cmp eax, 102
+    cmp eax, 88
     jge .dm2
     mov edi, 1
     call media_play_demo
     jmp .done
 .dm2:
-    cmp eax, 188
+    cmp eax, 168
     jge .dm3
     mov edi, 2
     call media_play_demo
     jmp .done
 .dm3:
-    cmp eax, 258
+    cmp eax, 234
     jge .dm4
     mov edi, 3
     call media_play_demo
     jmp .done
 .dm4:
-    cmp eax, 352
+    cmp eax, 302
     jge .dm5
     mov edi, 4
     call media_play_demo
     jmp .done
 .dm5:
-    cmp eax, 456
+    cmp eax, 370
     jg .done
     mov edi, 5
     call media_play_demo
@@ -579,6 +664,18 @@ draw_client_media:
     call gfx_fill_rect
     mov esi, [thm_accent]
     call gfx_rect_outline
+
+    ; Now-Playing track title inside top of visualizer
+    mov eax, [md_vx]
+    add eax, 6
+    mov ebx, [md_vy]
+    add ebx, 3
+    mov ecx, [md_vw]
+    sub ecx, 12
+    shr ecx, 3
+    mov esi, [media_track_ptr]
+    mov edi, 0x00D0F8FF
+    call gfx_draw_string_trunc
 
     ; Center baseline
     mov eax, [md_vx]
@@ -705,7 +802,7 @@ draw_client_media:
     call gfx_draw_string
     add eax, 48
     mov edx, [audio_codec]
-    cmp edx, 5
+    cmp edx, 6
     jbe .cd_ok
     xor edx, edx
 .cd_ok:
@@ -713,7 +810,7 @@ draw_client_media:
     mov edi, 0x0000F0FF
     call gfx_draw_string_bold
 
-    add eax, 64
+    add eax, 48
     push eax
     mov eax, [audio_src_rate]
     mov edi, num_buf
@@ -725,14 +822,31 @@ draw_client_media:
     add eax, 44
     mov esi, str_md_hz
     call gfx_draw_string
+    add eax, 20
+    mov esi, str_md_2ch
+    cmp dword [audio_src_ch], 1
+    jne .ch_d
+    mov esi, str_md_1ch
+.ch_d:
+    mov edi, 0x0080C8E0
+    call gfx_draw_string
 
-    ; Progress bar (x=360..cli_w-12)
+    ; Resample indicator when source rate != AC'97 hardware rate
+    cmp dword [audio_resamp_step], 0x00010000
+    je .pb_start
+    add eax, 28
+    mov esi, str_md_rs
+    mov edi, 0x00FFB800
+    call gfx_draw_string
+
+.pb_start:
+    ; Progress bar (x=376..cli_w-12)
     mov eax, [cli_x]
-    add eax, 360
+    add eax, 376
     mov ebx, [cli_y]
     add ebx, 90
     mov ecx, [cli_w]
-    sub ecx, 372
+    sub ecx, 388
     mov edx, 10
     xor esi, esi
     mov edi, [audio_total_frames]
@@ -809,28 +923,47 @@ draw_client_media:
     mov esi, str_md_b_vp
     call media_draw_btn
 
-    ; --- Built-in 5-Codec Demo Bar (y=142..166) ---
+    ; --- Built-in 5-Codec Demo Bar + Right-Aligned [Mode:AUTO] (y=142..166) ---
     mov eax, 10
     mov ebx, 142
-    mov ecx, 92
+    mov ecx, 76
     mov esi, str_md_d1_b
     call media_draw_btn
-    mov eax, 106
-    mov ecx, 82
+    mov eax, 90
+    mov ecx, 76
     mov esi, str_md_d2_b
     call media_draw_btn
-    mov eax, 192
-    mov ecx, 66
+    mov eax, 170
+    mov ecx, 62
     mov esi, str_md_d3_b
     call media_draw_btn
-    mov eax, 262
-    mov ecx, 90
+    mov eax, 236
+    mov ecx, 64
     mov esi, str_md_d4_b
     call media_draw_btn
-    mov eax, 356
-    mov ecx, 100
+    mov eax, 304
+    mov ecx, 64
     mov esi, str_md_d5_b
     call media_draw_btn
+
+    ; Codec selection mode pill (accent-outlined in AUTO mode)
+    mov edx, [audio_forced_codec]
+    cmp edx, 6
+    jbe .cm_ok
+    xor edx, edx
+.cm_ok:
+    mov esi, [media_mode_names + edx*4]
+    xor edi, edi
+    test edx, edx
+    jnz .cm_fl
+    mov edi, 1
+.cm_fl:
+    mov eax, [cli_w]
+    sub eax, 134
+    mov ebx, 142
+    mov ecx, 124
+    mov edx, 24
+    call ui_draw_btn
 
     ; --- Stream URL Bar (y=172..196) ---
     mov eax, [cli_x]
@@ -926,14 +1059,21 @@ draw_client_media:
     add ebx, 1
     mov edi, [thm_panel_fg]
     push ecx
-    mov ecx, 30
+    mov ecx, [cli_w]
+    sub ecx, 120
+    cmp ecx, 120
+    jge .fn_w
+    mov ecx, 120
+.fn_w:
+    shr ecx, 3
     call gfx_draw_string_trunc
     pop ecx
     mov eax, [esi + FSE_SIZE]
     mov edi, num_buf
     call fmt_dec
     mov eax, [cli_x]
-    add eax, 310
+    add eax, [cli_w]
+    sub eax, 96
     mov ebx, [md_ry]
     add ebx, 1
     mov esi, num_buf
@@ -954,17 +1094,17 @@ draw_client_media:
     xor edi, edi
     call ui_draw_status_bar
 
-    ; Right-side self-test badge (cleared from resize grip)
+    ; Right-side 6-codec self-test badge (cleared from resize grip)
     mov eax, [cli_x]
     add eax, [cli_w]
-    sub eax, 214
+    sub eax, 246
     mov ebx, [cli_y]
     add ebx, [cli_h]
     sub ebx, 19
     mov esi, str_md_st_hdr
     mov edi, 0x0080A0B8
     call gfx_draw_string
-    add eax, 32
+    add eax, 30
     mov esi, str_md_st_w
     test byte [audio_selftest_mask], 1
     call .st_pill
@@ -983,6 +1123,10 @@ draw_client_media:
     add eax, 32
     mov esi, str_md_st_p
     test byte [audio_selftest_mask], 16
+    call .st_pill
+    add eax, 32
+    mov esi, str_md_st_f
+    test byte [audio_selftest_mask], 32
     call .st_pill
 
     popad
@@ -1028,17 +1172,30 @@ md_bh:              dd 0
 md_ry:              dd 0
 
 media_codec_names:
-    dd str_cn_none, str_cn_wav, str_cn_adp, str_cn_qoa, str_cn_mod, str_cn_mp3
+    dd str_cn_none, str_cn_wav, str_cn_adp, str_cn_qoa, str_cn_mod, str_cn_mp3, str_cn_aif
+media_mode_names:
+    dd str_cm_auto, str_cm_wav, str_cm_adp, str_cm_qoa, str_cm_mod, str_cm_mp3, str_cm_aif
 str_cn_none:        db "---", 0
 str_cn_wav:         db "WAV", 0
 str_cn_adp:         db "ADPCM", 0
 str_cn_qoa:         db "QOA", 0
 str_cn_mod:         db "MOD", 0
 str_cn_mp3:         db "MP3", 0
+str_cn_aif:         db "AIFF", 0
+str_cm_auto:        db "Codec: AUTO", 0
+str_cm_wav:         db "Codec: WAV", 0
+str_cm_adp:         db "Codec: ADP", 0
+str_cm_qoa:         db "Codec: QOA", 0
+str_cm_mod:         db "Codec: MOD", 0
+str_cm_mp3:         db "Codec: MP3", 0
+str_cm_aif:         db "Codec: AIFF", 0
 
 str_md_none:        db "(No track)", 0
 str_md_codec_lbl:   db "Codec:", 0
 str_md_hz:          db "Hz", 0
+str_md_1ch:         db "1ch", 0
+str_md_2ch:         db "2ch", 0
+str_md_rs:          db "RS", 0
 str_md_b_play:      db "Play", 0
 str_md_b_pause:     db "Pause", 0
 str_md_b_stop:      db "Stop", 0
@@ -1078,3 +1235,4 @@ str_md_st_a:        db "ADP", 0
 str_md_st_q:        db "QOA", 0
 str_md_st_m:        db "MOD", 0
 str_md_st_p:        db "MP3", 0
+str_md_st_f:        db "AIF", 0

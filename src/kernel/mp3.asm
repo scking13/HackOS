@@ -228,10 +228,12 @@ mp3_open:
     mov ecx, (4608 + 8192 + 4608) / 4
     rep stosd
 
-    ; Skip ID3v2 tag if present ("ID3")
+    ; Skip one or more stacked ID3v2 tags if present ("ID3")
     mov esi, [mp3_buf_pos]
-    cmp dword [mp3_buf_len], 10
-    jb .fail
+.id3_loop:
+    lea eax, [esi + 10]
+    cmp eax, [mp3_buf_end]
+    ja .fail
     cmp byte [esi + 0], 'I'
     jne .find_sync
     cmp byte [esi + 1], 'D'
@@ -254,19 +256,95 @@ mp3_open:
     and ebx, 0x7F
     or eax, ebx
     add eax, 10
+    ; ID3v2.4 footer flag (byte 5 bit 4 = 0x10) adds 10 bytes
+    test byte [esi + 5], 0x10
+    jz .id3_nf
+    add eax, 10
+.id3_nf:
     add esi, eax
     cmp esi, [mp3_buf_end]
     jae .fail
     mov [mp3_buf_pos], esi
+    jmp .id3_loop
 
 .find_sync:
+    mov byte [mp3_strict_sync], 1
+    mov byte [mp3_saw_other_mpeg], 0
     call mp3_sync_header
+    mov byte [mp3_strict_sync], 0
     jnc .fail
     popad
     stc
     ret
 .fail:
+    mov byte [mp3_strict_sync], 0
     popad
+    clc
+    ret
+
+; Internal: validates MPEG-1 Layer III header at ESI without modifying mp3_buf_pos
+; Output: CF=1, EAX = frame_sz if valid MPEG-1 L3; CF=0 otherwise
+mp3_check_hdr_at:
+    push ebx
+    push ecx
+    push edx
+    cmp byte [esi + 0], 0xFF
+    jne .bad
+    mov al, [esi + 1]
+    and al, 0xE0
+    cmp al, 0xE0
+    jne .bad
+    ; Check valid bitrate (1..14) and sample rate (0..2) indices
+    movzx ebx, byte [esi + 2]
+    mov ecx, ebx
+    shr ecx, 4
+    test ecx, ecx
+    jz .bad
+    cmp ecx, 15
+    je .bad
+    mov ecx, ebx
+    shr ecx, 2
+    and ecx, 3
+    cmp ecx, 3
+    je .bad
+    ; Require MPEG-1 (bit 3 == 1) and Layer III (bits 2:1 == 01)
+    mov al, [esi + 1]
+    and al, 0x0E
+    cmp al, 0x0A
+    je .is_m1l3
+    ; Non-MPEG-1 or Layer I/II sync header?
+    cmp byte [mp3_strict_sync], 1
+    jne .bad
+    mov al, [esi + 1]
+    and al, 0x06
+    jz .bad
+    mov byte [mp3_saw_other_mpeg], 1
+    jmp .bad
+.is_m1l3:
+    mov ecx, ebx
+    shr ecx, 4
+    movzx eax, word [mp3_br_tab + ecx*2]
+    imul eax, 144000
+    push eax
+    mov ecx, ebx
+    shr ecx, 2
+    and ecx, 3
+    mov ecx, [mp3_sr_tab + ecx*4]
+    pop eax
+    xor edx, edx
+    div ecx
+    shr ebx, 1
+    and ebx, 1
+    add eax, ebx
+    pop edx
+    pop ecx
+    pop ebx
+    stc
+    ret
+.bad:
+    pop edx
+    pop ecx
+    pop ebx
     clc
     ret
 
@@ -281,45 +359,49 @@ mp3_sync_header:
     mov esi, [mp3_buf_pos]
     mov edx, [mp3_buf_end]
     sub edx, 4
+    ; During strict probe, cap scan window to 16 KB from start position
+    cmp byte [mp3_strict_sync], 1
+    jne .sc
+    lea eax, [esi + 16384]
+    cmp eax, edx
+    jae .sc
+    mov edx, eax
 .sc:
     cmp esi, edx
     ja .nf
-    cmp byte [esi + 0], 0xFF
-    jne .nx
-    mov al, [esi + 1]
-    and al, 0xE0
-    cmp al, 0xE0
-    jne .nx
-    ; Require MPEG-1 (id = bit 3 == 1) and Layer III (bits 2:1 == 01)
-    mov al, [esi + 1]
-    and al, 0x0E
-    cmp al, 0x0A
-    jne .nx
-
-    ; Extract bitrate index (byte 2 bits 7:4), srate index (bits 3:2), pad (bit 1)
+    call mp3_check_hdr_at
+    jnc .nx
+    ; EAX = frame_sz; ensure full frame resides in buffer
+    mov ecx, eax
+    add ecx, esi
+    cmp ecx, [mp3_buf_end]
+    ja .nx
+    ; Strict mode: require consecutive valid header at esi + frame_sz if room exists
+    cmp byte [mp3_strict_sync], 1
+    jne .hdr_ok
+    lea ebx, [ecx + 4]
+    cmp ebx, [mp3_buf_end]
+    ja .hdr_ok                          ; single-frame buffer allowed
+    push esi
+    mov esi, ecx
+    call mp3_check_hdr_at
+    pop esi
+    jnc .nx
+.hdr_ok:
+    ; Populate full frame header metadata from ESI
     movzx ebx, byte [esi + 2]
     mov ecx, ebx
     shr ecx, 4
-    test ecx, ecx
-    jz .nx
-    cmp ecx, 15
-    je .nx
     movzx eax, word [mp3_br_tab + ecx*2]
     mov [mp3_bitrate], eax              ; kbps
-
     mov ecx, ebx
     shr ecx, 2
     and ecx, 3
-    cmp ecx, 3
-    je .nx
     mov eax, [mp3_sr_tab + ecx*4]
     mov [mp3_rate], eax                 ; Hz
-
     shr ebx, 1
     and ebx, 1                          ; padding
     mov [mp3_pad], bl
-
-    ; Channel mode (byte 3 bits 7:6): 3 = Mono, else Stereo / Joint Stereo
     mov al, [esi + 3]
     shr al, 6
     mov [mp3_mode], al
@@ -332,13 +414,10 @@ mp3_sync_header:
     shr al, 4
     and al, 3
     mov [mp3_mode_ext], al
-
-    ; CRC present if byte 1 bit 0 == 0
     mov al, [esi + 1]
     and al, 1
     xor al, 1
     mov [mp3_has_crc], al
-
     ; Compute frame_size = (144 * bitrate * 1000) / srate + padding
     mov eax, [mp3_bitrate]
     imul eax, 144000
@@ -349,14 +428,6 @@ mp3_sync_header:
     add eax, ecx
     mov [mp3_frame_sz], eax
     mov [mp3_buf_pos], esi
-    mov edx, [mp3_buf_end]
-    sub edx, 4
-
-    ; Ensure full frame resides in buffer
-    add eax, esi
-    cmp eax, [mp3_buf_end]
-    ja .nf
-
     pop esi
     pop edx
     pop ecx
@@ -1209,5 +1280,7 @@ mp3_cur_gr:         dd 0
 mp3_cur_ch:         dd 0
 mp3_cur_si:         dd 0
 mp3_pcm_wr:         dd 0
+mp3_strict_sync:    db 1
+mp3_saw_other_mpeg: db 0
 
 %include "src/kernel/mp3_demo.inc"

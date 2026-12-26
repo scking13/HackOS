@@ -573,6 +573,8 @@ files_classify_ext:
 files_ext_tmp: times 8 db 0
 files_ext_tbl:
     db 1, "mp3", 0, 1, "wav", 0, 1, "qoa", 0, 1, "mod", 0, 1, "adp", 0
+    db 1, "aif", 0, 1, "aiff", 0, 1, "flac", 0, 1, "ogg", 0, 1, "opus", 0
+    db 1, "m4a", 0, 1, "aac", 0, 1, "wma", 0, 1, "mp2", 0
     db 2, "htm", 0, 2, "html", 0
     db 3, "bmp", 0
     db 4, "gif", 0, 4, "png", 0, 4, "jpg", 0, 4, "jpeg", 0
@@ -679,22 +681,20 @@ files_open_selected:
     mov edi, MEDIA_FILE_BUF
     mov ecx, MEDIA_FILE_MAX
     call fs_read_large
-    pop esi
+    pop edx                             ; EDX = filename ptr
     jnc .err
-    push esi
     mov esi, MEDIA_FILE_BUF
     mov ecx, eax
-    call audio_open_mem
-    pop esi
-    jnc .err
-    mov edi, media_ext_track
-    call copy_z_adv
-    mov byte [edi], 0
-    mov dword [media_track_ptr], media_ext_track
-    call media_play_loaded
+    call media_open_and_play_mem
     mov edi, WIN_MEDIA
     call win_restore_and_focus
+    jnc .open_audio_err
     mov dword [files_status_ptr], str_fm_opened_a
+    popad
+    ret
+.open_audio_err:
+    mov eax, [audio_err_ptr]
+    mov [files_status_ptr], eax
     popad
     ret
 
@@ -1782,27 +1782,69 @@ files_smb_open_sel:
     jmp .done
 
 .open_audio:
+    ; 4 KB smart pre-flight probe: reject unsupported codecs without downloading full file!
     mov dword [smb_status_ptr], str_smb_st_ld
     call term_live_flush
     mov esi, SMB_WORK_BUF + SMBW_PATH_REL
     mov edi, MEDIA_FILE_BUF
-    mov ecx, MEDIA_FILE_MAX
+    mov ecx, 4096
     call smb_read_file
     jnc .rd_err
-    push eax
+    mov [smb_aud_len], eax
+    cmp dword [audio_forced_codec], 0
+    jne .aud_full_chk
+    push esi
+    push ecx
     mov esi, MEDIA_FILE_BUF
+    mov ecx, eax
+    call audio_probe_mem
     pop ecx
-    call audio_open_mem
-    jnc .rd_err
+    pop esi
+    jc .aud_full_chk
+    ; Unsupported container/codec detected in first 4 KB!
+    call ac97_stop_stream
+    mov byte [media_state], MEDIA_STOPPED
+    mov dword [audio_codec], CODEC_NONE
+    mov dword [audio_total_frames], 0
+    mov dword [audio_play_frame], 0
+    mov edi, media_vis_pcm
+    xor eax, eax
+    mov ecx, 64
+    rep stosd
     mov esi, [smb_open_name]
     mov edi, media_ext_track
     call copy_z_adv
     mov byte [edi], 0
     mov dword [media_track_ptr], media_ext_track
-    call media_play_loaded
-    mov dword [smb_status_ptr], str_smb_st_aud
+    mov eax, [audio_err_ptr]
+    mov [media_status_ptr], eax
+    mov [smb_status_ptr], eax
     mov edi, WIN_MEDIA
     call win_restore_and_focus
+    jmp .done
+.aud_full_chk:
+    ; If file is larger than 4 KB, download the full file (up to MEDIA_FILE_MAX)
+    cmp dword [smb_cur_eof_lo], 4096
+    jbe .aud_play_go
+    mov esi, SMB_WORK_BUF + SMBW_PATH_REL
+    mov edi, MEDIA_FILE_BUF
+    mov ecx, MEDIA_FILE_MAX
+    call smb_read_file
+    jnc .rd_err
+    mov [smb_aud_len], eax
+.aud_play_go:
+    mov esi, MEDIA_FILE_BUF
+    mov ecx, [smb_aud_len]
+    mov edx, [smb_open_name]
+    call media_open_and_play_mem
+    mov edi, WIN_MEDIA
+    call win_restore_and_focus
+    jnc .aud_err
+    mov dword [smb_status_ptr], str_smb_st_aud
+    jmp .done
+.aud_err:
+    mov eax, [audio_err_ptr]
+    mov [smb_status_ptr], eax
     jmp .done
 
 .open_vid:
@@ -1816,6 +1858,8 @@ files_smb_open_sel:
 .done:
     popad
     ret
+
+smb_aud_len: dd 0
 
 ; Downloads selected SMB file -> local HackFS (max 64 KB)
 files_smb_save_local:

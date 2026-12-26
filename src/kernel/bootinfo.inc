@@ -70,10 +70,10 @@
 ;   0x01310000 - 0x0131FFFF  (64 KB)  Hardware Button bindings & raw event ring
 ;   0x01320000 - 0x0132FFFF  (64 KB)  Relocated kernel .bss (KERNEL_BSS_HIGH)
 ;   0x01400000 - 0x0143FFFF  (256 KB) AC'97 BDL + 32x4KB PCM DMA ring buffers
-;   0x01440000 - 0x0153FFFF  (1 MB)   Media file/stream buffer (MEDIA_FILE_BUF)
-;   0x01540000 - 0x0173FFFF  (2 MB)   Decoded 16-bit stereo PCM staging buffer
 ;   0x01740000 - 0x0177FFFF  (256 KB) MP3 math tables, bit reservoir & filterbank
 ;   0x01780000 - 0x017FFFFF  (512 KB) SMB2 TX/RX buffers, dir table & NTLMv2 work
+;   0x01800000 - 0x01FFFFFF  (8 MB)   Media file/stream buffer (MEDIA_FILE_BUF)
+;   0x02000000 - 0x037FFFFF  (24 MB)  Decoded 16-bit stereo PCM staging buffer
 ; ============================================================================
 
 FONT_ADDR       equ 0x00005000
@@ -146,10 +146,10 @@ PERF_RAM_BASE      equ 0x01300000
 BTN_RAM_BASE       equ 0x01310000
 KERNEL_BSS_HIGH    equ 0x01320000
 AC97_DMA_BASE      equ 0x01400000
-MEDIA_FILE_BUF     equ 0x01440000
-MEDIA_FILE_MAX     equ 1048576
-MEDIA_PCM_BUF      equ 0x01540000
-MEDIA_PCM_MAX      equ 2097152
+MEDIA_FILE_BUF     equ 0x01800000
+MEDIA_FILE_MAX     equ 8388608
+MEDIA_PCM_BUF      equ 0x02000000
+MEDIA_PCM_MAX      equ 25165824
 MP3_WORK_BASE      equ 0x01740000
 SMB_RAM_BASE       equ 0x01780000
 SMB_TX_BUF         equ (SMB_RAM_BASE + 0x00000)
