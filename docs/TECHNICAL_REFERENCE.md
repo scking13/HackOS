@@ -1,7 +1,7 @@
 # HackOS 95 (v0.11.0) — Technical Reference Manual
 
 > **Milestone Baseline:** Built on proven real-hardware **v0.5.4** (`v0.5.4-internet-ok`) — adds **HackOS 95 (`v0.11.0-hackos95`)** with **304 KB kernel (`311,296` B)**, Win95 Cyberpunk shell, **Navigator 95**, **Terminal + SSH-2/SFTP/SCP**, **Calendar + Gmail**, **Greenhouse Hub**, **Paintbrush 32-color**, **64 KB Notepad**, and **10 pre-compile P0/P1 review fixes**.
-> **Git Tags:** `v0.5.4-internet-ok` → `v0.6.0-storage-fs` → `v0.7.0-tls-web` → `v0.8.0-gemini-hdd` → `v0.9.0-rich-browser` → `v0.10.0-dillo-jpeg-dns` → `v0.11.0-hackos95` | **Golden Image:** `archives/hackos-v0.5.4-working-internet.img`
+> **Git Tags:** `v0.5.4-internet-ok` → `v0.6.0-storage-fs` → `v0.7.0-tls-web` → `v0.8.0-gemini-hdd` → `v0.9.0-rich-browser` → `v0.10.0-dillo-jpeg-dns` → `v0.11.0-hackos95` → `v0.11.1-hardened` | **Golden Image:** `archives/hackos-v0.5.4-working-internet.img`
 
 ---
 
@@ -16,7 +16,7 @@
 | :--- | ---: | ---: | :--- |
 | `build/mbr.bin` | `512` B | `512` B (exact) | Untouched since v0.1; proven on real X41 Tablet BIOS USB-HDD |
 | `build/stage2.bin` | `1,099` B | `8,192` B (16 sectors) | Real-mode loader, VBE, font, A20, PM switch |
-| `build/kernel.bin` | `285,601` B | `311,296` B (608 sectors) | **25,695 B free headroom** (~25.1 KB); includes all v0.11 modules & 10 P0/P1 fixes |
+| `build/kernel.bin` | `250,538` B | `311,296` B (608 sectors) | **60,758 B free on disk** (~59.3 KB); ~35 KB zero-filled scratch moved to trailing `.bss` |
 | `firmware/ipw2200-bss.fw` | `191,154` B | `196,608` B (384 sectors) | Official Intel/Debian `v3.0` (`OLD=1.0`, `VER=3.0`, `BOOT=6464`, `UCODE=16254`, `MAIN=168420`) |
 | `build/hackos.img` | `1,474,560` B | `1,474,560` B (2,880 sectors) | Raw 1.44 MB-sized image flashed via Rufus DD mode |
 

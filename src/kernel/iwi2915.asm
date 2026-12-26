@@ -2600,8 +2600,6 @@ bcn_rates:          times 12 db 0
 bcn_group_cipher:   dd 0x04AC0F00
 bcn_ssid:           times 36 db 0
 
-iwi_ap_list:        times (IWI_AP_MAX * IWI_AP_SZ) db 0
-
 iwi_mmio:           dd 0
 iwi_cmd_cur:        dd 0
 iwi_tx_cur:         dd 0
@@ -2632,8 +2630,6 @@ wpa_gtk_id:         db 0
 
 iwi_tmp_buf:        times 128 db 0
 iwi_tx_hdr:         times 32 db 0
-iwi_llc_buf:        times 1600 db 0
-iwi_ccmp_buf:       times 1632 db 0
 iwi_rsn_ie_active:  times 22 db 0
 
 iwi_5ghz_chans:

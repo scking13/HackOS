@@ -838,7 +838,6 @@ fs_tmp_need:    dd 0
 fs_tmp_lba:     dd 0
 fs_tmp_entry:   dd 0
 fs_cfg_buf:     times 128 db 0
-fs_gcal_buf:    times 2048 db 0
 
 str_fn_welcome: db "welcome.txt", 0
 str_fn_index:   db "index.htm", 0

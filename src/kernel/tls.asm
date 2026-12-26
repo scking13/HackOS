@@ -2214,7 +2214,6 @@ s256_a:             times 8 dd 0
 s256_t1:            dd 0
 s256_t2:            dd 0
 s256_blk:           times 64 db 0
-s256_w:             times 64 dd 0
 
 hm2_out:            dd 0
 hm2_msg:            dd 0
@@ -2222,7 +2221,6 @@ hm2_mlen:           dd 0
 hm2_key:            dd 0
 hm2_klen:           dd 0
 hm2_k0:             times 64 db 0
-hm2_inner:          times 256 db 0
 hm2_outer:          times 96 db 0
 
 hke_sec:            dd 0

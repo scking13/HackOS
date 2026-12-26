@@ -2582,7 +2582,6 @@ img_cur_slot:       dd 0
 img_scale:          dd 1
 img_dst_w:          dd 0
 img_dst_h:          dd 0
-img_slots:          times (IMG_MAX_SLOTS * IMG_SLOT_SZ) db 0
 
 str_ast_gif:        db "about:logo.gif", 0
 str_ast_png:        db "about:badge.png", 0
@@ -2668,7 +2667,6 @@ gif_has_trans:      db 0
 gif_trans_idx:      db 0
 gif_interlace:      db 0
 gif_first_ch:       db 0
-gif_pal:            times 256 dd 0
 
 bmp_base:           dd 0
 bmp_off:            dd 0
@@ -2717,9 +2715,6 @@ hbc_cnt:            times 16 dw 0
 hbc_next:           times 16 dw 0
 inf_cl_lens:        times 19 db 0
 inf_cl_codes:       times 19 dw 0
-inf_all_lens:       times 320 db 0
-inf_ll_lens:        times 288 db 0
-inf_ll_codes:       times 288 dw 0
 inf_d_lens:         times 32 db 0
 inf_d_codes:        times 32 dw 0
 

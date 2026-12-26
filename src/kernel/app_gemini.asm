@@ -1005,9 +1005,6 @@ gm_code_on:         dd 0
 gem_key_buf:        times GEM_KEY_MAX db 0
 gem_prompt_buf:     times GEM_PROMPT_MAX db 0
 gem_prev_id:        times 100 db 0
-gem_hdr_buf:        times 256 db 0
-gem_json_req:       times 1024 db 0
-gem_reply_buf:      times 4096 db 0
 
 str_fn_gemkey:      db "gemini.key", 0
 str_fn_gemlog:      db "gemini.log", 0

@@ -1256,7 +1256,9 @@ web_navigate_keep_hist:
     mov dword [web_redir_depth], 0
     mov byte [web_req_is_post], 0
     mov byte [web_skip_hist], 1
-    jmp web_navigate_str.nav_enter
+    call web_navigate_core
+    popad
+    ret
 
 web_navigate_post:
     pushad
@@ -1264,13 +1266,21 @@ web_navigate_post:
     mov byte [web_skip_hist], 0
     mov byte [web_req_is_post], 1
     mov byte [web_force_reload], 1
-    jmp web_navigate_str.nav_enter
+    call web_navigate_core
+    popad
+    ret
 
 web_navigate_str:
     pushad
     mov dword [web_redir_depth], 0
     mov byte [web_skip_hist], 0
     mov byte [web_req_is_post], 0
+    call web_navigate_core
+    popad
+    ret
+
+web_navigate_core:
+    pushad
 .nav_enter:
     ; Reset per-navigation state
     mov byte [web_cancelled], 0

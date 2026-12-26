@@ -4264,19 +4264,12 @@ gh_tr_max_f:        dd 0
 
 gh_ro_active_cnt:   db 0
 gh_di_fault_cnt:    db 0
-gh_relays:          times (GH_RO_CNT * GH_RO_SZ) db 0
-gh_dis:             times (GH_DI_CNT * GH_DI_SZ) db 0
 
 gh_hist_cnt:        dd 0
-gh_hist_tc:         times GH_HIST_MAX dd 0
-gh_hist_tf:         times GH_HIST_MAX dd 0
-gh_hist_rh:         times GH_HIST_MAX dd 0
-gh_hist_vpd:        times GH_HIST_MAX dd 0
 gh_hist_t0:         times 10 db 0
 gh_hist_t1:         times 10 db 0
 
 gh_log_cnt:         dd 0
-gh_logs:            times (GH_LOG_MAX * GH_LOG_SZ) db 0
 
 ; Scratch variables
 gh_jp_start:        dd 0
@@ -4319,10 +4312,6 @@ gh_prev_valid:      dd 0
 gh_tx:              dd 0
 gh_ty:              dd 0
 
-gh_url_buf:         times GH_URL_MAX db 0
-gh_host_buf:        times GH_HOST_MAX db 0
-gh_path_buf:        times GH_PATH_MAX db 0
-gh_status_msg:      times 224 db 0
 gh_line_buf:        times 96 db 0
 gh_tmp_str:         times 40 db 0
 

@@ -1850,9 +1850,6 @@ ln_col:      dd 0
 
 hex_chars:  db "0123456789ABCDEF"
 
-; 16x24 ARGB cursor compositing buffer (1,536 bytes)
-cur_patch:  times (16 * 24) dd 0
-
 ; Classic Windows 3.11 Arrow Cursor (0=transparent, 1=black, 2=white)
 cursor_bitmap:
     db 1,0,0,0,0,0,0,0,0,0,0,0

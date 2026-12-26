@@ -1518,14 +1518,12 @@ sha_b:      dd 0
 sha_c:      dd 0
 sha_d:      dd 0
 sha_e:      dd 0
-sha_w:      times 80 dd 0
 sha_pad:    times 128 db 0
 
 hm_out:     dd 0
 hm_msg:     dd 0
 hm_mlen:    dd 0
 hm_key:     times 64 db 0
-hm_inner:   times 576 db 0
 hm_outer:   times 96 db 0
 
 pb_pass_ptr: dd 0

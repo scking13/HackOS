@@ -19,6 +19,10 @@ HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% stan
 - **v0.7 — Pure-Assembly TLS 1.3 + Rich Browser:**
   - Verified live `https://example.com` (`HTTP/1.1 200 OK`, `[TLS1.3]`) and all 6 RFC/NIST crypto self-tests (`SHA-256`, `HMAC-SHA256`, `AES-128-GCM`, `X25519`).
   - Terminal `tls [host]` checks crypto self-test and probes live port-443 TLS 1.3 handshakes.
+- **v0.11.1 — Pre-Flash Hardening & `.bss` Reclaim (`kernel.bin` = 250,538 / 311,296 B, 60,758 B free on disk):**
+  - **Navigator 95 Navigation Fix (`web_net.asm`, `web_ui.asm`):** Extracted `web_navigate_core` with balanced `pushad`/`popad; ret` (eliminating the Back/Forward/Reload/`POST` stack-corruption crash) and added `web_reload_current` (fixing `web_url_buf` aliasing on Reload).
+  - **CPU Exception Panic Screen & IRQ Hardening (`idt.asm`, `ps2.asm`, `wacom.asm`):** Wired all 32 CPU exception vectors (`0..31`) to a cyberpunk diagnostic panic panel (`VEC`, `ERR`, `EIP`, GPRs, `EFLAGS`); added `cld` to all hardware ISRs, `AUXB` filtering to `irq1_keyboard`, and a 64-byte `wacom_rx_ring` decoupling IRQ 5 from packet parsing and ATA PIO.
+  - **Trailing `.bss` Reclaim (`entry.asm` + 12 modules):** Moved ~35 KB of zero-filled buffers to `section .bss nobits align=4` (zeroed before `KERNEL_CLEAN_COPY` snapshot) with a compile-time 304 KB ceiling assertion, cutting `kernel.bin` from `285,601` B down to **`250,538` B**.
 - **v0.11 — HackOS 95 Unified Release (`kernel.bin` = 285,601 / 311,296 B, 25,695 B free):**
   - **Windows 95 Cyberpunk UI (`gui.asm`, `gui_shell.asm`, `gui_icons.asm`):** 10 desktop icons, synthwave horizon wallpaper, Start Menu with submenus, Quick Launch, taskbar, system tray, Run/About/Shutdown dialogs, and 3 themes (`Cyber 95`, `Classic 95`, `Neon Synth`).
   - **HackOS Navigator 95 (`app_web.asm`, `web_net.asm`, `web_render.asm`, `web_ui.asm`):** Dedicated 644 KB high-RAM arena (`0x01200000..0x012A0FFF`), Win95 menu/13-button toolbar/Links bar/Find/Source/Save modal, 8-slot RAM cache, cookies, `IMG:4` (GIF/PNG/BMP/Baseline JPEG).

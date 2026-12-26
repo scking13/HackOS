@@ -1517,10 +1517,7 @@ web_handle_click:
     mov byte [web_loading], 0
     mov byte [gui_full_dirty], 1
     jmp .done
-.tb_rel: mov byte [web_force_reload], 1
-    mov esi, web_url_buf
-    call web_navigate_keep_hist
-    mov byte [web_force_reload], 0
+.tb_rel: call web_reload_current
     mov byte [gui_full_dirty], 1
     jmp .done
 .tb_home: mov esi, web_home_url
@@ -1902,10 +1899,7 @@ web_exec_menu_item:
     call web_navigate_str
     ret
 .mp4:
-    mov byte [web_force_reload], 1
-    mov esi, web_url_buf
-    call web_navigate_keep_hist
-    mov byte [web_force_reload], 0
+    call web_reload_current
     ret
 .me:
     cmp ecx, 0
@@ -2078,6 +2072,19 @@ web_handle_hover:
     popad
     ret
 
+web_reload_current:
+    pushad
+    mov esi, web_url_buf
+    mov edi, web_redir_buf
+    mov ecx, WEB_URL_MAX - 1
+    call web_copy_bounded
+    mov byte [web_force_reload], 1
+    mov esi, web_redir_buf
+    call web_navigate_keep_hist
+    mov byte [web_force_reload], 0
+    popad
+    ret
+
 web_handle_key:
     pushad
     ; 1. Save Dialog input
@@ -2215,10 +2222,7 @@ web_handle_key:
     mov dword [web_focus_ctrl], -1
     mov byte [gui_full_dirty], 1
     jmp .done
-.sc_rel: mov byte [web_force_reload], 1
-    mov esi, web_url_buf
-    call web_navigate_keep_hist
-    mov byte [web_force_reload], 0
+.sc_rel: call web_reload_current
     mov byte [gui_full_dirty], 1
     jmp .done
 .sc_find: mov byte [web_find_open], 1

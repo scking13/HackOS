@@ -562,6 +562,5 @@ ata_try_base:   dw 0
 ata_try_ctrl:   dw 0
 ata_try_id:     db 0
 ata_try_lba:    db 0
-ata_id_buf:     times 512 db 0
 ata_model_str:  times 44 db 0
 str_ata_none:   db "No ATA HDD detected", 0

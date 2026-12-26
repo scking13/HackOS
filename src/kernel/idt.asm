@@ -19,6 +19,17 @@ idt_init:
     add edi, 8
     loop .fill
 
+    ; Wire CPU exception vectors 0..31 to diagnostic panic stubs
+    mov edi, idt_table
+    xor ecx, ecx
+.fill_exc:
+    mov eax, [isr_exc_table + ecx*4]
+    call .set_gate
+    add edi, 8
+    inc ecx
+    cmp ecx, 32
+    jb .fill_exc
+
     ; Override hardware IRQs we handle
     mov edi, idt_table + (0x20 * 8)     ; IRQ 0: PIT timer
     mov eax, irq0_pit
@@ -136,6 +147,7 @@ isr_pic2_spurious:
 
 irq0_pit:
     pushad
+    cld
     inc dword [pit_ticks]
     inc dword [irq_pit_cnt]
 
@@ -165,9 +177,248 @@ irq0_pit:
     popad
     iretd
 
-align 8
-idt_table:
-    times 256 dq 0
+; ----------------------------------------------------------------------------
+; CPU Exception Stubs (0..31) & Cyberpunk Kernel Panic Screen
+; ----------------------------------------------------------------------------
+%macro EXC_NOERR 1
+isr_exc_%1:
+    push dword 0
+    push dword %1
+    jmp isr_exception_common
+%endmacro
+
+%macro EXC_ERR 1
+isr_exc_%1:
+    push dword %1
+    jmp isr_exception_common
+%endmacro
+
+EXC_NOERR 0
+EXC_NOERR 1
+EXC_NOERR 2
+EXC_NOERR 3
+EXC_NOERR 4
+EXC_NOERR 5
+EXC_NOERR 6
+EXC_NOERR 7
+EXC_ERR   8
+EXC_NOERR 9
+EXC_ERR   10
+EXC_ERR   11
+EXC_ERR   12
+EXC_ERR   13
+EXC_ERR   14
+EXC_NOERR 15
+EXC_NOERR 16
+EXC_ERR   17
+EXC_NOERR 18
+EXC_NOERR 19
+EXC_NOERR 20
+EXC_ERR   21
+EXC_NOERR 22
+EXC_NOERR 23
+EXC_NOERR 24
+EXC_NOERR 25
+EXC_NOERR 26
+EXC_NOERR 27
+EXC_NOERR 28
+EXC_NOERR 29
+EXC_NOERR 30
+EXC_NOERR 31
+
+isr_exc_table:
+%assign _i 0
+%rep 32
+    dd isr_exc_%+_i
+%assign _i _i + 1
+%endrep
+
+; Stack frame after pushad:
+;   [ebp+0]  EDI   [ebp+4]  ESI   [ebp+8]  EBP   [ebp+12] orig_ESP
+;   [ebp+16] EBX   [ebp+20] EDX   [ebp+24] ECX   [ebp+28] EAX
+;   [ebp+32] VEC   [ebp+36] ERR   [ebp+40] EIP   [ebp+44] CS   [ebp+48] EFLAGS
+isr_exception_common:
+    cli
+    cld
+    pushad
+    mov ebp, esp
+
+    ; Draw panic panel directly into backbuffer and flush
+    mov eax, 80
+    mov ebx, 120
+    mov ecx, 480
+    mov edx, 220
+    mov esi, 0x00240812
+    call gfx_fill_rect
+    mov esi, 0x00FF2060
+    call gfx_rect_outline
+    add eax, 1
+    add ebx, 1
+    sub ecx, 2
+    sub edx, 2
+    mov esi, 0x0000F0FF
+    call gfx_rect_outline
+
+    ; Title
+    mov eax, 98
+    mov ebx, 136
+    mov esi, str_panic_title
+    mov edi, 0x00FF6080
+    call gfx_draw_string
+
+    ; Line 1: VEC=XX  ERR=XXXXXXXX  EIP=XXXXXXXX
+    mov edi, panic_line
+    mov esi, str_p_vec
+    call panic_copy_z
+    mov eax, [ebp + 32]
+    call panic_hex8
+    mov esi, str_p_err
+    call panic_copy_z
+    mov eax, [ebp + 36]
+    call panic_hex32
+    mov esi, str_p_eip
+    call panic_copy_z
+    mov eax, [ebp + 40]
+    call panic_hex32
+    mov byte [edi], 0
+    mov eax, 98
+    mov ebx, 168
+    mov esi, panic_line
+    mov edi, 0x0000F0FF
+    call gfx_draw_string
+
+    ; Line 2: EAX/EBX/ECX
+    mov edi, panic_line
+    mov esi, str_p_eax
+    call panic_copy_z
+    mov eax, [ebp + 28]
+    call panic_hex32
+    mov esi, str_p_ebx
+    call panic_copy_z
+    mov eax, [ebp + 16]
+    call panic_hex32
+    mov esi, str_p_ecx
+    call panic_copy_z
+    mov eax, [ebp + 24]
+    call panic_hex32
+    mov byte [edi], 0
+    mov eax, 98
+    mov ebx, 194
+    mov esi, panic_line
+    mov edi, 0x00FFFFFF
+    call gfx_draw_string
+
+    ; Line 3: EDX/ESI/EDI
+    mov edi, panic_line
+    mov esi, str_p_edx
+    call panic_copy_z
+    mov eax, [ebp + 20]
+    call panic_hex32
+    mov esi, str_p_esi
+    call panic_copy_z
+    mov eax, [ebp + 4]
+    call panic_hex32
+    mov esi, str_p_edi
+    call panic_copy_z
+    mov eax, [ebp + 0]
+    call panic_hex32
+    mov byte [edi], 0
+    mov eax, 98
+    mov ebx, 214
+    mov esi, panic_line
+    mov edi, 0x00FFFFFF
+    call gfx_draw_string
+
+    ; Line 4: EBP/ESP/FLG
+    mov edi, panic_line
+    mov esi, str_p_ebp
+    call panic_copy_z
+    mov eax, [ebp + 8]
+    call panic_hex32
+    mov esi, str_p_esp
+    call panic_copy_z
+    mov eax, [ebp + 12]
+    call panic_hex32
+    mov esi, str_p_flg
+    call panic_copy_z
+    mov eax, [ebp + 48]
+    call panic_hex32
+    mov byte [edi], 0
+    mov eax, 98
+    mov ebx, 234
+    mov esi, panic_line
+    mov edi, 0x00FFFFFF
+    call gfx_draw_string
+
+    ; Footer
+    mov eax, 98
+    mov ebx, 286
+    mov esi, str_panic_halt
+    mov edi, 0x00FFB800
+    call gfx_draw_string
+
+    call gfx_present_full
+.halt:
+    cli
+    hlt
+    jmp .halt
+
+panic_copy_z:
+    lodsb
+    test al, al
+    jz .d
+    mov [edi], al
+    inc edi
+    jmp panic_copy_z
+.d:
+    ret
+
+panic_hex8:
+    push eax
+    push ebx
+    mov ebx, eax
+    shr ebx, 4
+    and ebx, 0x0F
+    mov bl, [panic_hexc + ebx]
+    mov [edi], bl
+    inc edi
+    and eax, 0x0F
+    mov al, [panic_hexc + eax]
+    mov [edi], al
+    inc edi
+    pop ebx
+    pop eax
+    ret
+
+panic_hex32:
+    push ecx
+    push eax
+    mov ecx, 4
+.l:
+    rol eax, 8
+    call panic_hex8
+    dec ecx
+    jnz .l
+    pop eax
+    pop ecx
+    ret
+
+panic_hexc:      db "0123456789ABCDEF"
+str_panic_title: db "HACKOS 95 KERNEL PANIC - CPU EXCEPTION", 0
+str_p_vec:       db "VEC=", 0
+str_p_err:       db "  ERR=", 0
+str_p_eip:       db "  EIP=", 0
+str_p_eax:       db "EAX=", 0
+str_p_ebx:       db "  EBX=", 0
+str_p_ecx:       db "  ECX=", 0
+str_p_edx:       db "EDX=", 0
+str_p_esi:       db "  ESI=", 0
+str_p_edi:       db "  EDI=", 0
+str_p_ebp:       db "EBP=", 0
+str_p_esp:       db "  ESP=", 0
+str_p_flg:       db "  FLG=", 0
+str_panic_halt:  db "System halted. Press power/reset to reboot.", 0
+panic_line:      times 64 db 0
 
 idt_desc:
     dw (256 * 8) - 1

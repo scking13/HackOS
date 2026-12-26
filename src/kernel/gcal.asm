@@ -2973,13 +2973,6 @@ gcal_selftest:
 ; ----------------------------------------------------------------------------
 gcal_mode:          db 0                ; 0=Off, 1=Bridge, 2=OAuth, 3=iCal
 gcal_tz_offset:     dd -5
-gcal_url:           times GCAL_URL_MAX db 0
-gcal_token:         times GCAL_TOK_MAX db 0
-gcal_cid:           times GCAL_CID_MAX db 0
-gcal_csec:          times GCAL_CSEC_MAX db 0
-gcal_rtok:          times GCAL_RTOK_MAX db 0
-gcal_cal_id:        times GCAL_CALID_MAX db 0
-gcal_access_tok:    times GCAL_ATOK_MAX db 0
 gcal_tok_expire:    dd 0
 gcal_synced_cnt:    dd 0
 gcal_last_ok:       db 0
@@ -3026,15 +3019,8 @@ gcal_js_end:        dd 0
 gcal_js_dst:        dd 0
 gcal_js_max:        dd 0
 
-gcal_cur_url:       times GCAL_PATH_MAX db 0
-gcal_req_url_buf:   times GCAL_PATH_MAX db 0
 gcal_host_buf:      times 128 db 0
-gcal_path_buf:      times GCAL_PATH_MAX db 0
-gcal_hdr_buf:       times 512 db 0
-gcal_json_buf:      times 1536 db 0
-gcal_cfg_line:      times 512 db 0
 gcal_field_tmp:     times 64 db 0
-gcal_tmp_ev:        times 256 db 0
 
 hex_digits:         db "0123456789ABCDEF", 0
 str_gc_primary:     db "primary", 0

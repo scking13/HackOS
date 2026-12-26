@@ -241,6 +241,7 @@ wacom_send_query_wait:
 
 irq_wacom_serial:
     pushad
+    cld
     mov dx, [wacom_port]
     test dx, dx
     jz .eoi
@@ -260,7 +261,14 @@ irq_wacom_serial:
     test al, 0x01
     jz .eoi
     in al, dx
-    call wacom_feed_byte
+    ; Enqueue into 64-byte ring buffer (defer parsing & fs_save_wacom to main_loop)
+    mov ecx, [wacom_rx_head]
+    lea ebx, [ecx + 1]
+    and ebx, 63
+    cmp ebx, [wacom_rx_tail]
+    je .drain
+    mov [wacom_rx_ring + ecx], al
+    mov [wacom_rx_head], ebx
     jmp .drain
 
 .eoi:
@@ -271,6 +279,20 @@ irq_wacom_serial:
 
 wacom_poll:
     pushad
+    ; 1. Drain IRQ-buffered serial bytes first
+.ring_l:
+    mov ecx, [wacom_rx_tail]
+    cmp ecx, [wacom_rx_head]
+    je .uart_l
+    mov al, [wacom_rx_ring + ecx]
+    inc ecx
+    and ecx, 63
+    mov [wacom_rx_tail], ecx
+    call wacom_feed_byte
+    jmp .ring_l
+
+    ; 2. Also drain any pending UART bytes directly (pre-sti query / fallback)
+.uart_l:
     mov dx, [wacom_port]
     test dx, dx
     jz .done
@@ -710,6 +732,9 @@ wacom_idx:          dd 0
 wacom_expect_len:   dd 9
 wacom_buf:          times WACOM_MAX_RAW db 0
 wacom_last_raw:     times 9 db 0
+wacom_rx_head:      dd 0
+wacom_rx_tail:      dd 0
+wacom_rx_ring:      times 64 db 0
 
 wacom_irq_count:    dd 0
 wacom_pkt_count:    dd 0

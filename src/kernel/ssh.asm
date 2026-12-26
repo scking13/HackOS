@@ -3960,9 +3960,7 @@ ssh_host_buf:       times 68 db 0
 ssh_user_buf:       times 36 db 0
 ssh_pass_buf:       times 68 db 0
 ssh_port_str:       times 8 db 0
-ssh_vs_buf:         times 260 db 0
 sf_handle:          times 68 db 0
-scp_cmd_buf:        times 256 db 0
 ssh_hb_alias:       times 24 db 0
 ssh_hb_target:      times 72 db 0
 

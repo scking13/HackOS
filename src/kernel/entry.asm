@@ -12,6 +12,12 @@ kernel_entry:
     cld
     mov esp, KERNEL_STACK
 
+    ; Zero trailing .bss section (not stored in kernel.bin on disk)
+    xor eax, eax
+    mov edi, bss_start
+    mov ecx, (bss_end - bss_start + 3) / 4
+    rep stosd
+
     ; Snapshot pristine kernel (304 KB) before any globals are mutated (for HDD installer)
     mov esi, KERNEL_LOAD
     mov edi, KERNEL_CLEAN_COPY
@@ -189,3 +195,76 @@ main_loop:
 %include "src/kernel/gui.asm"
 %include "src/kernel/gui_icons.asm"
 %include "src/kernel/gui_shell.asm"
+text_end:
+
+; ============================================================================
+; Trailing Zero-Initialized BSS (not stored in kernel.bin on disk!)
+; Zeroed once at the top of kernel_entry before KERNEL_CLEAN_COPY snapshot.
+; ============================================================================
+section .bss nobits align=4
+bss_start:
+    alignb 8
+idt_table:          resq 256
+
+gem_hdr_buf:        resb 256
+gem_json_req:       resb 1024
+gem_reply_buf:      resb 4096
+
+dns_cache:          resb (DNS_CACHE_MAX * DNS_CACHE_SZ)
+dhcp_buf:           resb 320
+dns_buf:            resb 256
+http_req_buf:       resb 3072
+
+img_slots:          resb (IMG_MAX_SLOTS * IMG_SLOT_SZ)
+gif_pal:            resd 256
+inf_all_lens:       resb 320
+inf_ll_lens:        resb 288
+inf_ll_codes:       resw 288
+
+iwi_ap_list:        resb (IWI_AP_MAX * IWI_AP_SZ)
+iwi_llc_buf:        resb 1600
+iwi_ccmp_buf:       resb 1632
+
+fs_gcal_buf:        resb 2048
+
+gcal_url:           resb GCAL_URL_MAX
+gcal_token:         resb GCAL_TOK_MAX
+gcal_cid:           resb GCAL_CID_MAX
+gcal_csec:          resb GCAL_CSEC_MAX
+gcal_rtok:          resb GCAL_RTOK_MAX
+gcal_cal_id:        resb GCAL_CALID_MAX
+gcal_access_tok:    resb GCAL_ATOK_MAX
+gcal_cur_url:       resb GCAL_PATH_MAX
+gcal_req_url_buf:   resb GCAL_PATH_MAX
+gcal_path_buf:      resb GCAL_PATH_MAX
+gcal_hdr_buf:       resb 512
+gcal_json_buf:      resb 1536
+gcal_cfg_line:      resb 512
+gcal_tmp_ev:        resb 256
+
+cur_patch:          resd (16 * 24)
+
+gh_relays:          resb (GH_RO_CNT * GH_RO_SZ)
+gh_dis:             resb (GH_DI_CNT * GH_DI_SZ)
+gh_hist_tc:         resd GH_HIST_MAX
+gh_hist_tf:         resd GH_HIST_MAX
+gh_hist_rh:         resd GH_HIST_MAX
+gh_hist_vpd:        resd GH_HIST_MAX
+gh_logs:            resb (GH_LOG_MAX * GH_LOG_SZ)
+gh_url_buf:         resb GH_URL_MAX
+gh_host_buf:        resb GH_HOST_MAX
+gh_path_buf:        resb GH_PATH_MAX
+gh_status_msg:      resb 224
+
+sha_w:              resd 80
+hm_inner:           resb 576
+ata_id_buf:         resb 512
+s256_w:             resd 64
+hm2_inner:          resb 256
+ssh_vs_buf:         resb 260
+scp_cmd_buf:        resb 256
+bss_end:
+
+%if ((text_end - kernel_entry) + (bss_end - bss_start) + 4) > 311296
+    %error "Kernel + BSS exceeds 304 KB (311296 B) Stage 2 ceiling!"
+%endif

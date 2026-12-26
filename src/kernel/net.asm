@@ -2962,7 +2962,6 @@ dns_last_err:       db 0
 dns_last_rcode:     db 0
 dns_last_cached:    db 0
 dns_try_cnt:        db 0
-dns_cache:          times (DNS_CACHE_MAX * DNS_CACHE_SZ) db 0
 net_lan_arp_ip:     dd 0
 net_lan_arp_mac:    times 6 db 0
 net_lan_arp_valid:  db 0
@@ -2980,8 +2979,6 @@ udp_src_p:          dw 0
 udp_dst_p:          dw 0
 udp_pay_ptr:        dd 0
 udp_pay_len:        dd 0
-dhcp_buf:           times 320 db 0
-dns_buf:            times 256 db 0
 net_tmp_ip:         dd 0
 arp_query_ip:       dd 0
 net_dst_mac:        db 0, 0, 0, 0, 0, 0
@@ -3008,7 +3005,6 @@ html_raw_len:       dd 0
 html_body_ptr:      dd HTML_BUF_ADDR
 html_body_len:      dd 0
 http_status_str:    times 44 db 0
-http_req_buf:       times 3072 db 0
 
 tcp_rx_pos:         dd 0
 tcp_rx_len:         dd 0

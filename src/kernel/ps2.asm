@@ -123,6 +123,7 @@ ps2_mouse_write:
 ; ----------------------------------------------------------------------------
 irq12_mouse:
     pushad
+    cld
     inc dword [irq_ps2_cnt]
 
     in al, PS2_STATUS
@@ -218,11 +219,14 @@ irq12_mouse:
 ; ----------------------------------------------------------------------------
 irq1_keyboard:
     pushad
+    cld
     inc dword [irq_kbd_cnt]
 
     in al, PS2_STATUS
     test al, 0x01
     jz .eoi
+    test al, 0x20                       ; AUXB=1 means mouse byte, not keyboard!
+    jnz .eoi
 
     in al, PS2_DATA
     mov [last_scancode], al
