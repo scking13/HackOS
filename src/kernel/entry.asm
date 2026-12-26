@@ -12,7 +12,14 @@ kernel_entry:
     cld
     mov esp, KERNEL_STACK
 
-    ; Zero trailing .bss section (not stored in kernel.bin on disk)
+    ; Enable x87 FPU (clear CR0.EM/TS, set CR0.MP/NE) for MP3 table generation
+    mov eax, cr0
+    and eax, 0xFFFFFFF3
+    or eax, 0x00000022
+    mov cr0, eax
+    fninit
+
+    ; Zero trailing .bss section relocated to high RAM (KERNEL_BSS_HIGH)
     xor eax, eax
     mov edi, bss_start
     mov ecx, (bss_end - bss_start + 3) / 4
@@ -42,6 +49,10 @@ kernel_entry:
     call detect_cpu
     call perf_init
     call btn_init
+    call ac97_init
+    call mp3_init
+    call audio_selftest
+    call media_init
     call img_selftest
     call term_init
     call web_init
@@ -95,6 +106,7 @@ kernel_entry:
 
 main_loop:
     call wacom_poll
+    call ac97_poll
     cmp byte [ssh_tcp_open], 1
     jne .net_idle
     call ssh_poll
@@ -183,6 +195,10 @@ main_loop:
 %include "src/kernel/tls.asm"
 %include "src/kernel/rtc.asm"
 %include "src/kernel/sound.asm"
+%include "src/kernel/ac97.asm"
+%include "src/kernel/mp3.asm"
+%include "src/kernel/audio_dec.asm"
+%include "src/kernel/app_media.asm"
 %include "src/kernel/pci.asm"
 %include "src/kernel/wifi.asm"
 %include "src/kernel/iwi2915.asm"
@@ -219,9 +235,8 @@ text_end:
 ; Trailing Zero-Initialized BSS (not stored in kernel.bin on disk!)
 ; Zeroed once at the top of kernel_entry before KERNEL_CLEAN_COPY snapshot.
 ; ============================================================================
-section .bss nobits align=4
+[absolute KERNEL_BSS_HIGH]
 bss_start:
-    alignb 8
 idt_table:          resq 256
 
 gem_hdr_buf:        resb 256
@@ -283,6 +298,9 @@ ssh_vs_buf:         resb 260
 scp_cmd_buf:        resb 256
 bss_end:
 
-%if ((text_end - kernel_entry) + (bss_end - bss_start) + 4) > 311296
-    %error "Kernel + BSS exceeds 304 KB (311296 B) Stage 2 ceiling!"
+%if (text_end - kernel_entry) > 311296
+    %error "Kernel code+data exceeds 304 KB (311296 B) Stage 2 ceiling!"
+%endif
+%if (bss_end - bss_start) > 65536
+    %error "High-RAM .bss exceeds 64 KB KERNEL_BSS_HIGH arena!"
 %endif

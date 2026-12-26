@@ -1,4 +1,4 @@
-# Booting & Installing HackOS 95 (v0.12.0 — Performance Monitor, Scroll Wheel & Clipboard, X41T Button Configurator) on an IBM ThinkPad X41 Tablet
+# Booting & Installing HackOS 95 (v0.13.0 — AC'97 Audio, MP3/MOD/QOA/ADPCM/WAV, Media Player 95) on an IBM ThinkPad X41 Tablet
 
 HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% standalone on the **IBM ThinkPad X41 Tablet**:
 - Dual-theme **Cyber 3.11 / Classic 3.11** desktop (9 apps + featured Gemini AI bar in Program Manager)
@@ -14,7 +14,19 @@ HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% stan
 
 ---
 
-## 1. What's New in v0.12.0
+## 1. What's New in v0.13.0 (Phase 1 Audio)
+
+- **Relocated High-RAM `.bss` (`0x01320000`) & x87 FPU Enable (`src/kernel/entry.asm`):** Moved kernel `.bss` to `[absolute KERNEL_BSS_HIGH]` and enabled the x87 FPU, keeping `kernel.bin` at **`286,178 / 311,296` B** (`25,118` B free on disk; `mbr.asm` untouched!).
+- **Intel ICH6 / QEMU AC'97 Audio Driver (`src/kernel/ac97.asm`):** Supports ThinkPad X41 (`8086:266E`) & QEMU (`8086:2415`), unmutes Master/Aux(Headphone)/Mono/PCM Out, probes VRA sample rates, drives a 32-entry BDL DMA ring at `0x01400000` with zero-buzz stop.
+- **5 Native Pure-Assembly Audio Decoders (`src/kernel/mp3.asm`, `src/kernel/audio_dec.asm`):**
+  1. **WAV PCM** (8/16-bit mono/stereo)
+  2. **IMA-ADPCM** (`fmt=0x0011` 4:1 compression)
+  3. **QOA** (`"qoaf"` Quite OK Audio, 4-tap LMS predictor)
+  4. **ProTracker MOD** (`"M.K."` / `"4CHN"` / `"FLT4"`, 4-channel Paula stereo mixer)
+  5. **MP3 (MPEG-1 Layer III)** (ID3v2 skip, frame sync, bit reservoir, Huffman decoding, requantization, MS stereo, 36-pt IMDCT + overlap-add, 32-band polyphase synthesis filterbank)
+- **HackOS Media Player 95 (`src/kernel/app_media.asm`):** Launch from Desktop **`Media 95`**, **`Start → Media Player 95`**, or **`Run...` → `media`/`mp3`/`play`**. Features dual-mode spectrum/oscilloscope visualizer (`v`), transport & volume controls, 5 instant codec demos (`1`–`5`), HTTP/HTTPS stream URL player (`Ctrl+C/X/V` + right-click edit menu), HackFS playlist (`fs_read_large` up to 1 MB), and boot self-test badges (`ST: WAV ADP QOA MOD MP3`).
+
+## 2. Previous Milestone: v0.12.0
 
 - **v0.12.0 — Performance Monitor, Robust Mouse & Keyboard, X41T Hardware Button Tester (`kernel.bin` = 264,055 / 311,296 B, `stage2.bin` = 1,331 / 8,192 B, `mbr.asm` untouched):**
   - **Performance Monitor (`src/kernel/app_perf.asm`, `Ctrl+Shift+Esc` / `Start → Perf Monitor` / Desktop icon / `Run → perf|top|taskmgr`):**

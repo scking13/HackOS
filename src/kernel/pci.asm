@@ -101,6 +101,19 @@ pci_enable_mem_bm:
     pop eax
     ret
 
+; Enable I/O Space (bit 0), Memory Space (bit 1), and Bus Master (bit 2)
+; Input: BL=bus, BH=slot, CL=func
+pci_enable_io_mem_bm:
+    push eax
+    push ecx
+    mov ch, 0x04
+    call pci_read_dword
+    or eax, 0x00000007
+    call pci_write_dword
+    pop ecx
+    pop eax
+    ret
+
 ; ----------------------------------------------------------------------------
 ; pci_scan: enumerates buses 0..7, slots 0..31, functions 0..7
 ; ----------------------------------------------------------------------------
@@ -235,6 +248,8 @@ pci_device_name:
     cmp bx, 0x265C
     je .n_ich6_ehci
     cmp bx, 0x266E
+    je .n_ac97
+    cmp bx, 0x2415
     je .n_ac97
     cmp bx, 0x100E
     je .n_e1000

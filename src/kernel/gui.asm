@@ -2,7 +2,7 @@
 ; HackOS 95 - Cyber 95 / Classic 95 / Neon Synth Window Manager (v0.11)
 ; ============================================================================
 
-WIN_COUNT       equ 11
+WIN_COUNT       equ 12
 WIN_PROGMGR     equ 0
 WIN_CALENDAR    equ 1
 WIN_DIAG        equ 2
@@ -14,6 +14,7 @@ WIN_FILES       equ 7
 WIN_GEMINI      equ 8
 WIN_GREENHOUSE  equ 9
 WIN_PERFMON     equ 10
+WIN_MEDIA       equ 11
 
 WIN_STRUCT_SZ   equ 32
 WF_X            equ 0
@@ -303,6 +304,8 @@ gui_handle_key:
     je .to_gh
     cmp dl, WIN_PERFMON
     je .to_perf
+    cmp dl, WIN_MEDIA
+    je .to_media
     jmp .done
 
 .chk_desk_enter:
@@ -337,6 +340,9 @@ gui_handle_key:
     jmp .done
 .to_perf:
     call perf_handle_key
+    jmp .done
+.to_media:
+    call media_handle_key
     jmp .done
 
 .to_note:
@@ -701,6 +707,8 @@ gui_handle_mouse:
     je .click_gh
     cmp dl, WIN_PERFMON
     je .click_perf
+    cmp dl, WIN_MEDIA
+    je .click_media
     cmp dl, WIN_NOTEPAD
     je .click_note
     jmp .done
@@ -822,6 +830,8 @@ gui_handle_mouse:
 .click_gh:     call gh_handle_click
                jmp .done
 .click_perf:   call perf_handle_click
+               jmp .done
+.click_media:  call media_handle_click
                jmp .done
 
 .click_note:
@@ -1015,6 +1025,8 @@ gui_handle_rclick:
     cmp dl, WIN_GREENHOUSE
     je .rc_open_edit
     cmp dl, WIN_FILES
+    je .rc_open_edit
+    cmp dl, WIN_MEDIA
     je .rc_open_edit
     cmp dl, WIN_CALENDAR
     jne .rc_done
@@ -1304,8 +1316,13 @@ draw_window:
     jmp .tb_ico_go
 .tb_ico_pf:
     cmp ecx, WIN_PERFMON
-    jne .tb_ico_go
+    jne .tb_ico_md
     mov ecx, 16
+    jmp .tb_ico_go
+.tb_ico_md:
+    cmp ecx, WIN_MEDIA
+    jne .tb_ico_go
+    mov ecx, 17
 .tb_ico_go:
     call draw_mini_icon
     pop ecx
@@ -1553,6 +1570,8 @@ draw_window:
     je draw_client_greenhouse
     cmp edi, WIN_PERFMON
     je draw_client_perf
+    cmp edi, WIN_MEDIA
+    je draw_client_media
     popad
     ret
 
@@ -1617,6 +1636,8 @@ gui_handle_wheel:
     je .w_gem
     cmp dl, WIN_PERFMON
     je .w_perf
+    cmp dl, WIN_MEDIA
+    je .w_media
     cmp dl, WIN_DIAG
     je .w_diag
     jmp .done
@@ -1677,6 +1698,9 @@ gui_handle_wheel:
 
 .w_perf:
     call perf_handle_wheel
+    jmp .done
+.w_media:
+    call media_handle_wheel
     jmp .done
 
 .w_diag:
@@ -2047,7 +2071,7 @@ cli_w:            dd 0
 cli_h:            dd 0
 
 ; Frontmost window is WIN_DIAG on fresh boot (Calendar staggered behind left)
-z_order:          db WIN_PERFMON, WIN_GREENHOUSE, WIN_PROGMGR, WIN_GEMINI, WIN_FILES, WIN_WEB, WIN_TERM, WIN_PAINT, WIN_NOTEPAD, WIN_CALENDAR, WIN_DIAG
+z_order:          db WIN_MEDIA, WIN_PERFMON, WIN_GREENHOUSE, WIN_PROGMGR, WIN_GEMINI, WIN_FILES, WIN_WEB, WIN_TERM, WIN_PAINT, WIN_NOTEPAD, WIN_CALENDAR, WIN_DIAG
 
 win_table:
     ; 0: App Hub (closed by default; Desktop Icons + Start Menu replace it)
@@ -2094,6 +2118,10 @@ win_table:
     dd 130, 52, 560, 444
     db 0, 0, 0, 0
     dd str_title_perf, 0, 0
+    ; 11: Media Player 95
+    dd 160, 48, 560, 430
+    db 0, 0, 0, 0
+    dd str_title_media, 0, 0
 
 win_min_dims:
     dd 404, 232     ; WIN_PROGMGR
@@ -2107,6 +2135,7 @@ win_min_dims:
     dd 580, 300     ; WIN_GEMINI
     dd 804, 668     ; WIN_GREENHOUSE
     dd 520, 380     ; WIN_PERFMON
+    dd 540, 380     ; WIN_MEDIA
 
 win_saved_rects:
     times (WIN_COUNT * 4) dd 0
@@ -2121,6 +2150,7 @@ str_title_files:  db "File Manager", 0
 str_title_gemini: db "GEMINI // NEURAL LINK", 0
 str_title_gh:     db "Greenhouse Smart Hub", 0
 str_title_perf:   db "Performance Monitor", 0
+str_title_media:  db "Media Player 95", 0
 
 str_mb_file:      db "File", 0
 str_mb_view:      db "View", 0

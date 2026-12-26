@@ -68,6 +68,11 @@
 ;   0x01200000 - 0x012A0FFF  (644 KB) Navigator 95 high-RAM arena (WEB_RAM_BASE in app_web.asm)
 ;   0x01300000 - 0x0130FFFF  (64 KB)  Performance Monitor CPU/RAM/IRQ histories
 ;   0x01310000 - 0x0131FFFF  (64 KB)  Hardware Button bindings & raw event ring
+;   0x01320000 - 0x0132FFFF  (64 KB)  Relocated kernel .bss (KERNEL_BSS_HIGH)
+;   0x01400000 - 0x0143FFFF  (256 KB) AC'97 BDL + 32x4KB PCM DMA ring buffers
+;   0x01440000 - 0x0153FFFF  (1 MB)   Media file/stream buffer (MEDIA_FILE_BUF)
+;   0x01540000 - 0x0173FFFF  (2 MB)   Decoded 16-bit stereo PCM staging buffer
+;   0x01740000 - 0x0177FFFF  (256 KB) MP3 math tables, bit reservoir & filterbank
 ; ============================================================================
 
 FONT_ADDR       equ 0x00005000
@@ -138,6 +143,13 @@ PAINT_FILL_STACK   equ 0x01080000
 PAINT_BMP_BUF      equ 0x01090000
 PERF_RAM_BASE      equ 0x01300000
 BTN_RAM_BASE       equ 0x01310000
+KERNEL_BSS_HIGH    equ 0x01320000
+AC97_DMA_BASE      equ 0x01400000
+MEDIA_FILE_BUF     equ 0x01440000
+MEDIA_FILE_MAX     equ 1048576
+MEDIA_PCM_BUF      equ 0x01540000
+MEDIA_PCM_MAX      equ 2097152
+MP3_WORK_BASE      equ 0x01740000
 
 ; BootInfo field offsets (all dwords, 32-bit)
 BI_FB_ADDR      equ 0x00    ; physical linear framebuffer pointer

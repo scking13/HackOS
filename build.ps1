@@ -177,7 +177,7 @@ if ($Run) {
     Write-Host "Launching QEMU ($VgaMode) with Intel e1000 & PC Speaker..." -ForegroundColor Cyan
     & $Qemu -drive "format=raw,file=$ImagePath" -m 256 -vga $VgaMode `
         -netdev user,id=net0 -device e1000,netdev=net0 `
-        -audiodev dsound,id=snd0 -machine pcspk-audiodev=snd0
+        -audiodev dsound,id=snd0 -device AC97,audiodev=snd0 -machine pcspk-audiodev=snd0
 }
 
 if ($Verify) {

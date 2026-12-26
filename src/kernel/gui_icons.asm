@@ -44,6 +44,8 @@ draw_desktop_icon_art:
     je .d_greenhouse
     cmp ecx, 10
     je .d_perf
+    cmp ecx, 11
+    je .d_media
     popad
     ret
 
@@ -691,6 +693,50 @@ draw_desktop_icon_art:
     popad
     ret
 
+; --- 11: Media Player 95 (neon speaker + play triangle) ---
+.d_media:
+    mov [ico_x], eax
+    mov [ico_y], ebx
+    add eax, 2
+    add ebx, 3
+    mov ecx, 28
+    mov edx, 26
+    mov esi, 0x001B1632
+    call gfx_fill_rect
+    mov edi, 0
+    call gfx_bevel_95
+    add eax, 3
+    add ebx, 3
+    mov ecx, 22
+    mov edx, 20
+    mov esi, 0x00090616
+    call gfx_fill_rect
+    mov esi, 0x00FF2090
+    call gfx_rect_outline
+    ; Glowing cyan play triangle
+    mov eax, [ico_x]
+    add eax, 12
+    mov ebx, [ico_y]
+    add ebx, 10
+    mov ecx, 2
+    mov edx, 12
+    mov esi, 0x0000F0FF
+    call gfx_fill_rect
+    add eax, 2
+    add ebx, 2
+    mov edx, 8
+    call gfx_fill_rect
+    add eax, 2
+    add ebx, 2
+    mov edx, 4
+    call gfx_fill_rect
+    add eax, 2
+    add ebx, 1
+    mov edx, 2
+    call gfx_fill_rect
+    popad
+    ret
+
 ; ----------------------------------------------------------------------------
 ; draw_mini_icon: EAX=x, EBX=y, ECX=icon_id (0..15) -> 14x14 crisp icon
 ;   0=AppHub, 1=Cal, 2=Diag, 3=Note, 4=Paint, 5=Term, 6=Web, 7=Files, 8=Gemini
@@ -739,6 +785,8 @@ draw_mini_icon:
     je .m_greenhouse
     cmp ecx, 16
     je .m_perf
+    cmp ecx, 17
+    je .m_media
     popad
     ret
 
@@ -1172,6 +1220,35 @@ draw_mini_icon:
     add ebx, 2
     mov edx, 6
     mov esi, 0x00FF2090
+    call gfx_fill_rect
+    popad
+    ret
+
+; --- 17: Media Player 95 (14x14 mini play badge) ---
+.m_media:
+    add eax, 1
+    add ebx, 1
+    mov ecx, 12
+    mov edx, 12
+    mov esi, 0x00160A24
+    call gfx_fill_rect
+    mov esi, 0x00FF2090
+    call gfx_rect_outline
+    mov eax, [ico_x]
+    add eax, 5
+    mov ebx, [ico_y]
+    add ebx, 4
+    mov ecx, 2
+    mov edx, 6
+    mov esi, 0x0000F0FF
+    call gfx_fill_rect
+    add eax, 2
+    add ebx, 1
+    mov edx, 4
+    call gfx_fill_rect
+    add eax, 2
+    add ebx, 1
+    mov edx, 2
     call gfx_fill_rect
     popad
     ret

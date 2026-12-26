@@ -1,0 +1,1391 @@
+; ============================================================================
+; HackOS 95 - Unified Pure-Assembly Audio Decoders (v0.13)
+; ============================================================================
+; Supports 5 audio formats (auto-detected by magic/header):
+;   1. WAV PCM (8-bit unsigned / 16-bit signed, mono/stereo)
+;   2. WAV IMA-ADPCM (fmt=0x0011, 4:1 compression)
+;   3. QOA ("qoaf", Quite OK Audio, 4-tap LMS predictor)
+;   4. ProTracker MOD ("M.K." / "4CHN" / "FLT4", 4-channel chiptune tracker)
+;   5. MP3 (MPEG-1 Layer III, via src/kernel/mp3.asm)
+;
+; Output buffer: MEDIA_PCM_BUF (0x01540000, up to 2 MB of 16-bit stereo PCM)
+; ============================================================================
+
+CODEC_NONE      equ 0
+CODEC_WAV       equ 1
+CODEC_ADPCM     equ 2
+CODEC_QOA       equ 3
+CODEC_MOD       equ 4
+CODEC_MP3       equ 5
+
+; ----------------------------------------------------------------------------
+; audio_open_mem: auto-detects & decodes ESI (length ECX) -> MEDIA_PCM_BUF
+;   Output: CF=1 on success, audio_total_frames / audio_codec / audio_src_rate
+; ----------------------------------------------------------------------------
+audio_open_mem:
+    pushad
+    mov [aud_in_ptr], esi
+    mov [aud_in_len], ecx
+    mov dword [audio_codec], CODEC_NONE
+    mov dword [audio_src_rate], 48000
+    mov dword [audio_src_ch], 2
+    mov dword [audio_total_frames], 0
+    mov dword [audio_play_frame], 0
+    mov byte [audio_loop], 0
+
+    cmp ecx, 16
+    jb .fail
+
+    ; 1. "RIFF" ... "WAVE"
+    cmp dword [esi + 0], "RIFF"
+    jne .chk_qoa
+    cmp dword [esi + 8], "WAVE"
+    jne .chk_qoa
+    call wav_decode_mem
+    jnc .fail
+    jmp .ok
+
+.chk_qoa:
+    ; 2. "qoaf"
+    cmp dword [esi + 0], "qoaf"
+    jne .chk_mod
+    call qoa_decode_mem
+    jnc .fail
+    jmp .ok
+
+.chk_mod:
+    ; 3. ProTracker MOD signature at offset 1080
+    cmp ecx, 1084
+    jb .chk_mp3
+    mov eax, [esi + 1080]
+    cmp eax, "M.K."
+    je .is_mod
+    cmp eax, "4CHN"
+    je .is_mod
+    cmp eax, "FLT4"
+    je .is_mod
+    jmp .chk_mp3
+.is_mod:
+    call mod_decode_mem
+    jnc .fail
+    jmp .ok
+
+.chk_mp3:
+    ; 4. MP3 ("ID3" or 0xFF 0xE0+)
+    call mp3_open
+    jnc .fail
+    mov dword [audio_codec], CODEC_MP3
+    mov eax, [mp3_rate]
+    mov [audio_src_rate], eax
+    mov eax, [mp3_channels]
+    mov [audio_src_ch], eax
+
+    ; Decode MP3 frames into MEDIA_PCM_BUF (up to MEDIA_PCM_MAX bytes = 524,288 frames)
+    mov edi, MEDIA_PCM_BUF
+    xor ebp, ebp                        ; total decoded frames
+.mp3_fl:
+    cmp ebp, (MEDIA_PCM_MAX / 4) - 1152
+    jae .mp3_done
+    call mp3_decode_frame
+    jnc .mp3_done
+    push esi
+    push ecx
+    mov esi, MP3_PCM_OUT
+    mov ecx, 1152                       ; stereo frames = 1152 dwords
+    rep movsd
+    pop ecx
+    pop esi
+    add ebp, 1152
+    jmp .mp3_fl
+.mp3_done:
+    test ebp, ebp
+    jz .fail
+    mov [audio_total_frames], ebp
+
+.ok:
+    ; Update AC'97 hardware rate if supported
+    mov eax, [audio_src_rate]
+    call ac97_set_rate
+    popad
+    stc
+    ret
+.fail:
+    popad
+    clc
+    ret
+
+; ----------------------------------------------------------------------------
+; media_fill_dma_buf: called by ac97.asm to fill EDI with ECX stereo frames
+;   Output: CF=1 if filled, CF=0 at EOF
+; ----------------------------------------------------------------------------
+media_fill_dma_buf:
+    pushad
+    mov eax, [audio_total_frames]
+    test eax, eax
+    jz .eof
+
+    mov ebx, [audio_play_frame]
+    cmp ebx, eax
+    jb .copy
+    cmp byte [audio_loop], 1
+    jne .eof
+    xor ebx, ebx
+    mov [audio_play_frame], ebx
+
+.copy:
+    ; Zero destination first (handles short tail cleanly)
+    push edi
+    push ecx
+    xor eax, eax
+    rep stosd
+    pop ecx
+    pop edi
+
+    ; frames_to_copy = min(ECX, total_frames - play_frame)
+    mov edx, [audio_total_frames]
+    sub edx, ebx
+    cmp edx, ecx
+    jbe .cnt_ok
+    mov edx, ecx
+.cnt_ok:
+    lea esi, [MEDIA_PCM_BUF + ebx*4]
+    push edi
+    push edx
+    mov ecx, edx
+    rep movsd
+    pop edx
+    pop edi
+
+    add [audio_play_frame], edx
+
+    ; Snapshot 128 mono samples (stride 8) for live oscilloscope / EQ bars
+    mov esi, edi
+    mov edi, media_vis_pcm
+    mov ecx, 128
+.vis_l:
+    movsx eax, word [esi + 0]
+    movsx ebx, word [esi + 2]
+    add eax, ebx
+    sar eax, 1
+    mov [edi], ax
+    add edi, 2
+    add esi, 32                         ; stride 8 stereo frames (32 bytes)
+    dec ecx
+    jnz .vis_l
+
+    popad
+    stc
+    ret
+.eof:
+    popad
+    clc
+    ret
+
+; ----------------------------------------------------------------------------
+; 1 & 2. WAV Decoder (PCM 8/16-bit + IMA-ADPCM fmt=0x0011)
+; ----------------------------------------------------------------------------
+wav_decode_mem:
+    pushad
+    mov esi, [aud_in_ptr]
+    mov edx, esi
+    add edx, [aud_in_len]               ; end ptr
+    add esi, 12                         ; skip "RIFF" size "WAVE"
+
+    mov word [wav_fmt], 0
+    mov word [wav_ch], 0
+    mov dword [wav_rate], 48000
+    mov word [wav_bits], 16
+    mov word [wav_align], 4
+    mov dword [wav_data_ptr], 0
+    mov dword [wav_data_len], 0
+
+.chunks:
+    lea eax, [esi + 8]
+    cmp eax, edx
+    ja .ch_done
+    mov ebx, [esi + 0]                  ; chunk id
+    mov ecx, [esi + 4]                  ; chunk size
+    add esi, 8
+    cmp ebx, "fmt "
+    jne .chk_data
+    cmp ecx, 16
+    jb .skip
+    mov ax, [esi + 0]
+    mov [wav_fmt], ax
+    mov ax, [esi + 2]
+    mov [wav_ch], ax
+    mov eax, [esi + 4]
+    mov [wav_rate], eax
+    mov ax, [esi + 12]
+    mov [wav_align], ax
+    mov ax, [esi + 14]
+    mov [wav_bits], ax
+    jmp .skip
+.chk_data:
+    cmp ebx, "data"
+    jne .skip
+    mov [wav_data_ptr], esi
+    mov [wav_data_len], ecx
+    jmp .ch_done
+.skip:
+    add esi, ecx
+    test ecx, 1
+    jz .chunks
+    inc esi
+    jmp .chunks
+
+.ch_done:
+    mov esi, [wav_data_ptr]
+    test esi, esi
+    jz .fail
+    mov eax, [wav_rate]
+    mov [audio_src_rate], eax
+    movzx eax, word [wav_ch]
+    mov [audio_src_ch], eax
+
+    cmp word [wav_fmt], 1
+    je .dec_pcm
+    cmp word [wav_fmt], 0x11
+    je .dec_adpcm
+    jmp .fail
+
+.dec_pcm:
+    mov dword [audio_codec], CODEC_WAV
+    mov edi, MEDIA_PCM_BUF
+    mov ecx, [wav_data_len]
+    xor ebp, ebp                        ; frames written
+    cmp word [wav_bits], 16
+    jne .pcm8
+    cmp word [wav_ch], 2
+    jne .pcm16_m
+    ; 16-bit stereo direct copy
+    shr ecx, 2
+    cmp ecx, MEDIA_PCM_MAX / 4
+    jbe .p16s_ok
+    mov ecx, MEDIA_PCM_MAX / 4
+.p16s_ok:
+    mov ebp, ecx
+    rep movsd
+    jmp .wav_ok
+.pcm16_m:
+    shr ecx, 1
+    cmp ecx, MEDIA_PCM_MAX / 4
+    jbe .p16m_l
+    mov ecx, MEDIA_PCM_MAX / 4
+.p16m_l:
+    test ecx, ecx
+    jz .wav_ok
+    lodsw
+    mov [edi + 0], ax
+    mov [edi + 2], ax
+    add edi, 4
+    inc ebp
+    dec ecx
+    jmp .p16m_l
+.pcm8:
+    cmp word [wav_ch], 2
+    jne .p8_m
+    shr ecx, 1
+.p8_s:
+    test ecx, ecx
+    jz .wav_ok
+    cmp ebp, MEDIA_PCM_MAX / 4
+    jae .wav_ok
+    movzx eax, byte [esi + 0]
+    sub eax, 128
+    shl eax, 8
+    mov [edi + 0], ax
+    movzx eax, byte [esi + 1]
+    sub eax, 128
+    shl eax, 8
+    mov [edi + 2], ax
+    add esi, 2
+    add edi, 4
+    inc ebp
+    dec ecx
+    jmp .p8_s
+.p8_m:
+    test ecx, ecx
+    jz .wav_ok
+    cmp ebp, MEDIA_PCM_MAX / 4
+    jae .wav_ok
+    lodsb
+    movzx eax, al
+    sub eax, 128
+    shl eax, 8
+    mov [edi + 0], ax
+    mov [edi + 2], ax
+    add edi, 4
+    inc ebp
+    dec ecx
+    jmp .p8_m
+
+.dec_adpcm:
+    mov dword [audio_codec], CODEC_ADPCM
+    mov edi, MEDIA_PCM_BUF
+    mov ecx, [wav_data_len]
+    mov dword [adp_pred], 0
+    mov dword [adp_idx], 0
+    xor ebp, ebp
+    ; Decode mono/stereo IMA-ADPCM nibble stream (4-byte block header if block_align >= 4)
+    movzx edx, word [wav_align]
+    cmp edx, 4
+    jb .adp_nib
+.adp_blk:
+    cmp ecx, 4
+    jb .wav_ok
+    cmp ebp, (MEDIA_PCM_MAX / 4) - 64
+    jae .wav_ok
+    movsx eax, word [esi + 0]           ; initial predictor
+    mov [adp_pred], eax
+    movzx eax, byte [esi + 2]           ; initial step index
+    cmp eax, 88
+    jbe .ai_ok
+    mov eax, 88
+.ai_ok:
+    mov [adp_idx], eax
+    add esi, 4
+    sub ecx, 4
+    mov eax, [adp_pred]
+    mov [edi + 0], ax
+    mov [edi + 2], ax
+    add edi, 4
+    inc ebp
+    mov ebx, edx
+    sub ebx, 4                          ; data bytes in block
+.adp_bn:
+    test ebx, ebx
+    jz .adp_blk
+    test ecx, ecx
+    jz .wav_ok
+    cmp ebp, (MEDIA_PCM_MAX / 4) - 2
+    jae .wav_ok
+    mov al, [esi]
+    inc esi
+    dec ecx
+    dec ebx
+    push eax
+    and al, 0x0F
+    call adpcm_decode_nibble
+    mov [edi + 0], ax
+    mov [edi + 2], ax
+    add edi, 4
+    inc ebp
+    pop eax
+    shr al, 4
+    and al, 0x0F
+    call adpcm_decode_nibble
+    mov [edi + 0], ax
+    mov [edi + 2], ax
+    add edi, 4
+    inc ebp
+    jmp .adp_bn
+
+.adp_nib:
+    test ecx, ecx
+    jz .wav_ok
+    mov al, [esi]
+    inc esi
+    dec ecx
+    push eax
+    and al, 0x0F
+    call adpcm_decode_nibble
+    mov [edi + 0], ax
+    mov [edi + 2], ax
+    add edi, 4
+    inc ebp
+    pop eax
+    shr al, 4
+    call adpcm_decode_nibble
+    mov [edi + 0], ax
+    mov [edi + 2], ax
+    add edi, 4
+    inc ebp
+    jmp .adp_nib
+
+.wav_ok:
+    test ebp, ebp
+    jz .fail
+    mov [audio_total_frames], ebp
+    popad
+    stc
+    ret
+.fail:
+    popad
+    clc
+    ret
+
+; IMA-ADPCM nibble decoder: AL = 4-bit nibble -> AX = signed 16-bit PCM sample
+adpcm_decode_nibble:
+    push ebx
+    push ecx
+    push edx
+    movzx eax, al
+    mov ecx, [adp_idx]
+    movzx ebx, word [ima_step_tab + ecx*2]
+    mov edx, ebx
+    shr edx, 3
+    test eax, 4
+    jz .b1
+    add edx, ebx
+.b1:
+    test eax, 2
+    jz .b2
+    push ebx
+    shr ebx, 1
+    add edx, ebx
+    pop ebx
+.b2:
+    test eax, 1
+    jz .sgn
+    push ebx
+    shr ebx, 2
+    add edx, ebx
+    pop ebx
+.sgn:
+    mov ebx, [adp_pred]
+    test eax, 8
+    jz .addp
+    sub ebx, edx
+    jmp .clamp
+.addp:
+    add ebx, edx
+.clamp:
+    cmp ebx, 32767
+    jle .clo
+    mov ebx, 32767
+.clo:
+    cmp ebx, -32768
+    jge .pok
+    mov ebx, -32768
+.pok:
+    mov [adp_pred], ebx
+    movsx edx, byte [ima_idx_tab + eax]
+    add ecx, edx
+    cmp ecx, 0
+    jge .ihi
+    xor ecx, ecx
+.ihi:
+    cmp ecx, 88
+    jle .iok
+    mov ecx, 88
+.iok:
+    mov [adp_idx], ecx
+    mov eax, ebx
+    pop edx
+    pop ecx
+    pop ebx
+    ret
+
+; ----------------------------------------------------------------------------
+; 3. QOA Decoder ("qoaf", Quite OK Audio — 4-tap LMS predictor)
+; ----------------------------------------------------------------------------
+qoa_decode_mem:
+    pushad
+    mov dword [audio_codec], CODEC_QOA
+    mov esi, [aud_in_ptr]
+    cmp dword [aud_in_len], 16
+    jb .fail
+    call qoa_decode_exact
+    jnc .fail
+    mov [audio_total_frames], eax
+    popad
+    stc
+    ret
+.fail:
+    popad
+    clc
+    ret
+
+; Exact QOA 64-bit big-endian slice decoder: ESI = file ptr -> CF=1, EAX = frames
+qoa_decode_exact:
+    pushad
+    mov edx, esi
+    add edx, [aud_in_len]
+    mov [qoa_end], edx
+    add esi, 8                          ; skip "qoaf" + total_samples
+    mov edi, MEDIA_PCM_BUF
+    xor ebp, ebp                        ; total frames written
+.qf:
+    lea eax, [esi + 8]
+    cmp eax, [qoa_end]
+    ja .qd_ok
+    movzx eax, byte [esi + 0]
+    cmp eax, 1
+    jb .qd_ok
+    cmp eax, 2
+    ja .qd_ok
+    mov [qoa_ch], eax
+    movzx eax, byte [esi + 1]
+    shl eax, 16
+    movzx ebx, byte [esi + 2]
+    shl ebx, 8
+    or eax, ebx
+    movzx ebx, byte [esi + 3]
+    or eax, ebx
+    mov [audio_src_rate], eax
+    movzx eax, byte [esi + 4]
+    shl eax, 8
+    movzx ebx, byte [esi + 5]
+    or eax, ebx
+    mov [qoa_fsamp], eax
+    add esi, 8
+
+    ; Load LMS history & weights (int16 BE)
+    xor ecx, ecx
+.ql_c:
+    cmp ecx, [qoa_ch]
+    jae .qs
+    xor ebx, ebx
+.ql_h:
+    cmp ebx, 4
+    jae .ql_w
+    mov al, [esi + 1]
+    mov ah, [esi + 0]
+    cwde
+    push eax
+    mov eax, ecx
+    shl eax, 4
+    lea eax, [eax + ebx*4]
+    pop edx
+    mov [qoa_hist + eax], edx
+    add esi, 2
+    inc ebx
+    jmp .ql_h
+.ql_w:
+    xor ebx, ebx
+.ql_wl:
+    cmp ebx, 4
+    jae .ql_cn
+    mov al, [esi + 1]
+    mov ah, [esi + 0]
+    cwde
+    push eax
+    mov eax, ecx
+    shl eax, 4
+    lea eax, [eax + ebx*4]
+    pop edx
+    mov [qoa_wt + eax], edx
+    add esi, 2
+    inc ebx
+    jmp .ql_wl
+.ql_cn:
+    inc ecx
+    jmp .ql_c
+
+.qs:
+    xor eax, eax                        ; sample idx in frame
+.qs_l:
+    cmp eax, [qoa_fsamp]
+    jae .qf
+    cmp ebp, (MEDIA_PCM_MAX / 4) - 20
+    jae .qd_ok
+    mov [qoa_spos], eax
+
+    ; Number of valid samples in this slice (<=20)
+    mov eax, [qoa_fsamp]
+    sub eax, [qoa_spos]
+    cmp eax, 20
+    jbe .qs_cnt
+    mov eax, 20
+.qs_cnt:
+    mov [qoa_scnt], eax
+
+    xor ecx, ecx                        ; channel 0..qoa_ch-1
+.qs_ch:
+    cmp ecx, [qoa_ch]
+    jae .qs_adv
+    lea ebx, [esi + 8]
+    cmp ebx, [qoa_end]
+    ja .qd_ok
+    mov eax, [esi + 0]
+    bswap eax
+    mov [qoa_hi], eax
+    mov eax, [esi + 4]
+    bswap eax
+    mov [qoa_lo], eax
+    add esi, 8
+
+    ; sf_quant = top 4 bits of [qoa_hi]
+    mov eax, [qoa_hi]
+    shr eax, 28
+    mov [qoa_sfq], eax
+    ; Shift left 4 bits to align first 3-bit residual at bits 31:29 of qoa_hi
+    mov eax, [qoa_hi]
+    mov ebx, [qoa_lo]
+    shld eax, ebx, 4
+    shl ebx, 4
+    mov [qoa_hi], eax
+    mov [qoa_lo], ebx
+
+    xor ebx, ebx                        ; sample 0..qoa_scnt-1
+.qs_smp:
+    cmp ebx, [qoa_scnt]
+    jae .qs_ch_n
+    push ebx
+    push ecx
+
+    ; Predict: pred = sum_{i=0..3} (hist[i] * wt[i]) >> 13
+    mov eax, ecx
+    shl eax, 4
+    lea ebx, [qoa_hist + eax]
+    lea edx, [qoa_wt + eax]
+    mov eax, [ebx + 0]
+    imul eax, [edx + 0]
+    push eax
+    mov eax, [ebx + 4]
+    imul eax, [edx + 4]
+    add [esp], eax
+    mov eax, [ebx + 8]
+    imul eax, [edx + 8]
+    add [esp], eax
+    mov eax, [ebx + 12]
+    imul eax, [edx + 12]
+    add eax, [esp]
+    add esp, 4
+    sar eax, 13
+    push eax                            ; save predicted
+
+    ; Extract 3-bit qr from bits 31:29 of qoa_hi
+    mov ecx, [qoa_hi]
+    shr ecx, 29                         ; qr = 0..7
+    mov eax, [qoa_hi]
+    mov ebx, [qoa_lo]
+    shld eax, ebx, 3
+    shl ebx, 3
+    mov [qoa_hi], eax
+    mov [qoa_lo], ebx
+
+    ; Dequantized residual = qoa_dequant_tab[sf_quant*8 + qr]
+    mov eax, [qoa_sfq]
+    shl eax, 3
+    add eax, ecx
+    movsx ebx, word [qoa_dequant_tab + eax*2]
+    pop eax                             ; predicted
+    add eax, ebx                        ; reconstructed sample
+    cmp eax, 32767
+    jle .qc_lo
+    mov eax, 32767
+.qc_lo:
+    cmp eax, -32768
+    jge .qc_ok
+    mov eax, -32768
+.qc_ok:
+    ; Update LMS weights & history (delta = dequant >> 4)
+    mov ecx, [esp + 0]                  ; channel
+    push eax
+    push ebx
+    mov edx, ecx
+    shl edx, 4
+    lea eax, [qoa_wt + edx]             ; weights ptr
+    lea ecx, [qoa_hist + edx]           ; history ptr
+    sar ebx, 4                          ; delta
+    ; Unrolled 4-tap LMS weight update
+    push ebp
+    mov ebp, 0
+.qu_w:
+    cmp ebp, 4
+    jae .qu_h
+    cmp dword [ecx + ebp*4], 0
+    jl .qu_neg
+    add [eax + ebp*4], ebx
+    jmp .qu_nx
+.qu_neg:
+    sub [eax + ebp*4], ebx
+.qu_nx:
+    inc ebp
+    jmp .qu_w
+.qu_h:
+    mov edx, [ecx + 4]
+    mov [ecx + 0], edx
+    mov edx, [ecx + 8]
+    mov [ecx + 4], edx
+    mov edx, [ecx + 12]
+    mov [ecx + 8], edx
+    pop ebp
+    pop ebx
+    pop eax
+    mov [ecx + 12], eax
+
+    pop ecx                             ; channel
+    pop ebx                             ; sample index in slice
+    lea edx, [ebp + ebx]
+    cmp dword [qoa_ch], 1
+    jne .q_st
+    mov [edi + edx*4 + 0], ax
+    mov [edi + edx*4 + 2], ax
+    jmp .q_sn
+.q_st:
+    push eax
+    shl edx, 2
+    lea eax, [edx + ecx*2]
+    pop edx
+    mov [edi + eax], dx
+.q_sn:
+    inc ebx
+    jmp .qs_smp
+.qs_ch_n:
+    inc ecx
+    jmp .qs_ch
+.qs_adv:
+    mov eax, [qoa_scnt]
+    add ebp, eax
+    mov eax, [qoa_spos]
+    add eax, [qoa_scnt]
+    jmp .qs_l
+
+.qd_ok:
+    test ebp, ebp
+    jz .qd_fail
+    mov [esp + 28], ebp
+    popad
+    stc
+    ret
+.qd_fail:
+    popad
+    xor eax, eax
+    clc
+    ret
+
+; ----------------------------------------------------------------------------
+; 4. ProTracker MOD Decoder ("M.K.", 4-channel fixed-point phase mixer)
+; ----------------------------------------------------------------------------
+mod_decode_mem:
+    pushad
+    mov dword [audio_codec], CODEC_MOD
+    mov dword [audio_src_rate], 48000
+    mov dword [audio_src_ch], 2
+    mov esi, [aud_in_ptr]
+    cmp dword [aud_in_len], 1084 + 1024
+    jb .fail
+
+    ; Parse 31 sample descriptors at offset 20 (30 bytes each)
+    xor ecx, ecx
+    mov ebx, esi
+    add ebx, 20                         ; sample headers
+.ms_hdr:
+    cmp ecx, 31
+    jae .ms_ord
+    ; length in words (big-endian at +22)
+    movzx eax, byte [ebx + 22]
+    shl eax, 8
+    movzx edx, byte [ebx + 23]
+    or eax, edx
+    shl eax, 1                          ; bytes
+    mov [mod_s_len + ecx*4], eax
+    movzx eax, byte [ebx + 25]          ; volume 0..64
+    cmp eax, 64
+    jbe .mv_ok
+    mov eax, 64
+.mv_ok:
+    mov [mod_s_vol + ecx*4], eax
+    ; repeat start & length (bytes)
+    movzx eax, byte [ebx + 26]
+    shl eax, 8
+    movzx edx, byte [ebx + 27]
+    or eax, edx
+    shl eax, 1
+    mov [mod_s_rep + ecx*4], eax
+    movzx eax, byte [ebx + 28]
+    shl eax, 8
+    movzx edx, byte [ebx + 29]
+    or eax, edx
+    shl eax, 1
+    mov [mod_s_rlen + ecx*4], eax
+    add ebx, 30
+    inc ecx
+    jmp .ms_hdr
+
+.ms_ord:
+    ; Song length (offset 950) & max pattern index from order list (offset 952..1079)
+    movzx eax, byte [esi + 950]
+    test eax, eax
+    jnz .mo_ok
+    mov eax, 1
+.mo_ok:
+    mov [mod_song_len], eax
+    xor ebx, ebx                        ; max_pat
+    xor ecx, ecx
+.mp_l:
+    cmp ecx, 128
+    jae .mp_d
+    movzx eax, byte [esi + 952 + ecx]
+    cmp eax, ebx
+    jbe .mp_nx
+    mov ebx, eax
+.mp_nx:
+    inc ecx
+    jmp .mp_l
+.mp_d:
+    inc ebx                             ; num_patterns
+    shl ebx, 10                         ; * 1024 bytes per pattern
+    lea eax, [esi + 1084]
+    mov [mod_pat_base], eax
+    add eax, ebx                        ; sample data starts right after patterns!
+    ; Assign sample data pointers
+    xor ecx, ecx
+.ms_ptr:
+    cmp ecx, 31
+    jae .mod_reset_ch
+    mov [mod_s_ptr + ecx*4], eax
+    add eax, [mod_s_len + ecx*4]
+    inc ecx
+    jmp .ms_ptr
+
+.mod_reset_ch:
+    xor ecx, ecx
+.mr_l:
+    cmp ecx, 4
+    jae .mod_render
+    mov dword [mod_c_samp + ecx*4], 0
+    mov dword [mod_c_pos + ecx*4], 0
+    mov dword [mod_c_inc + ecx*4], 0
+    mov dword [mod_c_vol + ecx*4], 0
+    inc ecx
+    jmp .mr_l
+
+.mod_render:
+    mov edi, MEDIA_PCM_BUF
+    xor ebp, ebp                        ; total stereo frames
+    mov dword [mod_ord], 0
+    mov dword [mod_row], 0
+    mov dword [mod_speed], 6
+    mov dword [mod_bpm], 125
+    ; samples per row @ 48kHz = 6 * (48000 * 5 / (2 * 125)) = 5760
+
+.row_loop:
+    mov eax, [mod_ord]
+    cmp eax, [mod_song_len]
+    jae .mod_ok
+    cmp ebp, (MEDIA_PCM_MAX / 4) - 5760
+    jae .mod_ok
+
+    ; Locate row pointer: pat_base + order[ord]*1024 + row*16
+    mov esi, [aud_in_ptr]
+    movzx eax, byte [esi + 952 + eax]
+    shl eax, 10
+    add eax, [mod_pat_base]
+    mov edx, [mod_row]
+    shl edx, 4
+    add eax, edx                        ; EAX = row ptr (4 ch x 4 bytes)
+
+    ; Trigger 4 channels
+    xor ecx, ecx
+.tr_ch:
+    cmp ecx, 4
+    jae .mix_row
+    lea esi, [eax + ecx*4]
+    ; sample# = (b0 & 0xF0) | (b2 >> 4)
+    movzx ebx, byte [esi + 0]
+    and ebx, 0xF0
+    movzx edx, byte [esi + 2]
+    shr edx, 4
+    or ebx, edx
+    test ebx, ebx
+    jz .tr_per
+    dec ebx
+    cmp ebx, 31
+    jae .tr_per
+    mov [mod_c_samp + ecx*4], ebx
+    mov edx, [mod_s_vol + ebx*4]
+    mov [mod_c_vol + ecx*4], edx
+.tr_per:
+    ; period = ((b0 & 0x0F) << 8) | b1
+    movzx ebx, byte [esi + 0]
+    and ebx, 0x0F
+    shl ebx, 8
+    movzx edx, byte [esi + 1]
+    or ebx, edx
+    test ebx, ebx
+    jz .tr_eff
+    ; inc (16.16 fixed point @ 48kHz) = (3546895 * 65536 / 48000) / period
+    push eax
+    push edx
+    mov eax, 4842694
+    xor edx, edx
+    div ebx
+    mov [mod_c_inc + ecx*4], eax
+    mov dword [mod_c_pos + ecx*4], 0
+    pop edx
+    pop eax
+.tr_eff:
+    mov bl, [esi + 2]
+    and bl, 0x0F
+    cmp bl, 0x0C                        ; Set Volume
+    jne .tr_nx
+    movzx edx, byte [esi + 3]
+    cmp edx, 64
+    jbe .tc_ok
+    mov edx, 64
+.tc_ok:
+    mov [mod_c_vol + ecx*4], edx
+.tr_nx:
+    inc ecx
+    jmp .tr_ch
+
+.mix_row:
+    ; Mix 5760 stereo frames for this row (~120 ms @ 125 BPM, speed 6)
+    mov ebx, 5760
+.ms_f:
+    test ebx, ebx
+    jz .next_row
+    xor esi, esi                        ; L acc
+    xor edx, edx                        ; R acc
+    xor ecx, ecx                        ; ch 0..3
+.mx_c:
+    cmp ecx, 4
+    jae .mx_st
+    mov eax, [mod_c_inc + ecx*4]
+    test eax, eax
+    jz .mx_cn
+    push ebx
+    push edx
+    push esi
+    mov ebx, [mod_c_samp + ecx*4]
+    mov edx, [mod_c_pos + ecx*4]
+    shr edx, 16                         ; integer sample index
+    cmp edx, [mod_s_len + ebx*4]
+    jb .mx_rd
+    ; Loop if rlen > 2
+    cmp dword [mod_s_rlen + ebx*4], 2
+    jbe .mx_stop
+    mov edx, [mod_s_rep + ebx*4]
+    shl edx, 16
+    mov [mod_c_pos + ecx*4], edx
+    shr edx, 16
+    jmp .mx_rd
+.mx_stop:
+    mov dword [mod_c_inc + ecx*4], 0
+    pop esi
+    pop edx
+    pop ebx
+    jmp .mx_cn
+.mx_rd:
+    mov esi, [mod_s_ptr + ebx*4]
+    movsx eax, byte [esi + edx]         ; -128..127
+    imul eax, [mod_c_vol + ecx*4]       ; * (0..64)
+    shl eax, 1                          ; boost to comfortable level
+    ; Advance phase
+    mov edx, [mod_c_inc + ecx*4]
+    add [mod_c_pos + ecx*4], edx
+    pop esi
+    pop edx
+    pop ebx
+    ; Pan L/R/R/L (authentic Amiga Paula stereo!)
+    cmp ecx, 0
+    je .pan_l
+    cmp ecx, 3
+    je .pan_l
+    add edx, eax
+    jmp .mx_cn
+.pan_l:
+    add esi, eax
+.mx_cn:
+    inc ecx
+    jmp .mx_c
+.mx_st:
+    ; Clamp L (ESI) and R (EDX) to int16
+    cmp esi, 32767
+    jle .ml_lo
+    mov esi, 32767
+.ml_lo:
+    cmp esi, -32768
+    jge .ml_ok
+    mov esi, -32768
+.ml_ok:
+    cmp edx, 32767
+    jle .mr_lo
+    mov edx, 32767
+.mr_lo:
+    cmp edx, -32768
+    jge .mr_ok
+    mov edx, -32768
+.mr_ok:
+    mov [edi + 0], si
+    mov [edi + 2], dx
+    add edi, 4
+    inc ebp
+    dec ebx
+    jmp .ms_f
+
+.next_row:
+    inc dword [mod_row]
+    cmp dword [mod_row], 64
+    jb .row_loop
+    mov dword [mod_row], 0
+    inc dword [mod_ord]
+    jmp .row_loop
+
+.mod_ok:
+    test ebp, ebp
+    jz .fail
+    mov [audio_total_frames], ebp
+    popad
+    stc
+    ret
+.fail:
+    popad
+    clc
+    ret
+
+; ----------------------------------------------------------------------------
+; Built-in 1-Click Demo Generators (zero external files required!)
+; ----------------------------------------------------------------------------
+; 1. Synth WAV: 3-second 48 kHz stereo cyberpunk arpeggio directly into MEDIA_PCM_BUF
+audio_load_demo_synth:
+    pushad
+    mov dword [audio_codec], CODEC_WAV
+    mov dword [audio_src_rate], 48000
+    mov dword [audio_src_ch], 2
+    mov dword [audio_play_frame], 0
+    mov byte [audio_loop], 1
+    mov edi, MEDIA_PCM_BUF
+    mov ecx, 48000 * 3                  ; 144,000 stereo frames (3.0 sec)
+    mov [audio_total_frames], ecx
+    xor ebx, ebx                        ; frame counter
+    xor esi, esi                        ; L phase
+    xor edx, edx                        ; R phase
+.l:
+    test ecx, ecx
+    jz .d
+    ; Step arpeggio every 12000 frames (0.25s)
+    mov eax, ebx
+    push ecx
+    push edx
+    xor edx, edx
+    mov ecx, 12000
+    div ecx                             ; EAX = note index
+    and eax, 7
+    mov eax, [demo_arp_inc + eax*4]
+    pop edx
+    pop ecx
+    add esi, eax
+    add edx, eax
+    add edx, eax                        ; octave shimmer on R? Keep subtle detune
+    sub edx, eax
+    add edx, 18000
+    ; Triangle/saw wave from top 16 bits of phase
+    mov eax, esi
+    sar eax, 17
+    mov [edi + 0], ax
+    mov eax, edx
+    sar eax, 17
+    mov [edi + 2], ax
+    add edi, 4
+    inc ebx
+    dec ecx
+    jmp .l
+.d:
+    mov eax, 48000
+    call ac97_set_rate
+    popad
+    ret
+
+; 2. IMA-ADPCM Demo: builds a real WAV fmt=0x11 stream & decodes through wav_decode_mem
+audio_load_demo_adpcm:
+    pushad
+    mov edi, MEDIA_FILE_BUF
+    mov dword [edi + 0],  "RIFF"
+    mov dword [edi + 4],  36 + 1024
+    mov dword [edi + 8],  "WAVE"
+    mov dword [edi + 12], "fmt "
+    mov dword [edi + 16], 16
+    mov word  [edi + 20], 0x0011        ; IMA-ADPCM
+    mov word  [edi + 22], 1             ; Mono
+    mov dword [edi + 24], 48000
+    mov dword [edi + 28], 24000
+    mov word  [edi + 32], 256           ; block align
+    mov word  [edi + 34], 4             ; 4 bits/sample
+    mov dword [edi + 36], "data"
+    mov dword [edi + 40], 1024
+    add edi, 44
+    ; Build 4 x 256-byte ADPCM blocks with alternating square-wave nibbles
+    mov ecx, 4
+.ab:
+    mov word [edi + 0], 0
+    mov byte [edi + 2], 42              ; brisk step index
+    mov byte [edi + 3], 0
+    add edi, 4
+    mov ebx, 252
+.an:
+    mov al, 0x33                        ; positive impulse
+    test ebx, 4
+    jz .an_st
+    mov al, 0xBB                        ; negative impulse
+.an_st:
+    mov [edi], al
+    inc edi
+    dec ebx
+    jnz .an
+    dec ecx
+    jnz .ab
+
+    mov esi, MEDIA_FILE_BUF
+    mov ecx, 44 + 1024
+    call audio_open_mem
+    mov byte [audio_loop], 1
+    popad
+    ret
+
+; 3. QOA Demo: builds a valid "qoaf" file & decodes through qoa_decode_exact
+audio_load_demo_qoa:
+    pushad
+    mov edi, MEDIA_FILE_BUF
+    mov dword [edi + 0], "qoaf"
+    mov dword [edi + 4], 0x00000100     ; 256 samples BE
+    ; Frame header: 1ch, 48000Hz (0x00BB80), 200 samples (0x00C8), fsize=104
+    mov byte [edi + 8],  1
+    mov byte [edi + 9],  0x00
+    mov byte [edi + 10], 0xBB
+    mov byte [edi + 11], 0x80
+    mov byte [edi + 12], 0x00
+    mov byte [edi + 13], 0xC8
+    mov byte [edi + 14], 0x00
+    mov byte [edi + 15], 104
+    add edi, 16
+    ; Zero LMS state (16 bytes)
+    xor eax, eax
+    mov ecx, 4
+    rep stosd
+    ; 10 slices x 8 bytes = 80 bytes (alternating high-energy scale factor 12)
+    mov ecx, 10
+.qs:
+    mov dword [edi + 0], 0x924924C0
+    mov dword [edi + 4], 0x49249249
+    test ecx, 1
+    jz .qs_n
+    mov dword [edi + 0], 0xDB6DB6C0
+.qs_n:
+    add edi, 8
+    dec ecx
+    jnz .qs
+
+    mov esi, MEDIA_FILE_BUF
+    mov ecx, 16 + 16 + 80
+    call audio_open_mem
+    mov byte [audio_loop], 1
+    popad
+    ret
+
+; 4. ProTracker MOD Demo: builds a real valid "M.K." 4-channel chiptune MOD in RAM
+audio_load_demo_mod:
+    pushad
+    mov edi, MEDIA_FILE_BUF
+    xor eax, eax
+    mov ecx, 4096 / 4
+    rep stosd
+
+    ; Song title
+    mov esi, str_mod_title
+    mov edi, MEDIA_FILE_BUF
+    call copy_z_adv
+    ; Sample 1 header (offset 20): 64-byte looping sawtooth wave, volume 64
+    mov edi, MEDIA_FILE_BUF + 20
+    mov byte [edi + 22], 0
+    mov byte [edi + 23], 32             ; 32 words = 64 bytes
+    mov byte [edi + 25], 64             ; volume = 64
+    mov byte [edi + 26], 0
+    mov byte [edi + 27], 0              ; loop start = 0
+    mov byte [edi + 28], 0
+    mov byte [edi + 29], 32             ; loop len = 32 words (64 bytes)
+    ; Song length = 1, order[0] = 0, sig = "M.K."
+    mov byte [MEDIA_FILE_BUF + 950], 1
+    mov byte [MEDIA_FILE_BUF + 952], 0
+    mov dword [MEDIA_FILE_BUF + 1080], "M.K."
+
+    ; Populate 64-row pattern (4 channels, alternating bass + arp)
+    mov edi, MEDIA_FILE_BUF + 1084
+    xor ecx, ecx
+.mp:
+    cmp ecx, 64
+    jae .ms
+    ; Channel 0: Bass note every 4 rows
+    test ecx, 3
+    jnz .m_arp
+    mov eax, ecx
+    shr eax, 2
+    and eax, 3
+    movzx edx, word [demo_mod_bass + eax*2]
+    mov al, dh
+    and al, 0x0F
+    or al, 0x00                         ; sample 1 hi=0
+    mov [edi + 0], al
+    mov [edi + 1], dl
+    mov byte [edi + 2], 0x10            ; sample 1 lo=1
+    mov byte [edi + 3], 0x00
+.m_arp:
+    ; Channel 1: Fast arpeggio note every row
+    mov eax, ecx
+    and eax, 7
+    movzx edx, word [demo_mod_arp + eax*2]
+    mov al, dh
+    and al, 0x0F
+    mov [edi + 4], al
+    mov [edi + 5], dl
+    mov byte [edi + 6], 0x10
+    mov byte [edi + 7], 0x00
+    add edi, 16
+    inc ecx
+    jmp .mp
+
+.ms:
+    ; Write 64-byte sawtooth sample right after pattern (offset 2108)
+    mov edi, MEDIA_FILE_BUF + 1084 + 1024
+    xor ecx, ecx
+.mw:
+    cmp ecx, 64
+    jae .mgo
+    mov eax, ecx
+    shl eax, 2
+    sub eax, 128
+    mov [edi + ecx], al
+    inc ecx
+    jmp .mw
+.mgo:
+    mov esi, MEDIA_FILE_BUF
+    mov ecx, 1084 + 1024 + 64
+    call audio_open_mem
+    mov byte [audio_loop], 1
+    popad
+    ret
+
+; 5. MP3 Demo: decodes embedded real MPEG-1 Layer III stream (mp3_demo.inc)
+audio_load_demo_mp3:
+    pushad
+    mov esi, mp3_demo_start
+    mov ecx, MP3_DEMO_SIZE
+    call audio_open_mem
+    mov byte [audio_loop], 1
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; audio_selftest: tests all 5 decoders at boot -> sets audio_selftest_mask
+;   bit 0=WAV, bit 1=ADPCM, bit 2=QOA, bit 3=MOD, bit 4=MP3
+; ----------------------------------------------------------------------------
+audio_selftest:
+    pushad
+    mov byte [audio_selftest_mask], 0
+
+    call audio_load_demo_synth
+    cmp dword [audio_total_frames], 0
+    je .t1
+    or byte [audio_selftest_mask], 1
+.t1:
+    call audio_load_demo_adpcm
+    cmp dword [audio_total_frames], 0
+    je .t2
+    or byte [audio_selftest_mask], 2
+.t2:
+    call audio_load_demo_qoa
+    cmp dword [audio_total_frames], 0
+    je .t3
+    or byte [audio_selftest_mask], 4
+.t3:
+    call audio_load_demo_mod
+    cmp dword [audio_total_frames], 0
+    je .t4
+    or byte [audio_selftest_mask], 8
+.t4:
+    call audio_load_demo_mp3
+    cmp dword [audio_total_frames], 0
+    je .done
+    or byte [audio_selftest_mask], 16
+.done:
+    ; Reset playback cleanly after self-test
+    mov dword [audio_total_frames], 0
+    mov dword [audio_play_frame], 0
+    mov dword [audio_codec], CODEC_NONE
+    mov byte [audio_loop], 0
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; Audio Decoder Tables & State
+; ----------------------------------------------------------------------------
+ima_step_tab:
+    dw 7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31
+    dw 34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143
+    dw 157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658
+    dw 724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024
+    dw 3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899
+    dw 15289,16818,18500,20350,22385,24623,27086,29794,32767
+
+ima_idx_tab:
+    db -1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8
+
+; QOA dequantization table (16 scale factors x 8 residuals)
+qoa_dequant_tab:
+    dw   1,  -1,   3,  -3,   5,  -5,   7,  -7
+    dw   5,  -5,  18, -18,  32, -32,  49, -49
+    dw  16, -16,  53, -53,  95, -95, 147,-147
+    dw  34, -34, 113,-113, 203,-203, 315,-315
+    dw  63, -63, 210,-210, 378,-378, 588,-588
+    dw 104,-104, 345,-345, 621,-621, 966,-966
+    dw 158,-158, 528,-528, 950,-950,1477,-1477
+    dw 228,-228, 760,-760,1368,-1368,2128,-2128
+    dw 316,-316,1053,-1053,1895,-1895,2947,-2947
+    dw 422,-422,1405,-1405,2529,-2529,3934,-3934
+    dw 548,-548,1828,-1828,3290,-3290,5117,-5117
+    dw 696,-696,2320,-2320,4176,-4176,6496,-6496
+    dw 868,-868,2893,-2893,5207,-5207,8099,-8099
+    dw 1064,-1064,3548,-3548,6386,-6386,9933,-9933
+    dw 1286,-1286,4288,-4288,7718,-7718,12005,-12005
+    dw 1536,-1536,5120,-5120,9216,-9216,14336,-14336
+
+; Demo arpeggio phase increments (48 kHz 32-bit phase acc)
+demo_arp_inc:
+    dd 23456248, 29553013, 35144510, 46912496
+    dd 35144510, 29553013, 26328640, 23456248
+demo_mod_bass:  dw 856, 762, 679, 641
+demo_mod_arp:   dw 428, 339, 285, 214, 285, 339, 381, 428
+str_mod_title:  db "HackOS Cyber Chip", 0
+
+audio_codec:         dd CODEC_NONE
+audio_src_rate:      dd 48000
+audio_src_ch:        dd 2
+audio_total_frames:  dd 0
+audio_play_frame:    dd 0
+audio_loop:          db 0
+audio_selftest_mask: db 0
+
+aud_in_ptr:          dd 0
+aud_in_len:          dd 0
+wav_fmt:             dw 0
+wav_ch:              dw 0
+wav_rate:            dd 48000
+wav_bits:            dw 16
+wav_align:           dw 4
+wav_data_ptr:        dd 0
+wav_data_len:        dd 0
+adp_pred:            dd 0
+adp_idx:             dd 0
+
+qoa_ch:              dd 1
+qoa_end:             dd 0
+qoa_fsamp:           dd 0
+qoa_spos:            dd 0
+qoa_scnt:            dd 0
+qoa_sfq:             dd 0
+qoa_hi:              dd 0
+qoa_lo:              dd 0
+qoa_hist:            times 8 dd 0
+qoa_wt:              times 8 dd 0
+
+mod_song_len:        dd 1
+mod_pat_base:        dd 0
+mod_ord:             dd 0
+mod_row:             dd 0
+mod_speed:           dd 6
+mod_bpm:             dd 125
+mod_s_len:           times 31 dd 0
+mod_s_vol:           times 31 dd 0
+mod_s_rep:           times 31 dd 0
+mod_s_rlen:          times 31 dd 0
+mod_s_ptr:           times 31 dd 0
+mod_c_samp:          times 4 dd 0
+mod_c_pos:           times 4 dd 0
+mod_c_inc:           times 4 dd 0
+mod_c_vol:           times 4 dd 0
+
+media_vis_pcm:       times 128 dw 0

@@ -1,0 +1,489 @@
+; ============================================================================
+; HackOS 95 - Intel ICH6 / QEMU AC'97 Hardware Audio Driver (v0.13)
+; ============================================================================
+; Supports:
+;   - IBM ThinkPad X41 Tablet: Intel ICH6 AC'97 (8086:266E)
+;   - QEMU (-device AC97):     Intel ICH2 AC'97 (8086:2415)
+;   - Generic Intel ICH/ICHx & PCI class 0x04 subclass 0x01 fallback
+;
+; DMA Memory Layout at AC97_DMA_BASE (0x01400000):
+;   +0x0000 .. +0x00FF : 32-entry Buffer Descriptor List (BDL, 8 bytes/entry)
+;   +0x1000 .. +0x20FFF: 32 x 4096-byte stereo 16-bit PCM DMA ring buffers
+;                        (each buffer = 1024 stereo frames = 2048 int16 samples)
+; ============================================================================
+
+AC97_BDL_ENTRIES    equ 32
+AC97_BUF_BYTES      equ 4096
+AC97_BUF_SAMPLES    equ 2048              ; 16-bit samples (1024 L/R pairs)
+AC97_BUF_FRAMES     equ 1024              ; stereo frames per DMA buffer
+AC97_RING_BASE      equ (AC97_DMA_BASE + 0x1000)
+
+; NAMBAR (Mixer) Register Offsets (16-bit I/O)
+AC97_REG_RESET      equ 0x00
+AC97_REG_MASTER_VOL equ 0x02
+AC97_REG_AUX_VOL    equ 0x04              ; Headphone / Aux out (X41 speaker routing)
+AC97_REG_MONO_VOL   equ 0x06
+AC97_REG_PCM_VOL    equ 0x18
+AC97_REG_EXT_ID     equ 0x28
+AC97_REG_EXT_CTRL   equ 0x2A
+AC97_REG_PCM_RATE   equ 0x2C
+
+; NABMBAR (Bus Master) Register Offsets
+AC97_PO_BDBAR       equ 0x10              ; 32-bit BDL physical address
+AC97_PO_CIV         equ 0x14              ; 8-bit Current Index Value
+AC97_PO_LVI         equ 0x15              ; 8-bit Last Valid Index
+AC97_PO_SR          equ 0x16              ; 16-bit Status Register
+AC97_PO_PICB        equ 0x18              ; 16-bit Position In Current Buffer
+AC97_PO_CR          equ 0x1B              ; 8-bit Control Register (bit0=RUN, bit1=RST)
+AC97_GLOB_CNT       equ 0x2C              ; 32-bit Global Control
+AC97_GLOB_STA       equ 0x30              ; 32-bit Global Status (bit8=Primary Ready)
+
+; ----------------------------------------------------------------------------
+; ac97_init: probes PCI table, cold-resets codec, unmutes mixer, builds BDL
+; ----------------------------------------------------------------------------
+ac97_init:
+    pushad
+    mov byte [ac97_present], 0
+    mov byte [ac97_playing], 0
+    mov byte [ac97_muted], 0
+    mov byte [ac97_has_vra], 0
+    mov dword [ac97_vol], 24            ; default 24/31 (~77%)
+    mov dword [ac97_hw_rate], 48000
+    mov dword [ac97_lvi], 0
+    mov dword [ac97_last_vis_tick], 0
+    mov word [ac97_vendor], 0
+    mov word [ac97_device], 0
+    mov dword [ac97_status_ptr], str_ac97_none
+
+    ; Scan PCI table for Intel AC'97 controller or class 04:01
+    mov esi, PCI_TABLE_ADDR
+    mov ecx, [pci_count]
+    xor edx, edx                        ; fallback candidate ptr
+.scan:
+    test ecx, ecx
+    jz .scan_done
+    mov ax, [esi + PE_VENDOR]
+    mov bx, [esi + PE_DEVICE]
+    cmp ax, 0x8086
+    jne .chk_class
+    cmp bx, 0x266E                      ; X41 Tablet ICH6
+    je .found
+    cmp bx, 0x2415                      ; QEMU ICH2
+    je .found
+    cmp bx, 0x2425
+    je .found
+    cmp bx, 0x2445
+    je .found
+    cmp bx, 0x2485
+    je .found
+    cmp bx, 0x24C5
+    je .found
+    cmp bx, 0x24D5
+    je .found
+    cmp bx, 0x25A6
+    je .found
+.chk_class:
+    cmp byte [esi + PE_CLASS], 0x04
+    jne .nx
+    cmp byte [esi + PE_SUBCLASS], 0x01
+    jne .nx
+    test edx, edx
+    jnz .nx
+    mov edx, esi
+.nx:
+    add esi, PCI_ENTRY_SZ
+    dec ecx
+    jmp .scan
+
+.scan_done:
+    test edx, edx
+    jz .done
+    mov esi, edx
+
+.found:
+    mov ax, [esi + PE_VENDOR]
+    mov [ac97_vendor], ax
+    mov ax, [esi + PE_DEVICE]
+    mov [ac97_device], ax
+
+    mov bl, [esi + PE_BUS]
+    mov bh, [esi + PE_SLOT]
+    mov cl, [esi + PE_FUNC]
+    call pci_enable_io_mem_bm
+
+    ; Read BAR0 = NAMBAR (mixer I/O), BAR1 = NABMBAR (bus-master I/O)
+    mov ch, 0x10
+    call pci_read_dword
+    and eax, 0x0000FFFC
+    mov [ac97_nambar], ax
+
+    mov ch, 0x14
+    call pci_read_dword
+    and eax, 0x0000FFFC
+    mov [ac97_nabmbar], ax
+
+    test ax, ax
+    jz .done
+    cmp word [ac97_nambar], 0
+    je .done
+
+    ; Cold reset primary codec via GLOB_CNT bit 1 (de-assert reset = 0x02)
+    mov dx, [ac97_nabmbar]
+    add dx, AC97_GLOB_CNT
+    mov eax, 0x00000002
+    out dx, eax
+
+    ; Poll GLOB_STA bit 8 (Primary Codec Ready) with bounded timeout
+    mov dx, [ac97_nabmbar]
+    add dx, AC97_GLOB_STA
+    mov ecx, 500000
+.wait_rdy:
+    in eax, dx
+    test eax, 0x00000100
+    jnz .codec_rdy
+    dec ecx
+    jnz .wait_rdy
+    ; Even if timeout, continue once after short delay for quirky ICH6 hardware
+.codec_rdy:
+    ; Reset mixer registers
+    mov dx, [ac97_nambar]
+    add dx, AC97_REG_RESET
+    xor ax, ax
+    out dx, ax
+
+    ; Unmute Master, Aux/Headphone, Mono, and PCM Out
+    mov eax, [ac97_vol]
+    call ac97_set_volume
+
+    ; Probe Variable Rate Audio (EXT_ID bit 0)
+    mov dx, [ac97_nambar]
+    add dx, AC97_REG_EXT_ID
+    in ax, dx
+    test ax, 0x0001
+    jz .no_vra
+    mov byte [ac97_has_vra], 1
+    mov dx, [ac97_nambar]
+    add dx, AC97_REG_EXT_CTRL
+    in ax, dx
+    or ax, 0x0001
+    out dx, ax
+.no_vra:
+    mov eax, 48000
+    call ac97_set_rate
+
+    ; Zero DMA arena (BDL + 32 x 4096 B = 135,168 bytes)
+    mov edi, AC97_DMA_BASE
+    xor eax, eax
+    mov ecx, (0x1000 + AC97_BDL_ENTRIES * AC97_BUF_BYTES) / 4
+    rep stosd
+
+    ; Populate 32 BDL descriptors
+    mov edi, AC97_DMA_BASE
+    mov eax, AC97_RING_BASE
+    mov ecx, AC97_BDL_ENTRIES
+.bdl_fill:
+    mov [edi + 0], eax                  ; buffer physical address
+    mov word [edi + 4], AC97_BUF_SAMPLES ; 2048 x 16-bit samples = 4096 bytes
+    mov word [edi + 6], 0               ; flags (no IOC/BUP)
+    add eax, AC97_BUF_BYTES
+    add edi, 8
+    dec ecx
+    jnz .bdl_fill
+
+    ; Reset PCM Out DMA channel
+    call ac97_reset_po
+
+    mov byte [ac97_present], 1
+    mov dword [ac97_status_ptr], str_ac97_ok
+
+.done:
+    popad
+    ret
+
+; Internal: reset PCM Out DMA and reload PO_BDBAR
+ac97_reset_po:
+    push eax
+    push ecx
+    push edx
+    mov dx, [ac97_nabmbar]
+    add dx, AC97_PO_CR
+    xor al, al                          ; STOP
+    out dx, al
+    mov al, 0x02                        ; RR (Reset Registers)
+    out dx, al
+    mov ecx, 50000
+.wrst:
+    in al, dx
+    test al, 0x02
+    jz .wrst_ok
+    dec ecx
+    jnz .wrst
+.wrst_ok:
+    ; Clear sticky status bits (LVBCI | BCIS | FIFOE)
+    mov dx, [ac97_nabmbar]
+    add dx, AC97_PO_SR
+    mov ax, 0x001C
+    out dx, ax
+    ; Program BDL base address
+    mov dx, [ac97_nabmbar]
+    add dx, AC97_PO_BDBAR
+    mov eax, AC97_DMA_BASE
+    out dx, eax
+    pop edx
+    pop ecx
+    pop eax
+    ret
+
+; ----------------------------------------------------------------------------
+; ac97_set_volume: EAX = 0..31 (0=quietest, 31=loudest)
+; ----------------------------------------------------------------------------
+ac97_set_volume:
+    pushad
+    cmp eax, 31
+    jbe .v_ok
+    mov eax, 31
+.v_ok:
+    mov [ac97_vol], eax
+    cmp word [ac97_nambar], 0
+    je .done
+
+    ; Convert 0..31 -> AC'97 attenuation 31..0
+    mov ebx, 31
+    sub ebx, eax
+    mov ah, bl
+    mov al, bl                          ; AX = (atten << 8) | atten
+    cmp byte [ac97_muted], 1
+    jne .wr
+    or ax, 0x8000                       ; bit 15 = MUTE
+.wr:
+    mov dx, [ac97_nambar]
+    add dx, AC97_REG_MASTER_VOL
+    out dx, ax
+    mov dx, [ac97_nambar]
+    add dx, AC97_REG_AUX_VOL            ; ThinkPad X41 speaker/headphone path
+    out dx, ax
+    mov dx, [ac97_nambar]
+    add dx, AC97_REG_PCM_VOL
+    out dx, ax
+    ; Mono out (5-bit attenuation in low byte)
+    and ax, 0x801F
+    mov dx, [ac97_nambar]
+    add dx, AC97_REG_MONO_VOL
+    out dx, ax
+.done:
+    popad
+    ret
+
+; ac97_set_mute: AL = 0 (unmute) or 1 (mute)
+ac97_set_mute:
+    push eax
+    and al, 1
+    mov [ac97_muted], al
+    mov eax, [ac97_vol]
+    call ac97_set_volume
+    pop eax
+    ret
+
+; ac97_set_rate: EAX = target Hz (e.g. 48000, 44100, 32000, 22050)
+ac97_set_rate:
+    pushad
+    cmp eax, 8000
+    jae .r_hi
+    mov eax, 48000
+.r_hi:
+    cmp eax, 48000
+    jbe .r_go
+    mov eax, 48000
+.r_go:
+    cmp byte [ac97_has_vra], 1
+    jne .fixed48
+    cmp word [ac97_nambar], 0
+    je .fixed48
+    mov dx, [ac97_nambar]
+    add dx, AC97_REG_PCM_RATE
+    out dx, ax
+    in ax, dx
+    movzx eax, ax
+    cmp eax, 8000
+    jae .store
+.fixed48:
+    mov eax, 48000
+.store:
+    mov [ac97_hw_rate], eax
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; ac97_start_stream: resets DMA, pre-fills 4 buffers, starts playback
+; ----------------------------------------------------------------------------
+ac97_start_stream:
+    pushad
+    cmp byte [ac97_present], 1
+    jne .done
+
+    call ac97_reset_po
+    ; Zero ring so stale samples never leak
+    mov edi, AC97_RING_BASE
+    xor eax, eax
+    mov ecx, (AC97_BDL_ENTRIES * AC97_BUF_BYTES) / 4
+    rep stosd
+
+    ; Pre-fill first 4 buffers (84 ms cushion at 48 kHz)
+    xor ebx, ebx
+.pre:
+    cmp ebx, 4
+    jae .start_dma
+    mov edi, ebx
+    shl edi, 12                         ; * 4096
+    add edi, AC97_RING_BASE
+    mov ecx, AC97_BUF_FRAMES
+    push ebx
+    call media_fill_dma_buf             ; CF=1 if filled, CF=0 if EOF
+    pop ebx
+    jnc .pre_eof
+    inc ebx
+    jmp .pre
+
+.pre_eof:
+    test ebx, ebx
+    jz .done
+.start_dma:
+    dec ebx                             ; last valid index (0..3)
+    mov [ac97_lvi], ebx
+    mov dx, [ac97_nabmbar]
+    add dx, AC97_PO_LVI
+    mov al, bl
+    out dx, al
+
+    ; Start Bus Master DMA (RUN = 0x01)
+    mov dx, [ac97_nabmbar]
+    add dx, AC97_PO_CR
+    mov al, 0x01
+    out dx, al
+    mov byte [ac97_playing], 1
+.done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; ac97_stop_stream: stops DMA cleanly and zeroes ring buffer
+; ----------------------------------------------------------------------------
+ac97_stop_stream:
+    pushad
+    mov byte [ac97_playing], 0
+    cmp byte [ac97_present], 1
+    jne .done
+    mov dx, [ac97_nabmbar]
+    add dx, AC97_PO_CR
+    xor al, al
+    out dx, al
+    call ac97_reset_po
+    mov edi, AC97_RING_BASE
+    xor eax, eax
+    mov ecx, (AC97_BDL_ENTRIES * AC97_BUF_BYTES) / 4
+    rep stosd
+.done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; ac97_poll: called from main_loop; keeps >=6 DMA buffers queued & updates vis
+; ----------------------------------------------------------------------------
+ac97_poll:
+    cmp byte [ac97_present], 1
+    je .chk_play
+    ret
+.chk_play:
+    cmp byte [ac97_playing], 1
+    je .run
+    ret
+.run:
+    pushad
+    ; Read Current Index Value (PO_CIV)
+    mov dx, [ac97_nabmbar]
+    add dx, AC97_PO_CIV
+    in al, dx
+    movzx ebx, al
+    and ebx, 31
+
+.fill_loop:
+    ; queued = (lvi - civ) & 31
+    mov eax, [ac97_lvi]
+    sub eax, ebx
+    and eax, 31
+    cmp eax, 6
+    jae .check_vis
+
+    ; Fill next buffer: idx = (lvi + 1) & 31
+    mov eax, [ac97_lvi]
+    inc eax
+    and eax, 31
+    mov [ac97_tmp_idx], eax
+    shl eax, 12
+    lea edi, [AC97_RING_BASE + eax]
+    mov ecx, AC97_BUF_FRAMES
+    call media_fill_dma_buf
+    jnc .eof
+
+    ; Advance LVI and commit to hardware
+    mov eax, [ac97_tmp_idx]
+    mov [ac97_lvi], eax
+    mov dx, [ac97_nabmbar]
+    add dx, AC97_PO_LVI
+    out dx, al
+
+    ; If DMA halted (PO_SR bit 0), clear status bits and restart RUN
+    mov dx, [ac97_nabmbar]
+    add dx, AC97_PO_SR
+    in ax, dx
+    test ax, 0x0001
+    jz .fill_loop
+    mov ax, 0x001C
+    out dx, ax
+    mov dx, [ac97_nabmbar]
+    add dx, AC97_PO_CR
+    mov al, 0x01
+    out dx, al
+    jmp .fill_loop
+
+.eof:
+    call ac97_stop_stream
+    call media_on_eof
+    popad
+    ret
+
+.check_vis:
+    ; Repaint visualizer ~15 Hz (every 6 PIT ticks) while WIN_MEDIA is open
+    cmp byte [win_table + WIN_MEDIA*WIN_STRUCT_SZ + WF_STATE], 1
+    jne .done
+    mov eax, [pit_ticks]
+    mov ecx, eax
+    sub ecx, [ac97_last_vis_tick]
+    cmp ecx, 6
+    jb .done
+    mov [ac97_last_vis_tick], eax
+    mov byte [gui_full_dirty], 1
+.done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; AC'97 State & Strings
+; ----------------------------------------------------------------------------
+ac97_present:       db 0
+ac97_playing:       db 0
+ac97_muted:         db 0
+ac97_has_vra:       db 0
+ac97_vendor:        dw 0
+ac97_device:        dw 0
+ac97_nambar:        dw 0
+ac97_nabmbar:       dw 0
+ac97_vol:           dd 24
+ac97_hw_rate:       dd 48000
+ac97_lvi:           dd 0
+ac97_tmp_idx:       dd 0
+ac97_last_vis_tick: dd 0
+ac97_status_ptr:    dd str_ac97_none
+
+str_ac97_ok:        db "AC'97 OK", 0
+str_ac97_none:      db "NO AC97", 0

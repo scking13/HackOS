@@ -342,15 +342,15 @@ perf_handle_click:
     cmp byte [perf_tab], 1
     jne .done
 
-    ; Process rows: y in [58..300), 11 rows x 22px
+    ; Process rows: y in [58..298), 12 rows x 20px
     cmp ebx, 58
     jl .done
-    cmp ebx, 300
+    cmp ebx, 298
     jge .proc_btns
     sub ebx, 58
     mov eax, ebx
     xor edx, edx
-    mov ecx, 22
+    mov ecx, 20
     div ecx
     cmp eax, WIN_COUNT
     jae .done
@@ -781,7 +781,7 @@ draw_client_perf:
     mov eax, [cli_x]
     add eax, 12
     mov ebx, ecx
-    imul ebx, 22
+    imul ebx, 20
     add ebx, 58
     add ebx, [cli_y]
     mov [pf_ry], ebx
@@ -799,7 +799,7 @@ draw_client_perf:
     mov esi, [thm_menu_hl_bg]
 .p_fill:
     push edx
-    mov edx, 21
+    mov edx, 19
     call gfx_fill_rect
     pop edx
 
@@ -1269,6 +1269,7 @@ perf_app_ram_kb:
     dd 128      ; 8: Gemini AI Neural Link
     dd 512      ; 9: Greenhouse Telemetry
     dd 64       ; 10: Performance Monitor
+    dd 3584     ; 11: Media Player 95 (DMA + file/PCM/MP3 arenas)
 
 str_pf_t0:       db "CPU & RAM", 0
 str_pf_t1:       db "Programs", 0

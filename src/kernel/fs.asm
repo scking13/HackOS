@@ -669,6 +669,70 @@ fs_load_buttons:
     popad
     ret
 
+; ----------------------------------------------------------------------------
+; fs_read_large: reads files >64 KB directly in 64-sector (32 KB) ATA chunks
+;   Input:  ESI = filename, EDI = dst buffer, ECX = max_bytes
+;   Output: CF=1 on success, EAX = bytes read (clamped to max_bytes)
+; ----------------------------------------------------------------------------
+fs_read_large:
+    pushad
+    mov [fs_tmp_dst], edi
+    mov [fs_tmp_max], ecx
+    cmp byte [fs_mounted], 1
+    jne .fail
+    call fs_find_file
+    jnc .fail
+
+    mov eax, [edi + FSE_SIZE]
+    cmp eax, [fs_tmp_max]
+    jbe .sz_ok
+    mov eax, [fs_tmp_max]
+.sz_ok:
+    mov [fs_tmp_len], eax               ; total bytes to return
+    test eax, eax
+    jz .done_ok
+
+    ; Sectors needed = (bytes + 511) / 512
+    add eax, 511
+    shr eax, 9                          ; ECX = total sectors
+    mov ebx, [edi + FSE_START]          ; current LBA
+    mov edi, [fs_tmp_dst]               ; dst pointer
+    mov edx, eax                        ; remaining sectors
+.chunk_loop:
+    test edx, edx
+    jz .done_ok
+    mov ecx, edx
+    cmp ecx, 64
+    jbe .do_rd
+    mov ecx, 64
+.do_rd:
+    push edx
+    push ebx
+    push edi
+    mov eax, ebx
+    call ata_read_sectors
+    pop edi
+    pop ebx
+    pop edx
+    jnc .fail
+    add ebx, ecx
+    sub edx, ecx
+    shl ecx, 9
+    add edi, ecx
+    jmp .chunk_loop
+
+.done_ok:
+    mov eax, [fs_tmp_len]
+    mov [esp + 28], eax                 ; return EAX through popad
+    popad
+    stc
+    ret
+.fail:
+    popad
+    xor eax, eax
+    clc
+    ret
+
 fs_save_all_state:
     call fs_save_wifi
     call fs_save_wacom

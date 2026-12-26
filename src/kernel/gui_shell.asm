@@ -41,7 +41,7 @@ TRAY_W          equ 196
 MENU_ITEM_H     equ 22
 MENU_SEP_H      equ 8
 START_SIDE_W    equ 26
-DESK_ICON_COUNT equ 11
+DESK_ICON_COUNT equ 12
 DESK_TILE_W     equ 84
 DESK_TILE_H     equ 72
 
@@ -69,6 +69,7 @@ ACT_DLG_ABOUT       equ 25
 ACT_DLG_SHUTDOWN    equ 26
 ACT_OPEN_PERF       equ 27
 ACT_OPEN_BUTTONS    equ 28
+ACT_OPEN_MEDIA      equ 29
 ACT_SAVE_ALL        equ 30
 ACT_CLOSE_ACT       equ 31
 ACT_THEME_CYBER     equ 32
@@ -816,8 +817,13 @@ draw_taskbar:
     jmp .tk_ico_go
 .tk_ico_pf:
     cmp ecx, WIN_PERFMON
-    jne .tk_ico_go
+    jne .tk_ico_md
     mov ecx, 16
+    jmp .tk_ico_go
+.tk_ico_md:
+    cmp ecx, WIN_MEDIA
+    jne .tk_ico_go
+    mov ecx, 17
 .tk_ico_go:
     call draw_mini_icon
     pop ecx
@@ -1849,6 +1855,8 @@ gui_exec_menu_action:
     je .a_pen
     cmp eax, ACT_OPEN_PERF
     je .a_perf
+    cmp eax, ACT_OPEN_MEDIA
+    je .a_media
     cmp eax, ACT_OPEN_BUTTONS
     je .a_buttons
     cmp eax, ACT_CALIBRATE
@@ -1967,6 +1975,11 @@ gui_exec_menu_action:
           popad
           ret
 .a_perf:  mov edi, WIN_PERFMON
+          call win_restore_and_focus
+          mov byte [gui_full_dirty], 1
+          popad
+          ret
+.a_media: mov edi, WIN_MEDIA
           call win_restore_and_focus
           mov byte [gui_full_dirty], 1
           popad
@@ -3406,6 +3419,21 @@ dlg_run_execute:
     mov edi, str_al_keys
     call run_str_eq
     jc .re_buttons
+    mov edi, str_al_media
+    call run_str_eq
+    jc .re_media
+    mov edi, str_al_mp3
+    call run_str_eq
+    jc .re_media
+    mov edi, str_al_play
+    call run_str_eq
+    jc .re_media
+    mov edi, str_al_music
+    call run_str_eq
+    jc .re_media
+    mov edi, str_al_audio
+    call run_str_eq
+    jc .re_media
 
     ; Default: execute in Terminal
     mov edi, WIN_TERM
@@ -3447,6 +3475,9 @@ dlg_run_execute:
     popad
     ret
 .re_perf: mov edi, WIN_PERFMON
+          jmp .re_open
+.re_media:
+          mov edi, WIN_MEDIA
           jmp .re_open
 .re_buttons:
           mov byte [diag_tab], 4
@@ -3613,10 +3644,10 @@ ml_hov:             dd -1
 ml_cur_y:           dd 0
 
 desk_icon_targets:
-    db WIN_DIAG, WIN_WEB, WIN_GEMINI, WIN_TERM, WIN_FILES, WIN_CALENDAR, WIN_NOTEPAD, WIN_PAINT, 0xFF, WIN_GREENHOUSE, WIN_PERFMON
+    db WIN_DIAG, WIN_WEB, WIN_GEMINI, WIN_TERM, WIN_FILES, WIN_CALENDAR, WIN_NOTEPAD, WIN_PAINT, 0xFF, WIN_GREENHOUSE, WIN_PERFMON, WIN_MEDIA
 
 desk_icon_labels:
-    dd str_di_0, str_di_1, str_di_2, str_di_3, str_di_4, str_di_5, str_di_6, str_di_7, str_di_8, str_di_9, str_di_10
+    dd str_di_0, str_di_1, str_di_2, str_di_3, str_di_4, str_di_5, str_di_6, str_di_7, str_di_8, str_di_9, str_di_10, str_di_11
 
 str_di_0: db "My X41T", 0
 str_di_1: db "Cyber Web", 0
@@ -3629,6 +3660,7 @@ str_di_7: db "Paint", 0
 str_di_8: db "Display", 0
 str_di_9: db "Greenhouse", 0
 str_di_10: db "Perf Mon", 0
+str_di_11: db "Media 95", 0
 
 ; Menu tables (label_ptr, icon_id, action_id; icon_id=-2 -> separator)
 menu_start_items:
@@ -3639,6 +3671,7 @@ menu_start_items:
     dd str_ms_term,  5,  ACT_OPEN_TERM
     dd str_ms_files, 7,  ACT_OPEN_FILES
     dd str_ms_perf,  16, ACT_OPEN_PERF
+    dd str_ms_media, 17, ACT_OPEN_MEDIA
     dd str_sep,     -2,  ACT_NONE
     dd str_ms_set,  11,  ACT_SUB_SETTINGS
     dd str_ms_run,  12,  ACT_DLG_RUN
@@ -3658,6 +3691,7 @@ menu_prog_items:
     dd str_mp_paint, 4, ACT_OPEN_PAINT
     dd str_mp_diag,  2, ACT_OPEN_DIAG
     dd str_ms_perf,  16, ACT_OPEN_PERF
+    dd str_ms_media, 17, ACT_OPEN_MEDIA
     dd str_mp_hub,   0, ACT_OPEN_PROGMGR
     dd 0, 0, 0
 
@@ -3713,6 +3747,7 @@ menu_desk_items:
     dd str_ms_gem,   8, ACT_OPEN_GEMINI
     dd str_ms_gh,    15, ACT_OPEN_GH
     dd str_ms_perf,  16, ACT_OPEN_PERF
+    dd str_ms_media, 17, ACT_OPEN_MEDIA
     dd str_sep,     -2, ACT_NONE
     dd str_mw_casc, 10, ACT_CASCADE
     dd str_mw_tile, 10, ACT_TILE
@@ -3732,7 +3767,7 @@ menu_edit_items:
     dd 0, 0, 0
 
 ; Shell strings
-str_hud_line1:      db "HackOS 95 // CYBER ED. v0.12", 0
+str_hud_line1:      db "HackOS 95 // CYBER ED. v0.13", 0
 str_hud_line2:      db "IBM X41T // 32-BIT x86 ASM", 0
 str_hud_classic:    db "HackOS 95 // X41 Tablet", 0
 str_tb_start:       db "Start", 0
@@ -3750,6 +3785,7 @@ str_ms_gh:          db "Greenhouse Hub", 0
 str_ms_term:        db "Terminal Shell", 0
 str_ms_files:       db "File Manager", 0
 str_ms_perf:        db "Perf Monitor", 0
+str_ms_media:       db "Media Player 95", 0
 str_ms_set:         db "Settings", 0
 str_ms_run:         db "Run...", 0
 str_ms_abt:         db "About HackOS 95...", 0
@@ -3852,3 +3888,8 @@ str_al_top:         db "top", 0
 str_al_taskmgr:     db "taskmgr", 0
 str_al_buttons:     db "buttons", 0
 str_al_keys:        db "keys", 0
+str_al_media:       db "media", 0
+str_al_mp3:         db "mp3", 0
+str_al_play:        db "play", 0
+str_al_music:       db "music", 0
+str_al_audio:       db "audio", 0
