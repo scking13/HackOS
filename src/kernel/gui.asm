@@ -1664,8 +1664,7 @@ gui_handle_wheel:
     jmp .done
 
 .w_gem:
-    ; gem_scroll counts UP from bottom (wheel up = negative delta -> increase gem_scroll)
-    neg eax
+    ; gem_scroll offsets draw Y upward (wheel down = positive delta -> increase gem_scroll)
     imul eax, 36
     add eax, [gem_scroll]
     cmp eax, 0
@@ -1740,25 +1739,26 @@ sys_clip_paste_line:
     jz .done
     mov esi, NOTE_CLIP_ADDR
     mov eax, [ebx]                      ; current len
-    cmp eax, ecx
+    mov ebp, ecx                        ; save max chars (don't clobber with byte read!)
+    cmp eax, ebp
     jae .done
 .pl:
     test edx, edx
     jz .fin
-    cmp eax, ecx
+    cmp eax, ebp
     jae .fin
-    mov ch, [esi]
+    mov cl, [esi]
     inc esi
     dec edx
-    cmp ch, 10
+    cmp cl, 10
     je .fin
-    cmp ch, 13
+    cmp cl, 13
     je .fin
-    cmp ch, 32
+    cmp cl, 32
     jb .pl
-    cmp ch, 126
+    cmp cl, 126
     ja .pl
-    mov [edi + eax], ch
+    mov [edi + eax], cl
     inc eax
     jmp .pl
 .fin:

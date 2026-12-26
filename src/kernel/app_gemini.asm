@@ -516,19 +516,243 @@ gem_find_substr:
     clc
     ret
 
+; ----------------------------------------------------------------------------
+; OS-Wide Clipboard Helpers (shared NOTE_CLIP_ADDR = 0x008B0000)
+; ----------------------------------------------------------------------------
+; gem_do_copy: copies API key (key mode), prompt, last reply, or transcript
+gem_do_copy:
+    pushad
+    cmp byte [gem_key_mode], 1
+    jne .prompt_mode
+    cmp dword [gem_key_len], 0
+    je .empty
+    mov esi, gem_key_buf
+    call sys_clip_copy_z
+    mov dword [gem_status_ptr], str_gm_st_cp_key
+    jmp .done
+.prompt_mode:
+    cmp dword [gem_prompt_len], 0
+    je .try_reply
+    mov esi, gem_prompt_buf
+    call sys_clip_copy_z
+    mov dword [gem_status_ptr], str_gm_st_cp_pr
+    jmp .done
+.try_reply:
+    cmp byte [gem_reply_buf], 0
+    je .try_all
+    mov esi, gem_reply_buf
+    call sys_clip_copy_z
+    mov dword [gem_status_ptr], str_gm_st_cp_rep
+    jmp .done
+.try_all:
+    cmp dword [gem_log_len], 0
+    je .empty
+    call gem_copy_transcript
+    jmp .done
+.empty:
+    mov dword [gem_status_ptr], str_gm_st_nocopy
+.done:
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+
+; gem_do_cut: copies active input box to clipboard and clears it
+gem_do_cut:
+    pushad
+    cmp byte [gem_key_mode], 1
+    jne .cut_pr
+    cmp dword [gem_key_len], 0
+    je .done
+    mov esi, gem_key_buf
+    call sys_clip_copy_z
+    mov byte [gem_key_buf], 0
+    mov dword [gem_key_len], 0
+    mov dword [gem_status_ptr], str_gm_st_cut
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.cut_pr:
+    cmp dword [gem_prompt_len], 0
+    je .done
+    mov esi, gem_prompt_buf
+    call sys_clip_copy_z
+    mov byte [gem_prompt_buf], 0
+    mov dword [gem_prompt_len], 0
+    mov dword [gem_status_ptr], str_gm_st_cut
+    mov byte [gui_full_dirty], 1
+.done:
+    popad
+    ret
+
+; gem_do_paste:
+;   Key mode:    appends printable non-whitespace ASCII (33..126)
+;   Prompt mode: appends printable ASCII (32..126), turning '\n' into ' '
+gem_do_paste:
+    pushad
+    mov edx, [note_clip_len]
+    test edx, edx
+    jz .emp
+    mov esi, NOTE_CLIP_ADDR
+    cmp byte [gem_key_mode], 1
+    jne .paste_pr
+
+    ; Key mode: skip spaces/tabs/CR/LF so pasted API keys stay clean
+    mov edi, gem_key_buf
+    mov eax, [gem_key_len]
+    mov ecx, GEM_KEY_MAX - 1
+.kp_l:
+    test edx, edx
+    jz .kp_d
+    cmp eax, ecx
+    jae .kp_d
+    mov bl, [esi]
+    inc esi
+    dec edx
+    cmp bl, 33
+    jb .kp_l
+    cmp bl, 126
+    ja .kp_l
+    mov [edi + eax], bl
+    inc eax
+    jmp .kp_l
+.kp_d:
+    mov byte [edi + eax], 0
+    mov [gem_key_len], eax
+    mov dword [gem_status_ptr], str_gm_st_pasted
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+
+.paste_pr:
+    mov edi, gem_prompt_buf
+    mov eax, [gem_prompt_len]
+    mov ecx, GEM_PROMPT_MAX - 1
+.pp_l:
+    test edx, edx
+    jz .pp_d
+    cmp eax, ecx
+    jae .pp_d
+    mov bl, [esi]
+    inc esi
+    dec edx
+    cmp bl, 13
+    je .pp_l
+    cmp bl, 10
+    jne .pp_chk
+    ; Convert newline to space (avoid duplicate leading/consecutive space)
+    test eax, eax
+    jz .pp_l
+    cmp byte [edi + eax - 1], ' '
+    je .pp_l
+    mov bl, ' '
+    jmp .pp_store
+.pp_chk:
+    cmp bl, 9
+    jne .pp_rng
+    mov bl, ' '
+    jmp .pp_store
+.pp_rng:
+    cmp bl, 32
+    jb .pp_l
+    cmp bl, 126
+    ja .pp_l
+.pp_store:
+    mov [edi + eax], bl
+    inc eax
+    jmp .pp_l
+.pp_d:
+    mov byte [edi + eax], 0
+    mov [gem_prompt_len], eax
+    mov dword [gem_status_ptr], str_gm_st_pasted
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+
+.emp:
+    mov dword [gem_status_ptr], str_gm_st_empclip
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+
+; gem_copy_transcript: decodes GEMINI_BUF_ADDR into plain text at NOTE_CLIP_ADDR
+gem_copy_transcript:
+    pushad
+    mov esi, GEMINI_BUF_ADDR
+    mov edi, NOTE_CLIP_ADDR
+    xor ecx, ecx                        ; bytes written
+.ct_msg:
+    mov bl, [esi]
+    test bl, bl
+    jz .ct_done
+    inc esi
+    push esi
+    mov esi, str_gm_txt_you
+    cmp bl, 1
+    je .ct_pfx
+    mov esi, str_gm_txt_gem
+    cmp bl, 2
+    je .ct_pfx
+    mov esi, str_gm_txt_sys
+.ct_pfx:
+    lodsb
+    test al, al
+    jz .ct_pfx_d
+    cmp ecx, NOTE_MAX - 2
+    jae .ct_pfx_d
+    mov [edi], al
+    inc edi
+    inc ecx
+    jmp .ct_pfx
+.ct_pfx_d:
+    pop esi
+.ct_ch:
+    mov al, [esi]
+    test al, al
+    jz .ct_done
+    inc esi
+    cmp al, 0x1E
+    je .ct_nl
+    cmp ecx, NOTE_MAX - 2
+    jae .ct_ch
+    mov [edi], al
+    inc edi
+    inc ecx
+    jmp .ct_ch
+.ct_nl:
+    cmp ecx, NOTE_MAX - 2
+    jae .ct_msg
+    mov byte [edi], 10
+    inc edi
+    inc ecx
+    jmp .ct_msg
+.ct_done:
+    mov byte [edi], 0
+    mov [note_clip_len], ecx
+    test ecx, ecx
+    jz .ct_empty
+    mov dword [gem_status_ptr], str_gm_st_cp_all
+    jmp .ct_ret
+.ct_empty:
+    mov dword [gem_status_ptr], str_gm_st_nocopy
+.ct_ret:
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+
 ; Handle keyboard input when Gemini AI window is active
 gem_handle_key:
     pushad
     cmp byte [gem_key_mode], 1
     je .edit_key
 
-    ; OS-wide Clipboard for prompt (Ctrl+C copies prompt or last reply)
+    ; OS-wide Clipboard: Ctrl+C / Ctrl+X / Ctrl+V / Ctrl+A
     cmp al, 0x03
-    je .pr_copy
+    je .do_copy
     cmp al, 0x18
-    je .pr_cut
+    je .do_cut
     cmp al, 0x16
-    je .pr_paste
+    je .do_paste
+    cmp al, 0x01
+    je .do_cpall
     cmp al, 8
     je .pr_bs
     cmp al, 10
@@ -542,26 +766,17 @@ gem_handle_key:
     cmp al, 126
     ja .done
     jmp .pr_ins
-.pr_copy:
-    mov esi, gem_prompt_buf
-    cmp dword [gem_prompt_len], 0
-    jne .prc_go
-    mov esi, gem_reply_buf
-.prc_go:
-    call sys_clip_copy_z
+.do_copy:
+    call gem_do_copy
     jmp .done
-.pr_cut:
-    mov esi, gem_prompt_buf
-    call sys_clip_copy_z
-    mov byte [gem_prompt_buf], 0
-    mov dword [gem_prompt_len], 0
-    mov byte [gui_full_dirty], 1
+.do_cut:
+    call gem_do_cut
     jmp .done
-.pr_paste:
-    mov edi, gem_prompt_buf
-    mov ebx, gem_prompt_len
-    mov ecx, GEM_PROMPT_MAX - 1
-    call sys_clip_paste_line
+.do_paste:
+    call gem_do_paste
+    jmp .done
+.do_cpall:
+    call gem_copy_transcript
     jmp .done
 .pr_ins:
     mov ecx, [gem_prompt_len]
@@ -607,12 +822,16 @@ gem_handle_key:
     jmp .done
 
 .edit_key:
+    cmp al, 27                          ; Esc exits key edit mode
+    je .k_esc
     cmp al, 0x03
-    je .k_copy
+    je .do_copy
     cmp al, 0x18
-    je .k_cut
+    je .do_cut
     cmp al, 0x16
-    je .k_paste
+    je .do_paste
+    cmp al, 0x01
+    je .do_cpall
     cmp al, 8
     je .k_bs
     cmp al, 10
@@ -622,22 +841,9 @@ gem_handle_key:
     cmp al, 126
     ja .done
     jmp .k_ins
-.k_copy:
-    mov esi, gem_key_buf
-    call sys_clip_copy_z
-    jmp .done
-.k_cut:
-    mov esi, gem_key_buf
-    call sys_clip_copy_z
-    mov byte [gem_key_buf], 0
-    mov dword [gem_key_len], 0
+.k_esc:
+    mov byte [gem_key_mode], 0
     mov byte [gui_full_dirty], 1
-    jmp .done
-.k_paste:
-    mov edi, gem_key_buf
-    mov ebx, gem_key_len
-    mov ecx, GEM_KEY_MAX - 1
-    call sys_clip_paste_line
     jmp .done
 .k_ins:
     mov ecx, [gem_key_len]
@@ -673,7 +879,7 @@ gem_handle_click:
     cmp ebx, 6
     jl .done
     cmp ebx, 28
-    jge .chk_bottom
+    jge .chk_status_btns
 
     ; [Model] cycle x in [186..348)
     cmp eax, 186
@@ -738,14 +944,50 @@ gem_handle_click:
     mov byte [gui_full_dirty], 1
     jmp .done
 
+.chk_status_btns:
+    ; Status strip clipboard buttons y in [35..55): [Copy] [Paste] [CpAll]
+    cmp ebx, 35
+    jl .done
+    cmp ebx, 55
+    jge .chk_bottom
+    mov ecx, [cli_w]
+    sub ecx, 170                        ; [Copy] left edge
+    cmp eax, ecx
+    jl .done
+    add ecx, 48                         ; [Copy] right edge
+    cmp eax, ecx
+    jl .sb_copy
+    add ecx, 4                          ; [Paste] left edge
+    cmp eax, ecx
+    jl .done
+    add ecx, 54                         ; [Paste] right edge
+    cmp eax, ecx
+    jl .sb_paste
+    add ecx, 4                          ; [CpAll] left edge
+    cmp eax, ecx
+    jl .done
+    add ecx, 54                         ; [CpAll] right edge
+    cmp eax, ecx
+    jge .done
+    call gem_copy_transcript
+    jmp .done
+.sb_copy:
+    call gem_do_copy
+    jmp .done
+.sb_paste:
+    call gem_do_paste
+    jmp .done
+
 .chk_bottom:
-    ; Bottom [SEND] button y >= [cli_h] - 32
+    ; Bottom [SEND]/[SAVE] button y >= [cli_h] - 34, anchored to cli_w - 76
     mov edx, [cli_h]
     sub edx, 34
     cmp ebx, edx
     jl .done
-    cmp eax, 490
-    jl .focus_pr
+    mov ecx, [cli_w]
+    sub ecx, 76
+    cmp eax, ecx
+    jl .done
     cmp byte [gem_key_mode], 1
     je .save_k_btn
     cmp dword [gem_prompt_len], 0
@@ -761,9 +1003,6 @@ gem_handle_click:
     mov byte [gem_key_mode], 0
     mov byte [gui_full_dirty], 1
     jmp .done
-.focus_pr:
-    mov byte [gem_key_mode], 0
-    mov byte [gui_full_dirty], 1
 .done:
     popad
     ret
@@ -835,11 +1074,11 @@ draw_client_gemini:
     mov esi, str_wb_dn
     call diag_draw_btn
 
-    ; Status strip (y=36..54)
+    ; Status strip (y=35..55) with right-aligned [Copy] [Paste] [CpAll] buttons
     mov eax, [cli_x]
     add eax, 8
     mov ebx, [cli_y]
-    add ebx, 38
+    add ebx, 37
     mov esi, str_gm_led
     mov edi, 0x0050E890
     cmp dword [gem_key_len], 8
@@ -847,10 +1086,39 @@ draw_client_gemini:
     mov edi, 0x00FFB800
 .ld_d:
     call gfx_draw_string
-    add eax, 20
+    add eax, 16
+    mov ecx, [cli_w]
+    sub ecx, 200
+    cmp ecx, 64
+    jge .st_w_ok
+    mov ecx, 64
+.st_w_ok:
+    shr ecx, 3
     mov esi, [gem_status_ptr]
     mov edi, 0x00A0C8E0
-    call gfx_draw_string
+    call gfx_draw_string_trunc
+
+    ; Compact clipboard action buttons on status strip
+    mov eax, [cli_w]
+    sub eax, 170
+    mov ebx, 35
+    mov ecx, 48
+    mov esi, str_gm_b_copy
+    call gem_draw_sbtn
+
+    mov eax, [cli_w]
+    sub eax, 118
+    mov ebx, 35
+    mov ecx, 54
+    mov esi, str_gm_b_paste
+    call gem_draw_sbtn
+
+    mov eax, [cli_w]
+    sub eax, 60
+    mov ebx, 35
+    mov ecx, 54
+    mov esi, str_gm_b_cpall
+    call gem_draw_sbtn
 
     ; Subtle scanline grid in chat viewport
     mov eax, [cli_x]
@@ -1021,8 +1289,24 @@ draw_client_gemini:
     call gfx_draw_string
     add eax, 64
     mov esi, gem_key_buf
+    mov edx, [gem_key_len]
+    cmp edx, 48
+    jbe .ki_d
+    add esi, edx
+    sub esi, 48
+    mov edx, 48
+.ki_d:
     mov edi, 0x0050E890
     call gfx_draw_string
+    cmp dword [cur_win_active], 1
+    jne .send_btn
+    cmp byte [cursor_blink], 1
+    jne .send_btn
+    lea eax, [eax + edx*8]
+    mov ecx, 2
+    mov edx, 16
+    mov esi, 0x00FF2090
+    call gfx_fill_rect
 
 .send_btn:
     mov eax, [cli_w]
@@ -1036,6 +1320,25 @@ draw_client_gemini:
     mov esi, str_gm_b_svk
 .sb_d:
     call diag_draw_btn
+    popad
+    ret
+
+; Compact 19px-tall status-strip button (client-relative EAX=x, EBX=y, ECX=w, ESI=label)
+gem_draw_sbtn:
+    pushad
+    add eax, [cli_x]
+    add ebx, [cli_y]
+    mov edx, 19
+    push esi
+    mov esi, 0x00132436
+    call gfx_fill_rect
+    mov esi, 0x0000A8C8
+    call gfx_rect_outline
+    pop esi
+    add eax, 6
+    add ebx, 2
+    mov edi, 0x00E0F8FF
+    call gfx_draw_string
     popad
     ret
 
@@ -1090,14 +1393,20 @@ str_gm_b_new:       db "New", 0
 str_gm_b_save:      db "Save", 0
 str_gm_b_send:      db "SEND", 0
 str_gm_b_svk:       db "SAVE", 0
+str_gm_b_copy:      db "Copy", 0
+str_gm_b_paste:     db "Paste", 0
+str_gm_b_cpall:     db "CpAll", 0
 str_gm_pr_pfx:      db "> ", 0
 str_gm_key_pfx:     db "API KEY:", 0
 str_gm_pfx_you:     db "YOU > ", 0
 str_gm_pfx_gem:     db "GEM > ", 0
 str_gm_pfx_sys:     db "SYS > ", 0
+str_gm_txt_you:     db "YOU: ", 0
+str_gm_txt_gem:     db "GEM: ", 0
+str_gm_txt_sys:     db "SYS: ", 0
 
 str_gm_ban1:        db "NEURAL LINK INITIALIZED // TLS 1.3 NATIVE X25519+AES-128-GCM", 0
-str_gm_ban2:        db "Click [Key] to paste your Gemini API key (saved to gemini.key).", 0
+str_gm_ban2:        db "Click [Key] + [Paste]/Ctrl+V for API key. Right-click for Cut/Copy/Paste.", 0
 str_gm_st_nokey:    db "NO API KEY - click [Key] or run 'gemini key <AIza...>'", 0
 str_gm_st_ready:    db "ONLINE // TLS 1.3 READY", 0
 str_gm_st_think:    db "TRANSMITTING OVER TLS 1.3...", 0
@@ -1106,6 +1415,14 @@ str_gm_st_new:      db "NEW SESSION STARTED", 0
 str_gm_st_keysav:   db "API key saved to HackFS gemini.key", 0
 str_gm_st_logsav:   db "Transcript exported to gemini.log", 0
 str_gm_st_nofs:     db "Format HackFS to save key/log", 0
+str_gm_st_cp_key:   db "Copied API key to clipboard", 0
+str_gm_st_cp_pr:    db "Copied prompt to clipboard", 0
+str_gm_st_cp_rep:   db "Copied last reply to clipboard", 0
+str_gm_st_cp_all:   db "Copied transcript to clipboard", 0
+str_gm_st_cut:      db "Cut to clipboard", 0
+str_gm_st_pasted:   db "Pasted from clipboard", 0
+str_gm_st_empclip:  db "Clipboard is empty", 0
+str_gm_st_nocopy:   db "Nothing to copy", 0
 str_gm_err_nokey:   db "Set an API key first ([Key] or 'gemini key <key>').", 0
 str_gm_err_dns:     db "DNS lookup failed for generativelanguage.googleapis.com", 0
 str_gm_err_json:    db "Could not parse Gemini JSON response.", 0
