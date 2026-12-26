@@ -2,7 +2,7 @@
 ; HackOS Kernel - Cyber 3.11 / Classic 3.11 Window Manager (v0.2)
 ; ============================================================================
 
-WIN_COUNT       equ 8
+WIN_COUNT       equ 9
 WIN_PROGMGR     equ 0
 WIN_CALENDAR    equ 1
 WIN_DIAG        equ 2
@@ -11,6 +11,7 @@ WIN_PAINT       equ 4
 WIN_TERM        equ 5
 WIN_WEB         equ 6
 WIN_FILES       equ 7
+WIN_GEMINI      equ 8
 
 WIN_STRUCT_SZ   equ 32
 WF_X            equ 0
@@ -216,6 +217,8 @@ gui_handle_key:
     je .to_web
     cmp dl, WIN_FILES
     je .to_files
+    cmp dl, WIN_GEMINI
+    je .to_gemini
     jmp .done
 
 .to_cal:
@@ -232,6 +235,9 @@ gui_handle_key:
     jmp .done
 .to_files:
     call files_handle_key
+    jmp .done
+.to_gemini:
+    call gem_handle_key
     jmp .done
 
 .to_note:
@@ -414,6 +420,8 @@ gui_handle_mouse:
     je .click_web
     cmp dl, WIN_FILES
     je .click_files
+    cmp dl, WIN_GEMINI
+    je .click_gemini
     cmp dl, WIN_NOTEPAD
     je .click_note
     jmp .done
@@ -449,8 +457,8 @@ gui_handle_mouse:
     call win_restore_and_focus
     jmp .done
 .pm_row2:
-    cmp ebx, 148
-    jge .done
+    cmp ebx, 134
+    jge .pm_gem_bar
     cmp eax, 10
     jl .done
     cmp eax, 100
@@ -476,6 +484,14 @@ gui_handle_mouse:
     mov edi, WIN_PAINT
     call win_restore_and_focus
     jmp .done
+.pm_gem_bar:
+    cmp ebx, 138
+    jl .done
+    cmp ebx, 170
+    jge .done
+    mov edi, WIN_GEMINI
+    call win_restore_and_focus
+    jmp .done
 
 .click_cal:
     call cal_handle_click
@@ -491,6 +507,10 @@ gui_handle_mouse:
 
 .click_files:
     call files_handle_click
+    jmp .done
+
+.click_gemini:
+    call gem_handle_click
     jmp .done
 
 .click_note:
@@ -604,62 +624,69 @@ handle_deck_click:
     pushad
     cmp eax, 4
     jl .done
-    cmp eax, 46
+    cmp eax, 43
     jge .d1
     mov edi, WIN_PROGMGR
     call win_restore_and_focus
     mov byte [gui_full_dirty], 1
     jmp .done
 .d1:
-    cmp eax, 84
+    cmp eax, 78
     jge .d2
     mov edi, WIN_CALENDAR
     call win_restore_and_focus
     mov byte [gui_full_dirty], 1
     jmp .done
 .d2:
-    cmp eax, 130
+    cmp eax, 121
     jge .d3
     mov edi, WIN_DIAG
     call win_restore_and_focus
     mov byte [gui_full_dirty], 1
     jmp .done
 .d3:
-    cmp eax, 176
+    cmp eax, 164
     jge .d4
     mov edi, WIN_TERM
     call win_restore_and_focus
     mov byte [gui_full_dirty], 1
     jmp .done
 .d4:
-    cmp eax, 216
+    cmp eax, 201
     jge .d5
     mov edi, WIN_WEB
     call win_restore_and_focus
     mov byte [gui_full_dirty], 1
     jmp .done
 .d5:
-    cmp eax, 262
+    cmp eax, 242
     jge .d6
     mov edi, WIN_FILES
     call win_restore_and_focus
     mov byte [gui_full_dirty], 1
     jmp .done
 .d6:
-    cmp eax, 308
+    cmp eax, 281
     jge .d7
-    mov edi, WIN_NOTEPAD
+    mov edi, WIN_GEMINI
     call win_restore_and_focus
     mov byte [gui_full_dirty], 1
     jmp .done
 .d7:
-    cmp eax, 360
+    cmp eax, 324
     jge .d8
-    mov edi, WIN_PAINT
+    mov edi, WIN_NOTEPAD
     call win_restore_and_focus
     mov byte [gui_full_dirty], 1
     jmp .done
 .d8:
+    cmp eax, 361
+    jge .d9
+    mov edi, WIN_PAINT
+    call win_restore_and_focus
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.d9:
     cmp eax, 422
     jge .done
     xor byte [theme_id], 1
@@ -1015,49 +1042,54 @@ draw_top_deck:
     mov esi, [thm_accent]
     call gfx_hline
 
-    ; Launcher buttons (8 apps + theme toggle fit cleanly in <= 422px)
+    ; Launcher buttons (9 apps + theme toggle fit cleanly in <= 422px)
     mov eax, 4
-    mov ecx, 42
+    mov ecx, 38
     mov esi, str_dk_pm
     call draw_deck_btn
 
-    mov eax, 50
-    mov ecx, 34
+    mov eax, 45
+    mov ecx, 32
     mov esi, str_dk_cal
     call draw_deck_btn
 
-    mov eax, 88
-    mov ecx, 42
+    mov eax, 80
+    mov ecx, 40
     mov esi, str_dk_diag
     call draw_deck_btn
 
-    mov eax, 134
-    mov ecx, 42
+    mov eax, 123
+    mov ecx, 40
     mov esi, str_dk_term
     call draw_deck_btn
 
-    mov eax, 180
-    mov ecx, 36
+    mov eax, 166
+    mov ecx, 34
     mov esi, str_dk_web
     call draw_deck_btn
 
-    mov eax, 220
-    mov ecx, 42
+    mov eax, 203
+    mov ecx, 38
     mov esi, str_dk_file
     call draw_deck_btn
 
-    mov eax, 266
-    mov ecx, 42
+    mov eax, 244
+    mov ecx, 36
+    mov esi, str_dk_gem
+    call draw_deck_btn
+
+    mov eax, 283
+    mov ecx, 40
     mov esi, str_dk_note
     call draw_deck_btn
 
-    mov eax, 312
-    mov ecx, 48
+    mov eax, 326
+    mov ecx, 34
     mov esi, str_dk_paint
     call draw_deck_btn
 
     mov eax, 364
-    mov ecx, 58
+    mov ecx, 56
     mov esi, str_dk_thm_cyber
     cmp byte [theme_id], 0
     je .dk_t
@@ -1449,6 +1481,8 @@ draw_window:
     je draw_client_web
     cmp edi, WIN_FILES
     je draw_client_files
+    cmp edi, WIN_GEMINI
+    je draw_client_gemini
     popad
     ret
 
@@ -1559,6 +1593,23 @@ draw_client_progmgr:
     add ebx, 108
     mov esi, str_ico_paint
     mov edi, [thm_panel_fg]
+    call gfx_draw_string
+
+    ; Featured Cyberpunk Gemini AI Neural Link bar (y=138..168)
+    mov eax, [cli_x]
+    add eax, 14
+    mov ebx, [cli_y]
+    add ebx, 138
+    mov ecx, 366
+    mov edx, 30
+    mov esi, 0x000B1320
+    call gfx_fill_rect
+    mov esi, 0x00FF2090
+    call gfx_rect_outline
+    add eax, 14
+    add ebx, 7
+    mov esi, str_ico_gem_bar
+    mov edi, 0x0000F0FF
     call gfx_draw_string
 
     popad
@@ -2037,11 +2088,11 @@ note_max_cols:    dd 40
 note_cur_x:       dd 0
 note_cur_y:       dd 0
 
-z_order:          db WIN_FILES, WIN_WEB, WIN_TERM, WIN_PAINT, WIN_NOTEPAD, WIN_PROGMGR, WIN_DIAG, WIN_CALENDAR
+z_order:          db WIN_GEMINI, WIN_FILES, WIN_WEB, WIN_TERM, WIN_PAINT, WIN_NOTEPAD, WIN_PROGMGR, WIN_DIAG, WIN_CALENDAR
 
 win_table:
     ; 0: Program Manager
-    dd 20, 520, 404, 198
+    dd 20, 496, 404, 232
     db 1, 0, 0, 0
     dd str_title_prog, 0, 0
     ; 1: Cyber Calendar
@@ -2072,6 +2123,10 @@ win_table:
     dd 110, 90, 510, 390
     db 0, 0, 0, 0
     dd str_title_files, 0, 0
+    ; 8: Gemini AI Neural Link
+    dd 220, 68, 580, 440
+    db 0, 0, 0, 0
+    dd str_title_gemini, 0, 0
 
 win_saved_rects:
     times (WIN_COUNT * 4) dd 0
@@ -2088,8 +2143,9 @@ str_title_paint:  db "Paintbrush", 0
 str_title_term:   db "Terminal", 0
 str_title_web:    db "Cyber Browser", 0
 str_title_files:  db "File Manager", 0
+str_title_gemini: db "GEMINI // NEURAL LINK", 0
 str_menubar:      db "File  Options  Window  Help", 0
-str_corner_badge: db "HackOS v0.7 // X41T", 0
+str_corner_badge: db "HackOS v0.8 // X41T", 0
 
 str_dk_pm:        db "Prog", 0
 str_dk_cal:       db "Cal", 0
@@ -2097,8 +2153,10 @@ str_dk_diag:      db "Diag", 0
 str_dk_term:      db "Term", 0
 str_dk_web:       db "Web", 0
 str_dk_file:      db "File", 0
+str_dk_gem:       db "Gem", 0
 str_dk_note:      db "Note", 0
-str_dk_paint:     db "Paint", 0
+str_ico_gem_bar:  db "[*] GEMINI AI // NEURAL LINK (TLS 1.3)", 0
+str_dk_paint:     db "Pnt", 0
 str_dk_thm_cyber: db "CYBER", 0
 str_dk_thm_311:   db "3.11 ", 0
 str_dk_pen_on:    db "PEN:ON", 0

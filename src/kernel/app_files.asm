@@ -214,8 +214,30 @@ files_handle_click:
     cmp eax, 10
     jl .done
     cmp eax, 310
-    jge .done
+    jge .chk_inst_btn
     mov byte [files_in_focus], 1
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.chk_inst_btn:
+    ; [InstHDD] / [CONF HDD?] x in [384..486)
+    cmp eax, 384
+    jl .done
+    cmp eax, 486
+    jge .done
+    cmp byte [files_inst_arm], 1
+    je .do_inst_hdd
+    mov byte [files_inst_arm], 1
+    mov dword [files_status_ptr], str_fm_inst_arm
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.do_inst_hdd:
+    mov byte [files_inst_arm], 0
+    xor eax, eax
+    call hdd_install_to_drive
+    mov eax, [hi_status_ptr]
+    mov [files_status_ptr], eax
+    mov dword [files_sel_idx], 0
+    mov dword [files_scroll], 0
     mov byte [gui_full_dirty], 1
     jmp .done
 
@@ -599,12 +621,22 @@ draw_client_files:
     call gfx_fill_rect
 .fi_lbl:
     mov eax, [cli_x]
-    add eax, 320
+    add eax, 316
     mov ebx, [cli_y]
     add ebx, 81
     mov esi, str_fm_new_hint
     mov edi, 0x007090A0
     call gfx_draw_string
+
+    mov eax, 384
+    mov ebx, 76
+    mov ecx, 102
+    mov esi, str_fm_b_inst
+    cmp byte [files_inst_arm], 1
+    jne .in_btn_d
+    mov esi, str_fm_b_icnf
+.in_btn_d:
+    call diag_draw_btn
 
     ; File list box (y=108..298)
     mov eax, [cli_x]
@@ -749,6 +781,7 @@ files_sel_idx:      dd 0
 files_scroll:       dd 0
 files_in_focus:     db 0
 files_fmt_arm:      db 0
+files_inst_arm:     db 0
 files_in_len:       dd 0
 files_in_buf:       times 36 db 0
 files_status_ptr:   dd str_fm_ready
@@ -767,7 +800,10 @@ str_fm_b_save:      db "SaveAll", 0
 str_fm_b_ref:       db "Refresh", 0
 str_fm_b_fmt:       db "Format", 0
 str_fm_b_conf:      db "CONFIRM?", 0
-str_fm_new_hint:    db "New filename + Enter", 0
+str_fm_b_inst:      db "InstHDD", 0
+str_fm_b_icnf:      db "CONF HDD?", 0
+str_fm_new_hint:    db "+Enter", 0
+str_fm_inst_arm:    db "WARN: Click [CONF HDD?] to erase/install HDD0!", 0
 
 str_ft_sys:         db "SYS", 0
 str_ft_htm:         db "HTM", 0

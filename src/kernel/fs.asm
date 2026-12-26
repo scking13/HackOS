@@ -570,6 +570,10 @@ fs_save_all_state:
     call fs_save_wacom
     call fs_save_calendar
     call fs_save_notes
+    cmp dword [gem_key_len], 0
+    je .sg_done
+    call gem_save_key
+.sg_done:
     ret
 
 fs_load_all_state:

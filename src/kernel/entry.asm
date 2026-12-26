@@ -12,6 +12,12 @@ kernel_entry:
     cld
     mov esp, KERNEL_STACK
 
+    ; Snapshot pristine kernel (256 KB) before any globals are mutated (for HDD installer)
+    mov esi, KERNEL_LOAD
+    mov edi, KERNEL_CLEAN_COPY
+    mov ecx, 65536
+    rep movsd
+
     ; Initialize hardware & OS subsystems
     call gfx_init
     call sound_init
@@ -32,6 +38,7 @@ kernel_entry:
     call gui_init
     call fs_init
     call fs_load_all_state
+    call gem_init
 
     ; Initial render before enabling interrupts
     call gui_render_scene
@@ -124,4 +131,6 @@ main_loop:
 %include "src/kernel/ata.asm"
 %include "src/kernel/fs.asm"
 %include "src/kernel/app_files.asm"
+%include "src/kernel/app_gemini.asm"
+%include "src/kernel/hdd_install.asm"
 %include "src/kernel/gui.asm"

@@ -1,7 +1,7 @@
-# HackOS v0.6 — Technical Reference Manual
+# HackOS v0.8 — Technical Reference Manual
 
-> **Milestone Baseline:** Built on proven real-hardware **v0.5.4** (`v0.5.4-internet-ok`) — adds **256 KB kernel budget**, **ATA/IDE PIO LBA28** driver, **HackFS v1** persistent flat filesystem, **File Manager** GUI app, and automatic state persistence (`wifi.cfg`, `wacom.cal`, `calendar.dat`, `notes.txt`).
-> **Git Tags:** `v0.5.4-internet-ok` (proven X41 internet) → `v0.6.0-storage-fs` (current) | **Golden Image:** `archives/hackos-v0.5.4-working-internet.img`
+> **Milestone Baseline:** Built on proven real-hardware **v0.5.4** (`v0.5.4-internet-ok`) — adds **256 KB kernel budget**, **ATA/IDE PIO LBA28 + HackFS v1 (`v0.6.0-storage-fs`)**, **Pure-Assembly TLS 1.3 + Rich Cyber Browser (`v0.7.0-tls-web`)**, and **Cyberpunk Gemini AI Neural Link + Interactive HDD Installer (`v0.8.0-gemini-hdd`)**.
+> **Git Tags:** `v0.5.4-internet-ok` → `v0.6.0-storage-fs` → `v0.7.0-tls-web` → `v0.8.0-gemini-hdd` | **Golden Image:** `archives/hackos-v0.5.4-working-internet.img`
 
 ---
 
@@ -16,7 +16,7 @@
 | :--- | ---: | ---: | :--- |
 | `build/mbr.bin` | `512` B | `512` B (exact) | Untouched since v0.1; proven on real X41 Tablet BIOS USB-HDD |
 | `build/stage2.bin` | `1,099` B | `8,192` B (16 sectors) | Real-mode loader, VBE, font, A20, PM switch |
-| `build/kernel.bin` | `77,304` B | `262,144` B (512 sectors) | **184,840 B free headroom** (~180.5 KB) |
+| `build/kernel.bin` | `118,156` B | `262,144` B (512 sectors) | **143,988 B free headroom** (~140.6 KB) |
 | `firmware/ipw2200-bss.fw` | `191,154` B | `196,608` B (384 sectors) | Official Intel/Debian `v3.0` (`OLD=1.0`, `VER=3.0`, `BOOT=6464`, `UCODE=16254`, `MAIN=168420`) |
 | `build/hackos.img` | `1,474,560` B | `1,474,560` B (2,880 sectors) | Raw 1.44 MB-sized image flashed via Rufus DD mode |
 

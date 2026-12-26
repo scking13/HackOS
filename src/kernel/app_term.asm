@@ -1129,6 +1129,180 @@ cmd_save:
     call term_print
     ret
 
+cmd_install:
+    ; Check args: empty -> list drives & warn
+    cmp byte [esi], 0
+    je .list_drives
+    ; Check "YES" (drive 0)
+    mov edi, str_fmt_yes
+    call str_icmp_eq
+    jc .inst_0
+    ; Check "<digit> YES"
+    mov al, [esi]
+    cmp al, '0'
+    jb .list_drives
+    cmp al, '2'
+    ja .list_drives
+    sub al, '0'
+    movzx ebx, al
+    inc esi
+    cmp byte [esi], ' '
+    jne .list_drives
+.sp:
+    inc esi
+    cmp byte [esi], ' '
+    je .sp
+    mov edi, str_fmt_yes
+    call str_icmp_eq
+    jnc .list_drives
+    mov eax, ebx
+    jmp .do_inst
+.inst_0:
+    xor eax, eax
+.do_inst:
+    push eax
+    mov esi, str_inst_start
+    mov al, 1
+    call term_print
+    call term_live_flush
+    pop eax
+    call hdd_install_to_drive
+    jnc .inst_err
+    mov esi, [hi_status_ptr]
+    mov al, 2
+    call term_print
+    ret
+.inst_err:
+    mov esi, [hi_status_ptr]
+    mov al, 4
+    call term_print
+    ret
+
+.list_drives:
+    mov esi, str_inst_hdr
+    mov al, 1
+    call term_print
+    cmp byte [ata_drive_count], 0
+    jne .ld_lp
+    mov esi, str_hi_nodrv
+    mov al, 4
+    call term_print
+    ret
+.ld_lp:
+    xor ecx, ecx
+.ld_i:
+    movzx eax, byte [ata_drive_count]
+    cmp ecx, eax
+    jae .ld_warn
+    imul ebx, ecx, ATA_DRV_SZ
+    add ebx, ata_drive_table
+    ; Format "  <idx>: <model> (<MB> MB)" in term_tmp_line
+    mov edi, term_tmp_line
+    mov byte [edi + 0], ' '
+    mov byte [edi + 1], ' '
+    mov al, cl
+    add al, '0'
+    mov [edi + 2], al
+    mov word [edi + 3], ': '
+    add edi, 5
+    push esi
+    lea esi, [ebx + 16]
+    call copy_z_adv
+    mov word [edi], ' ('
+    add edi, 2
+    mov eax, [ebx + 12]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov dword [edi], ' MB)'
+    mov byte [edi + 4], 0
+    pop esi
+    push esi
+    push ecx
+    mov esi, term_tmp_line
+    mov al, 0
+    call term_print
+    pop ecx
+    pop esi
+    inc ecx
+    jmp .ld_i
+.ld_warn:
+    mov esi, str_inst_warn
+    mov al, 3
+    call term_print
+    ret
+
+cmd_gemini:
+    cmp byte [esi], 0
+    jne .g_arg
+    mov edi, WIN_GEMINI
+    call win_restore_and_focus
+    mov byte [gui_full_dirty], 1
+    ret
+.g_arg:
+    mov edi, str_gs_key
+    call str_prefix_ci
+    jc .g_key
+    mov edi, str_gs_mod
+    call str_prefix_ci
+    jc .g_mod
+    mov edi, str_gs_ask
+    call str_prefix_ci
+    jc .g_ask
+    mov esi, str_gm_usage
+    mov al, 3
+    call term_print
+    ret
+.g_key:
+    add esi, 4
+    mov edi, gem_key_buf
+    xor ecx, ecx
+.gk_cp:
+    lodsb
+    test al, al
+    jz .gk_d
+    cmp al, ' '
+    je .gk_d
+    cmp ecx, GEM_KEY_MAX - 1
+    jae .gk_d
+    mov [edi], al
+    inc edi
+    inc ecx
+    jmp .gk_cp
+.gk_d:
+    mov byte [edi], 0
+    mov [gem_key_len], ecx
+    call gem_save_key
+    mov esi, str_gm_st_keysav
+    mov al, 2
+    call term_print
+    ret
+.g_mod:
+    add esi, 6
+    mov al, [esi]
+    sub al, '0'
+    cmp al, 3
+    ja .gm_bad
+    movzx eax, al
+    mov [gem_model_idx], eax
+    call gem_get_model_ptr
+    mov al, 2
+    call term_print
+    ret
+.gm_bad:
+    mov esi, str_gm_usage
+    mov al, 3
+    call term_print
+    ret
+.g_ask:
+    add esi, 4
+    call gem_send_prompt
+    mov esi, gem_reply_buf
+    mov al, 1
+    call term_print
+    ret
+
 cmd_tls:
     push esi
     cmp byte [tls_selftest_ok], 1
@@ -1156,7 +1330,7 @@ cmd_tls:
     ret
 .t_probe:
     mov edi, term_tmp_name
-    mov ecx, 31
+    mov ecx, 60
 .t_cp:
     lodsb
     test al, al
@@ -1303,7 +1477,7 @@ ping_recv_cnt:  dd 0
 term_in_buf:    times 64 db 0
 term_last_cmd:  times 64 db 0
 term_tmp_line:  times 96 db 0
-term_tmp_name:  times 36 db 0
+term_tmp_name:  times 68 db 0
 
 term_colors:
     dd 0x00E0F0FF                       ; 0: white
@@ -1318,6 +1492,8 @@ term_cmd_table:
     dd str_c_ifc,    cmd_ifconfig,  str_h_ifc
     dd str_c_wifi,   cmd_wifi,      str_h_wifi
     dd str_c_tls,    cmd_tls,       str_h_tls
+    dd str_c_gem,    cmd_gemini,    str_h_gem
+    dd str_c_inst,   cmd_install,   str_h_inst
     dd str_c_dhcp,   cmd_dhcp,      str_h_dhcp
     dd str_c_ns,     cmd_nslookup,  str_h_ns
     dd str_c_arp,    cmd_arp,       str_h_arp
@@ -1429,7 +1605,18 @@ str_h_cls:      db "clear screen", 0
 str_c_reb:      db "reboot", 0
 str_h_reb:      db "restart machine", 0
 
-str_tm_ban1:    db "HackOS Shell v0.6 // HackFS + WPA2 + TCP", 0
+str_tm_ban1:    db "HackOS Shell v0.8 // TLS 1.3 + Gemini + HackFS", 0
+str_c_gem:      db "gemini", 0
+str_h_gem:      db "[key <k>|model <0-3>|ask <p>]", 0
+str_c_inst:     db "install", 0
+str_h_inst:     db "[idx] YES - install to HDD", 0
+str_gs_key:     db "key ", 0
+str_gs_mod:     db "model ", 0
+str_gs_ask:     db "ask ", 0
+str_gm_usage:   db "Usage: gemini [key <k>|model <0-3>|ask <p>]", 0
+str_inst_hdr:   db "Detected ATA/IDE Drives:", 0
+str_inst_warn:  db "WARNING: Erases HDD! Run 'install [idx] YES'", 0
+str_inst_start: db "Installing HackOS + verifying read-back...", 0
 str_tm_ban2:    db "Intel e1000 + ICMP Ping + HTTP/1.0 Ready", 0
 str_tm_ban3:    db "Type 'help' for commands.", 0
 str_tm_prompt:  db "hackos:/$ ", 0

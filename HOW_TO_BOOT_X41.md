@@ -1,28 +1,29 @@
-# Booting HackOS v0.6 ("256 KB KERNEL + ATA/IDE + HACKFS v1 + FILE MANAGER") on an IBM ThinkPad X41 Tablet
+# Booting & Installing HackOS v0.8 ("TLS 1.3 + RICH BROWSER + GEMINI AI + HDD INSTALLER") on an IBM ThinkPad X41 Tablet
 
-HackOS is a pure **32-bit x86 NASM Assembly** operating system with:
-- Dual-theme **Cyber 3.11 / Classic 3.11** desktop & fast 16×24 cursor blitting (2×4 Program Manager)
-- **256 KB Kernel** headroom (still keeping the proven X41 MBR untouched!)
-- **ATA/IDE PIO LBA28** hard drive driver & **HackFS v1** persistent flat filesystem (`LBA 1024+`)
-- **File Manager** GUI app (`[Open]`, `[New]`, `[Del]`, `[SaveAll]`, `[Refresh]`, 2-click `[Format]`)
-- Automatic persistence for **Wi-Fi credentials (`wifi.cfg`)**, **Wacom calibration (`wacom.cal`)**, **Calendar (`calendar.dat`)**, and **Notepad (`notes.txt`)**
-- Precision **Wacom `WACF004`** serial stylus driver (with 2-point `Calib` wizard!)
-- **Intel PRO/Wireless 2915ABG (`8086:4224`)** driver with embedded `ipw2200-bss.fw` v3.0 firmware (dual-band 2.4 + 5 GHz scan, 4-way WPA2-PSK EAPOL handshake, software AES-128-CCMP with QoS header support)
-- **Live interactive Wi-Fi setup** (default SSID **`Barnlink`** with capital `B`, password **`cedargrove`**, plus live 4096-iteration `PBKDF2-HMAC-SHA1` in assembly!)
-- Bare-metal **Intel e1000** + **iwi2915** network bridge (**ARP / IPv4 / ICMP `ping` / UDP DHCP / UDP DNS / TCP / HTTP/1.0 with redirects**)
-- Extensible **Terminal** (`diskinfo`, `format YES`, `ls`, `cat`, `write`, `rm`, `save`, `wifi`, `dhcp`, `nslookup`, `ping`, `ifconfig`, `arp`, `browse`, `calibrate`, `help`, etc.)
-- **Cyber HTML Web Browser** (direct URL typing, `file://index.htm` local HackFS pages, `[X]` clear button, HTTP `301`/`302` redirects, raw `[HTML]` editor)
-- **Smart Cyber Calendar** (live CMOS RTC) + **4-tab System Diagnostics** + **PC Speaker chimes**
+HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% standalone on the **IBM ThinkPad X41 Tablet**:
+- Dual-theme **Cyber 3.11 / Classic 3.11** desktop (9 apps + featured Gemini AI bar in Program Manager)
+- **256 KB Kernel** headroom (proven X41 `src/boot/mbr.asm` untouched!)
+- **Pure-Assembly TLS 1.3** (`X25519` + `SHA-256` + `HKDF-SHA256` + `AES-128-GCM`, RFC 8446 — NO proxy needed!)
+- **Rich Cyber Browser** (`620×450`, native `https://` + `http://` + `file://`, 4-hop redirects, clickable `<a href>` links, tables, blockquotes, inline search forms, extended entities, scrollbar, Back/Forward history, persistent HackFS `bookmarks.txt`)
+- **Cyberpunk Gemini AI Neural Link** (`POST https://generativelanguage.googleapis.com/v1/interactions`, default `gemini-helium`, switcher for `gemini-4-neon`, `gemini-4-carbon`, `gemini-3.5-flash-lite`, multi-turn `previous_interaction_id`, HackFS `gemini.key` & `gemini.log`)
+- **ATA/IDE PIO LBA28** multi-drive driver + **HackFS v1** persistent flat filesystem + **File Manager** GUI
+- **Interactive HDD Installer** (writes MBR + Stage 2 + pristine kernel + 2915ABG firmware + HackFS to internal X41 PATA HDD with read-back verification)
+- **Wacom `WACF004`** serial stylus driver + 2-point `Calib` wizard
+- **Intel PRO/Wireless 2915ABG (`8086:4224`)** WPA2-PSK (AES-128-CCMP) + embedded `ipw2200-bss.fw` v3.0
+- **Smart Cyber Calendar** + **4-tab System Diagnostics** + **Terminal** + **Notepad** + **Paintbrush**
 
 ---
 
-## 1. What's New in v0.6
+## 1. What's New in v0.7 & v0.8
 
-- **256 KB Kernel Budget:** Expanded Stage 2 overflow loader (`LBA 17..528` = 256 KB kernel, `ipw2200-bss.fw` shifted to `LBA 529..912`). `src/boot/mbr.asm` remains **completely untouched**.
-- **ATA/IDE & HackFS v1 (`LBA 1024+`):** Non-destructive boot mount (never formats automatically). Once formatted via **`File Manager → [Format] → [CONFIRM?]`** or Terminal **`format YES`**, HackFS seeds `welcome.txt` and `index.htm` and persists Wi-Fi, Wacom, Calendar, and Notes across reboots.
-- **File Manager (`[File]` in Top Deck / `Files` in Program Manager):** Browse files with size, type (`SYS`/`HTM`/`TXT`), and year. Click `[Open]` on `.htm`/`.html` to open in **Cyber Browser** (`file://...`), or other files in **Notepad**.
-- **Notepad Persistence:** Added **`[Save]`** and **`[Clear]`** toolbar buttons (saves to active `note_filename`, default `notes.txt`).
-- **New Terminal Commands:** `diskinfo`, `format YES`, `ls`, `cat <file>`, `write <file> <text>`, `rm <file>`, `save`.
+- **v0.7 — Pure-Assembly TLS 1.3 + Rich Browser:**
+  - Verified live `https://example.com` (`HTTP/1.1 200 OK`, `[TLS1.3]`) and all 6 RFC/NIST crypto self-tests (`SHA-256`, `HMAC-SHA256`, `AES-128-GCM`, `X25519`).
+  - Terminal `tls [host]` checks crypto self-test and probes live port-443 TLS 1.3 handshakes.
+- **v0.8 — Cyberpunk Gemini AI + HDD Installer:**
+  - Open **`[Gem]`** in the Top Deck (or the featured neon bar in **Program Manager**).
+  - Click **`[Key]`** (or run `gemini key <AIza...>` in Terminal) to save your Gemini API key to HackFS `gemini.key`.
+  - Click **`[gemini-helium]`** to cycle models (`gemini-helium`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-3.5-flash-lite`), type your prompt, and press **`Enter`** or **`[SEND]`**.
+  - **Install to X41 Internal HDD:** Boot from USB, confirm your internal drive with `install` in Terminal, then run **`install YES`** (or click **`[InstHDD]` → `[CONF HDD?]`** in File Manager). Wait for **`INSTALL COMPLETE & VERIFIED!`**, then unplug the USB drive and reboot straight into HackOS from the X41's hard drive!
 
 ---
 

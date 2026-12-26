@@ -31,29 +31,110 @@ ata_init:
     call copy_z_adv
     mov byte [edi], 0
 
-    ; Probe order: Primary Master, Primary Slave, Secondary Master
+    ; Probe all 3 standard slots: Primary Master, Primary Slave, Secondary Master
+    mov byte [ata_drive_count], 0
     mov eax, 0x01F0
     mov ebx, 0x03F6
     mov cl, 0xA0                        ; IDENTIFY drive select
     mov ch, 0xE0                        ; LBA28 drive select
     call ata_try_drive
-    jc .done
-
+    jnc .p1
+    call ata_record_drive
+.p1:
     mov eax, 0x01F0
     mov ebx, 0x03F6
     mov cl, 0xB0
     mov ch, 0xF0
     call ata_try_drive
-    jc .done
-
+    jnc .p2
+    call ata_record_drive
+.p2:
     mov eax, 0x0170
     mov ebx, 0x0376
     mov cl, 0xA0
     mov ch, 0xE0
     call ata_try_drive
+    jnc .sel0
+    call ata_record_drive
+
+.sel0:
+    cmp byte [ata_drive_count], 0
+    je .done
+    xor eax, eax
+    call ata_select_drive
 
 .done:
     popad
+    ret
+
+ATA_DRV_SZ          equ 56
+ata_record_drive:
+    pushad
+    movzx eax, byte [ata_drive_count]
+    cmp eax, 3
+    jae .done
+    imul edi, eax, ATA_DRV_SZ
+    add edi, ata_drive_table
+    mov ax, [ata_base]
+    mov [edi + 0], ax
+    mov ax, [ata_ctrl]
+    mov [edi + 2], ax
+    mov al, [ata_id_sel]
+    mov [edi + 4], al
+    mov al, [ata_lba_sel]
+    mov [edi + 5], al
+    mov eax, [ata_sectors]
+    mov [edi + 8], eax
+    mov eax, [ata_size_mb]
+    mov [edi + 12], eax
+    mov esi, ata_model_str
+    add edi, 16
+    mov ecx, 39
+.cm:
+    lodsb
+    test al, al
+    jz .cmd
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .cm
+.cmd:
+    mov byte [edi], 0
+    inc byte [ata_drive_count]
+.done:
+    popad
+    ret
+
+ata_select_drive:
+    pushad
+    movzx ebx, byte [ata_drive_count]
+    cmp eax, ebx
+    jae .fail
+    imul esi, eax, ATA_DRV_SZ
+    add esi, ata_drive_table
+    mov ax, [esi + 0]
+    mov [ata_base], ax
+    mov ax, [esi + 2]
+    mov [ata_ctrl], ax
+    mov al, [esi + 4]
+    mov [ata_id_sel], al
+    mov al, [esi + 5]
+    mov [ata_lba_sel], al
+    mov eax, [esi + 8]
+    mov [ata_sectors], eax
+    mov eax, [esi + 12]
+    mov [ata_size_mb], eax
+    add esi, 16
+    mov edi, ata_model_str
+    mov ecx, 40
+    rep movsb
+    mov byte [ata_present], 1
+    popad
+    stc
+    ret
+.fail:
+    popad
+    clc
     ret
 
 ; Try IDENTIFY on (EAX=base, EBX=ctrl, CL=id_sel, CH=lba_sel) -> CF=1 if ATA HDD
@@ -469,6 +550,8 @@ ata_write_sectors:
 ; ATA State
 ; ----------------------------------------------------------------------------
 ata_present:    db 0
+ata_drive_count: db 0
+ata_drive_table: times (3 * 56) db 0
 ata_id_sel:     db 0
 ata_lba_sel:    db 0
 ata_base:       dw 0
