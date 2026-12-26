@@ -2,7 +2,7 @@
 ; HackOS 95 - Cyber 95 / Classic 95 / Neon Synth Window Manager (v0.11)
 ; ============================================================================
 
-WIN_COUNT       equ 10
+WIN_COUNT       equ 11
 WIN_PROGMGR     equ 0
 WIN_CALENDAR    equ 1
 WIN_DIAG        equ 2
@@ -13,6 +13,7 @@ WIN_WEB         equ 6
 WIN_FILES       equ 7
 WIN_GEMINI      equ 8
 WIN_GREENHOUSE  equ 9
+WIN_PERFMON     equ 10
 
 WIN_STRUCT_SZ   equ 32
 WF_X            equ 0
@@ -300,6 +301,8 @@ gui_handle_key:
     je .to_gemini
     cmp dl, WIN_GREENHOUSE
     je .to_gh
+    cmp dl, WIN_PERFMON
+    je .to_perf
     jmp .done
 
 .chk_desk_enter:
@@ -332,6 +335,9 @@ gui_handle_key:
 .to_gh:
     call gh_handle_key
     jmp .done
+.to_perf:
+    call perf_handle_key
+    jmp .done
 
 .to_note:
     call note_handle_key
@@ -347,6 +353,12 @@ gui_handle_key:
 ; ----------------------------------------------------------------------------
 gui_handle_mouse:
     pushad
+    ; Drain PS/2 IntelliMouse wheel / TrackPoint middle-scroll delta
+    call ps2_pop_wheel
+    test eax, eax
+    jz .no_wheel
+    call gui_handle_wheel
+.no_wheel:
     mov al, [mouse_buttons]
     mov ah, [mouse_prev_btn]
     mov [mouse_prev_btn], al
@@ -687,6 +699,8 @@ gui_handle_mouse:
     je .click_gemini
     cmp dl, WIN_GREENHOUSE
     je .click_gh
+    cmp dl, WIN_PERFMON
+    je .click_perf
     cmp dl, WIN_NOTEPAD
     je .click_note
     jmp .done
@@ -806,6 +820,8 @@ gui_handle_mouse:
 .click_gemini: call gem_handle_click
                jmp .done
 .click_gh:     call gh_handle_click
+               jmp .done
+.click_perf:   call perf_handle_click
                jmp .done
 
 .click_note:
@@ -963,8 +979,6 @@ gui_handle_rclick:
     popad
     ret
 .rc_in_cli:
-    cmp dl, WIN_PAINT
-    jne .rc_done
     mov edi, [esi + WF_Y]
     add edi, WIN_CLIENT_DY
     cmp ebx, edi
@@ -975,6 +989,8 @@ gui_handle_rclick:
     call win_bring_to_front
     pop ebx
     pop eax
+    cmp dl, WIN_PAINT
+    jne .rc_edit_ctx
     imul esi, edx, WIN_STRUCT_SZ
     add esi, win_table
     sub eax, [esi + WF_X]
@@ -982,6 +998,30 @@ gui_handle_rclick:
     sub ebx, [esi + WF_Y]
     sub ebx, WIN_CLIENT_DY
     call paint_handle_rclick
+    popad
+    ret
+.rc_edit_ctx:
+    ; Text-capable apps open Win95 Cut/Copy/Paste/Select All/Clear context menu
+    cmp dl, WIN_NOTEPAD
+    je .rc_open_edit
+    cmp dl, WIN_TERM
+    je .rc_open_edit
+    cmp dl, WIN_WEB
+    je .rc_open_edit
+    cmp dl, WIN_GEMINI
+    je .rc_open_edit
+    cmp dl, WIN_DIAG
+    je .rc_open_edit
+    cmp dl, WIN_GREENHOUSE
+    je .rc_open_edit
+    cmp dl, WIN_FILES
+    je .rc_open_edit
+    cmp dl, WIN_CALENDAR
+    jne .rc_done
+.rc_open_edit:
+    mov [ctx_target_win], dl
+    mov edi, MENU_EDIT_CTX
+    call gui_open_popup_menu
     popad
     ret
 .rc_nz:
@@ -1259,8 +1299,13 @@ draw_window:
     add ebx, 4
     mov ecx, [cur_win_id]
     cmp ecx, WIN_GREENHOUSE
-    jne .tb_ico_go
+    jne .tb_ico_pf
     mov ecx, 15
+    jmp .tb_ico_go
+.tb_ico_pf:
+    cmp ecx, WIN_PERFMON
+    jne .tb_ico_go
+    mov ecx, 16
 .tb_ico_go:
     call draw_mini_icon
     pop ecx
@@ -1506,6 +1551,221 @@ draw_window:
     je draw_client_gemini
     cmp edi, WIN_GREENHOUSE
     je draw_client_greenhouse
+    cmp edi, WIN_PERFMON
+    je draw_client_perf
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; Universal Scroll Wheel Dispatch (EAX = signed wheel delta, +down / -up)
+; ----------------------------------------------------------------------------
+gui_handle_wheel:
+    pushad
+    test eax, eax
+    jz .done
+    cmp byte [active_modal], DLG_NONE
+    jne .done
+    cmp byte [active_menu], MENU_NONE
+    jne .done
+    mov ebp, eax                        ; save delta
+
+    ; Find topmost open window under (mouse_x, mouse_y)
+    mov eax, [mouse_x]
+    mov ebx, [mouse_y]
+    mov ecx, WIN_COUNT - 1
+.find_w:
+    movzx edx, byte [z_order + ecx]
+    imul esi, edx, WIN_STRUCT_SZ
+    add esi, win_table
+    cmp byte [esi + WF_STATE], 1
+    jne .nw
+    cmp eax, [esi + WF_X]
+    jl .nw
+    mov edi, [esi + WF_X]
+    add edi, [esi + WF_W]
+    cmp eax, edi
+    jge .nw
+    cmp ebx, [esi + WF_Y]
+    jl .nw
+    mov edi, [esi + WF_Y]
+    add edi, [esi + WF_H]
+    cmp ebx, edi
+    jge .nw
+    jmp .dispatch
+.nw:
+    dec ecx
+    jns .find_w
+
+    ; Fallback to active front window
+    movzx edx, byte [z_order + WIN_COUNT - 1]
+    imul esi, edx, WIN_STRUCT_SZ
+    add esi, win_table
+    cmp byte [esi + WF_STATE], 1
+    jne .done
+
+.dispatch:
+    mov eax, ebp                        ; EAX = signed wheel delta
+    cmp dl, WIN_WEB
+    je .w_web
+    cmp dl, WIN_TERM
+    je .w_term
+    cmp dl, WIN_NOTEPAD
+    je .w_note
+    cmp dl, WIN_FILES
+    je .w_files
+    cmp dl, WIN_GEMINI
+    je .w_gem
+    cmp dl, WIN_PERFMON
+    je .w_perf
+    cmp dl, WIN_DIAG
+    je .w_diag
+    jmp .done
+
+.w_web:
+    imul eax, 48
+    add eax, [web_scroll_y]
+    cmp eax, 0
+    jge .ww_ok
+    xor eax, eax
+.ww_ok:
+    mov [web_scroll_y], eax
+    call web_clamp_scroll
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.w_term:
+    test eax, eax
+    js .wt_up
+    call term_scroll_dn
+    jmp .done
+.wt_up:
+    call term_scroll_up
+    jmp .done
+
+.w_note:
+    imul eax, 3
+    add eax, [note_scroll_line]
+    cmp eax, 0
+    jge .wn_ok
+    xor eax, eax
+.wn_ok:
+    mov [note_scroll_line], eax
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.w_files:
+    add eax, [files_scroll]
+    cmp eax, 0
+    jge .wf_ok
+    xor eax, eax
+.wf_ok:
+    mov [files_scroll], eax
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.w_gem:
+    ; gem_scroll counts UP from bottom (wheel up = negative delta -> increase gem_scroll)
+    neg eax
+    imul eax, 36
+    add eax, [gem_scroll]
+    cmp eax, 0
+    jge .wg_ok
+    xor eax, eax
+.wg_ok:
+    mov [gem_scroll], eax
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.w_perf:
+    call perf_handle_wheel
+    jmp .done
+
+.w_diag:
+    cmp byte [diag_tab], 4
+    jne .wd_pci
+    call diag_buttons_wheel
+    jmp .done
+.wd_pci:
+    cmp byte [diag_tab], 3
+    jne .done
+    test eax, eax
+    js .wd_up
+    mov eax, [pci_page]
+    inc eax
+    imul eax, 12
+    cmp eax, [pci_count]
+    jae .done
+    inc dword [pci_page]
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.wd_up:
+    cmp dword [pci_page], 0
+    je .done
+    dec dword [pci_page]
+    mov byte [gui_full_dirty], 1
+.done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; Unified OS-Wide Clipboard Helpers (shares NOTE_CLIP_ADDR = 0x008B0000!)
+; ----------------------------------------------------------------------------
+; sys_clip_copy_z: ESI = NUL-terminated source string
+sys_clip_copy_z:
+    pushad
+    mov edi, NOTE_CLIP_ADDR
+    xor ecx, ecx
+.l:
+    lodsb
+    test al, al
+    jz .done
+    cmp ecx, NOTE_MAX - 1
+    jae .done
+    mov [edi], al
+    inc edi
+    inc ecx
+    jmp .l
+.done:
+    mov byte [edi], 0
+    mov [note_clip_len], ecx
+    popad
+    ret
+
+; sys_clip_paste_line: appends printable clipboard text up to newline / max_len
+;   EDI = dst buffer, EBX = ptr to dword len, ECX = max chars
+sys_clip_paste_line:
+    pushad
+    mov edx, [note_clip_len]
+    test edx, edx
+    jz .done
+    mov esi, NOTE_CLIP_ADDR
+    mov eax, [ebx]                      ; current len
+    cmp eax, ecx
+    jae .done
+.pl:
+    test edx, edx
+    jz .fin
+    cmp eax, ecx
+    jae .fin
+    mov ch, [esi]
+    inc esi
+    dec edx
+    cmp ch, 10
+    je .fin
+    cmp ch, 13
+    je .fin
+    cmp ch, 32
+    jb .pl
+    cmp ch, 126
+    ja .pl
+    mov [edi + eax], ch
+    inc eax
+    jmp .pl
+.fin:
+    mov byte [edi + eax], 0
+    mov [ebx], eax
+    mov byte [gui_full_dirty], 1
+.done:
     popad
     ret
 
@@ -1787,7 +2047,7 @@ cli_w:            dd 0
 cli_h:            dd 0
 
 ; Frontmost window is WIN_DIAG on fresh boot (Calendar staggered behind left)
-z_order:          db WIN_GREENHOUSE, WIN_PROGMGR, WIN_GEMINI, WIN_FILES, WIN_WEB, WIN_TERM, WIN_PAINT, WIN_NOTEPAD, WIN_CALENDAR, WIN_DIAG
+z_order:          db WIN_PERFMON, WIN_GREENHOUSE, WIN_PROGMGR, WIN_GEMINI, WIN_FILES, WIN_WEB, WIN_TERM, WIN_PAINT, WIN_NOTEPAD, WIN_CALENDAR, WIN_DIAG
 
 win_table:
     ; 0: App Hub (closed by default; Desktop Icons + Start Menu replace it)
@@ -1799,7 +2059,7 @@ win_table:
     db 1, 0, 0, 0
     dd str_title_cal, 0, 0
     ; 2: System Diagnostics (open, frontmost right-lower)
-    dd 546, 188, 458, 470
+    dd 520, 188, 488, 470
     db 1, 0, 0, 0
     dd str_title_diag, 0, 0
     ; 3: Notepad
@@ -1830,11 +2090,15 @@ win_table:
     dd 110, 30, 804, 668
     db 0, 0, 0, 0
     dd str_title_gh, 0, 0
+    ; 10: Performance Monitor
+    dd 130, 52, 560, 444
+    db 0, 0, 0, 0
+    dd str_title_perf, 0, 0
 
 win_min_dims:
     dd 404, 232     ; WIN_PROGMGR
     dd 510, 470     ; WIN_CALENDAR
-    dd 458, 470     ; WIN_DIAG
+    dd 488, 470     ; WIN_DIAG
     dd 568, 220     ; WIN_NOTEPAD
     dd 500, 364     ; WIN_PAINT
     dd 520, 240     ; WIN_TERM
@@ -1842,6 +2106,7 @@ win_min_dims:
     dd 510, 390     ; WIN_FILES
     dd 580, 300     ; WIN_GEMINI
     dd 804, 668     ; WIN_GREENHOUSE
+    dd 520, 380     ; WIN_PERFMON
 
 win_saved_rects:
     times (WIN_COUNT * 4) dd 0
@@ -1855,6 +2120,7 @@ str_title_web:    db "Cyber Browser", 0
 str_title_files:  db "File Manager", 0
 str_title_gemini: db "GEMINI // NEURAL LINK", 0
 str_title_gh:     db "Greenhouse Smart Hub", 0
+str_title_perf:   db "Performance Monitor", 0
 
 str_mb_file:      db "File", 0
 str_mb_view:      db "View", 0

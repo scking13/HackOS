@@ -629,12 +629,53 @@ fs_save_ui:
     popad
     ret
 
+fs_save_buttons:
+    pushad
+    cmp byte [fs_mounted], 1
+    jne .done
+    mov edi, fs_cfg_buf
+    mov dword [edi + 0], "BTN1"
+    add edi, 4
+    mov esi, BTN_RAM_BASE
+    mov ecx, BTN_MAX_SLOTS * BTN_SLOT_SZ
+    rep movsb
+    mov esi, str_fn_buttons
+    mov edx, fs_cfg_buf
+    mov ecx, 4 + (BTN_MAX_SLOTS * BTN_SLOT_SZ)
+    mov bl, 3
+    call fs_write_file
+.done:
+    popad
+    ret
+
+fs_load_buttons:
+    pushad
+    cmp byte [fs_mounted], 1
+    jne .done
+    mov esi, str_fn_buttons
+    mov edi, fs_cfg_buf
+    mov ecx, 4 + (BTN_MAX_SLOTS * BTN_SLOT_SZ)
+    call fs_read_file
+    jnc .done
+    cmp eax, 4 + (BTN_MAX_SLOTS * BTN_SLOT_SZ)
+    jb .done
+    cmp dword [fs_cfg_buf + 0], "BTN1"
+    jne .done
+    mov esi, fs_cfg_buf + 4
+    mov edi, BTN_RAM_BASE
+    mov ecx, BTN_MAX_SLOTS * BTN_SLOT_SZ
+    rep movsb
+.done:
+    popad
+    ret
+
 fs_save_all_state:
     call fs_save_wifi
     call fs_save_wacom
     call fs_save_calendar
     call fs_save_notes
     call fs_save_ui
+    call fs_save_buttons
     cmp dword [gem_key_len], 0
     je .sg_gcal
     call gem_save_key
@@ -817,6 +858,9 @@ fs_load_all_state:
     mov [opt_scanlines], al
     call gui_apply_theme
 
+.try_buttons:
+    call fs_load_buttons
+
 .done:
     popad
     ret
@@ -847,6 +891,7 @@ str_fn_cal:     db "calendar.dat", 0
 str_fn_gcal:    db "gcal.cfg", 0
 str_fn_notes:   db "notes.txt", 0
 str_fn_ui:      db "ui.cfg", 0
+str_fn_buttons: db "buttons.cfg", 0
 
 str_seed_welcome:
     db "Welcome to HackOS v0.6 (HackFS v1)!", 10

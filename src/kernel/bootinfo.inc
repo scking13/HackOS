@@ -66,6 +66,8 @@
 ;   0x01080000 - 0x0108FFFF  (64 KB)  Paintbrush scanline flood-fill stack
 ;   0x01090000 - 0x010AFFFF  (128 KB) Paintbrush BMP encode/decode staging buffer
 ;   0x01200000 - 0x012A0FFF  (644 KB) Navigator 95 high-RAM arena (WEB_RAM_BASE in app_web.asm)
+;   0x01300000 - 0x0130FFFF  (64 KB)  Performance Monitor CPU/RAM/IRQ histories
+;   0x01310000 - 0x0131FFFF  (64 KB)  Hardware Button bindings & raw event ring
 ; ============================================================================
 
 FONT_ADDR       equ 0x00005000
@@ -134,6 +136,8 @@ CAL_HTTP_BODY_BUF  equ 0x00DD0000
 PAINT_UNDO_ADDR    equ 0x01000000
 PAINT_FILL_STACK   equ 0x01080000
 PAINT_BMP_BUF      equ 0x01090000
+PERF_RAM_BASE      equ 0x01300000
+BTN_RAM_BASE       equ 0x01310000
 
 ; BootInfo field offsets (all dwords, 32-bit)
 BI_FB_ADDR      equ 0x00    ; physical linear framebuffer pointer
@@ -146,3 +150,4 @@ BI_FONT_ADDR    equ 0x18    ; 0x00005000
 BI_BOOT_DRIVE   equ 0x1C    ; zero-extended BIOS DL
 BI_FW_ADDR      equ 0x20    ; 0x00700000 (ipw2200-bss.fw in RAM)
 BI_FW_SIZE      equ 0x24    ; firmware size in bytes
+BI_MEM_KB       equ 0x28    ; total usable physical RAM in KB (E820/E801)

@@ -42,6 +42,8 @@ draw_desktop_icon_art:
     je .d_display
     cmp ecx, 9
     je .d_greenhouse
+    cmp ecx, 10
+    je .d_perf
     popad
     ret
 
@@ -633,6 +635,62 @@ draw_desktop_icon_art:
     popad
     ret
 
+; --- 10: Performance Monitor (dark CRT gauge + neon oscilloscope waveform) ---
+.d_perf:
+    mov [ico_x], eax
+    mov [ico_y], ebx
+    add eax, 2
+    add ebx, 4
+    mov ecx, 28
+    mov edx, 24
+    mov esi, 0x001B2A3A
+    call gfx_fill_rect
+    mov edi, 0
+    call gfx_bevel_95
+    add eax, 3
+    add ebx, 3
+    mov ecx, 22
+    mov edx, 18
+    mov esi, 0x0004121E
+    call gfx_fill_rect
+    mov esi, 0x0000A8C0
+    call gfx_rect_outline
+    ; Horizontal gridline
+    add ebx, 9
+    mov esi, 0x0010384C
+    call gfx_hline
+    ; Neon spike bars
+    mov eax, [ico_x]
+    add eax, 7
+    mov ebx, [ico_y]
+    add ebx, 17
+    mov ecx, 2
+    mov edx, 6
+    mov esi, 0x0000F0FF
+    call gfx_fill_rect
+    add eax, 4
+    sub ebx, 6
+    mov edx, 12
+    mov esi, 0x0040F090
+    call gfx_fill_rect
+    add eax, 4
+    add ebx, 3
+    mov edx, 9
+    mov esi, 0x0000F0FF
+    call gfx_fill_rect
+    add eax, 4
+    sub ebx, 5
+    mov edx, 14
+    mov esi, 0x00FF2090
+    call gfx_fill_rect
+    add eax, 4
+    add ebx, 7
+    mov edx, 7
+    mov esi, 0x0040F090
+    call gfx_fill_rect
+    popad
+    ret
+
 ; ----------------------------------------------------------------------------
 ; draw_mini_icon: EAX=x, EBX=y, ECX=icon_id (0..15) -> 14x14 crisp icon
 ;   0=AppHub, 1=Cal, 2=Diag, 3=Note, 4=Paint, 5=Term, 6=Web, 7=Files, 8=Gemini
@@ -679,6 +737,8 @@ draw_mini_icon:
     je .m_about
     cmp ecx, 15
     je .m_greenhouse
+    cmp ecx, 16
+    je .m_perf
     popad
     ret
 
@@ -1081,6 +1141,37 @@ draw_mini_icon:
     mov ecx, 2
     mov edx, 5
     mov esi, 0x004ADE80
+    call gfx_fill_rect
+    popad
+    ret
+
+; --- 16: Performance Monitor (14x14 mini bar meter) ---
+.m_perf:
+    add eax, 1
+    add ebx, 1
+    mov ecx, 12
+    mov edx, 12
+    mov esi, 0x0004121E
+    call gfx_fill_rect
+    mov esi, 0x0000A8C0
+    call gfx_rect_outline
+    mov eax, [ico_x]
+    add eax, 3
+    mov ebx, [ico_y]
+    add ebx, 7
+    mov ecx, 2
+    mov edx, 4
+    mov esi, 0x0000F0FF
+    call gfx_fill_rect
+    add eax, 3
+    sub ebx, 4
+    mov edx, 8
+    mov esi, 0x0040F090
+    call gfx_fill_rect
+    add eax, 3
+    add ebx, 2
+    mov edx, 6
+    mov esi, 0x00FF2090
     call gfx_fill_rect
     popad
     ret

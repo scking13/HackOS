@@ -2048,6 +2048,29 @@ gh_handle_key:
     jmp .done
 
 .edit_url:
+    cmp al, 0x03
+    jne .eu_cut
+    mov esi, gh_url_buf
+    call sys_clip_copy_z
+    jmp .done
+.eu_cut:
+    cmp al, 0x18
+    jne .eu_paste
+    mov esi, gh_url_buf
+    call sys_clip_copy_z
+    mov byte [gh_url_buf], 0
+    mov dword [gh_url_len], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.eu_paste:
+    cmp al, 0x16
+    jne .eu_esc
+    mov edi, gh_url_buf
+    mov ebx, gh_url_len
+    mov ecx, GH_URL_MAX - 1
+    call sys_clip_paste_line
+    jmp .done
+.eu_esc:
     cmp al, 27                          ; Esc cancels
     jne .eu_bs
     mov byte [gh_edit_url], 0

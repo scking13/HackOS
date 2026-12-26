@@ -21,6 +21,7 @@ MENU_HELP       equ 5
 MENU_SYS        equ 6
 MENU_DESK_CTX   equ 7
 MENU_TASK_CTX   equ 8
+MENU_EDIT_CTX   equ 9
 
 ; Start submenu IDs
 SUB_NONE        equ 0
@@ -40,7 +41,7 @@ TRAY_W          equ 196
 MENU_ITEM_H     equ 22
 MENU_SEP_H      equ 8
 START_SIDE_W    equ 26
-DESK_ICON_COUNT equ 10
+DESK_ICON_COUNT equ 11
 DESK_TILE_W     equ 84
 DESK_TILE_H     equ 72
 
@@ -66,6 +67,8 @@ ACT_DLG_DISPLAY     equ 23
 ACT_DLG_RUN         equ 24
 ACT_DLG_ABOUT       equ 25
 ACT_DLG_SHUTDOWN    equ 26
+ACT_OPEN_PERF       equ 27
+ACT_OPEN_BUTTONS    equ 28
 ACT_SAVE_ALL        equ 30
 ACT_CLOSE_ACT       equ 31
 ACT_THEME_CYBER     equ 32
@@ -81,6 +84,11 @@ ACT_CTX_RESTORE     equ 41
 ACT_CTX_MIN         equ 42
 ACT_CTX_MAX         equ 43
 ACT_CTX_CLOSE       equ 44
+ACT_EDIT_CUT        equ 45
+ACT_EDIT_COPY       equ 46
+ACT_EDIT_PASTE      equ 47
+ACT_EDIT_SELALL     equ 48
+ACT_EDIT_CLEAR      equ 49
 
 ; ============================================================================
 ; 1. Desktop Wallpaper & HUD Watermark
@@ -803,8 +811,13 @@ draw_taskbar:
     add ebx, 5
     mov ecx, edx
     cmp ecx, WIN_GREENHOUSE
-    jne .tk_ico_go
+    jne .tk_ico_pf
     mov ecx, 15
+    jmp .tk_ico_go
+.tk_ico_pf:
+    cmp ecx, WIN_PERFMON
+    jne .tk_ico_go
+    mov ecx, 16
 .tk_ico_go:
     call draw_mini_icon
     pop ecx
@@ -1248,12 +1261,18 @@ menu_get_table:
     je .mg_ctx
     cmp edi, MENU_TASK_CTX
     je .mg_ctx
+    cmp edi, MENU_EDIT_CTX
+    je .mg_edit
     mov esi, menu_desk_items
     mov ecx, 188
     ret
 .mg_ctx:
     mov esi, menu_sys_items
     mov ecx, 136
+    ret
+.mg_edit:
+    mov esi, menu_edit_items
+    mov ecx, 156
     ret
 
 ; Returns EAX = pixel height for NULL-terminated menu item array ESI
@@ -1828,6 +1847,10 @@ gui_exec_menu_action:
     je .a_wifi
     cmp eax, ACT_OPEN_PEN
     je .a_pen
+    cmp eax, ACT_OPEN_PERF
+    je .a_perf
+    cmp eax, ACT_OPEN_BUTTONS
+    je .a_buttons
     cmp eax, ACT_CALIBRATE
     je .a_calib
     cmp eax, ACT_DLG_DISPLAY
@@ -1868,6 +1891,16 @@ gui_exec_menu_action:
     je .a_cmax
     cmp eax, ACT_CTX_CLOSE
     je .a_ccls
+    cmp eax, ACT_EDIT_CUT
+    je .a_ecut
+    cmp eax, ACT_EDIT_COPY
+    je .a_ecopy
+    cmp eax, ACT_EDIT_PASTE
+    je .a_epaste
+    cmp eax, ACT_EDIT_SELALL
+    je .a_esel
+    cmp eax, ACT_EDIT_CLEAR
+    je .a_eclr
     popad
     ret
 
@@ -1930,6 +1963,42 @@ gui_exec_menu_action:
 .a_pen:   mov byte [diag_tab], 1
           mov edi, WIN_DIAG
           call win_restore_and_focus
+          mov byte [gui_full_dirty], 1
+          popad
+          ret
+.a_perf:  mov edi, WIN_PERFMON
+          call win_restore_and_focus
+          mov byte [gui_full_dirty], 1
+          popad
+          ret
+.a_buttons:
+          mov byte [diag_tab], 4
+          mov edi, WIN_DIAG
+          call win_restore_and_focus
+          mov byte [gui_full_dirty], 1
+          popad
+          ret
+.a_ecut:  mov al, 0x18                  ; Ctrl+X
+          call gui_handle_key
+          mov byte [gui_full_dirty], 1
+          popad
+          ret
+.a_ecopy: mov al, 0x03                  ; Ctrl+C
+          call gui_handle_key
+          mov byte [gui_full_dirty], 1
+          popad
+          ret
+.a_epaste: mov al, 0x16                 ; Ctrl+V
+          call gui_handle_key
+          mov byte [gui_full_dirty], 1
+          popad
+          ret
+.a_esel:  mov al, 0x01                  ; Ctrl+A
+          call gui_handle_key
+          mov byte [gui_full_dirty], 1
+          popad
+          ret
+.a_eclr:  call gui_clear_active_input
           mov byte [gui_full_dirty], 1
           popad
           ret
@@ -2951,6 +3020,29 @@ gui_modal_key:
 .mk_run_type:
     cmp byte [active_modal], DLG_RUN
     jne .mk_done
+    cmp al, 0x03                        ; Ctrl+C copy Run box
+    jne .mk_r_cut
+    mov esi, run_in_buf
+    call sys_clip_copy_z
+    jmp .mk_done
+.mk_r_cut:
+    cmp al, 0x18                        ; Ctrl+X cut Run box
+    jne .mk_r_paste
+    mov esi, run_in_buf
+    call sys_clip_copy_z
+    mov byte [run_in_buf], 0
+    mov dword [run_in_len], 0
+    mov byte [gui_full_dirty], 1
+    jmp .mk_done
+.mk_r_paste:
+    cmp al, 0x16                        ; Ctrl+V paste into Run box
+    jne .mk_r_bs
+    mov edi, run_in_buf
+    mov ebx, run_in_len
+    mov ecx, 60
+    call sys_clip_paste_line
+    jmp .mk_done
+.mk_r_bs:
     cmp al, 8                           ; Backspace
     jne .mk_ch
     mov ecx, [run_in_len]
@@ -3299,6 +3391,21 @@ dlg_run_execute:
     mov edi, str_al_abt
     call run_str_eq
     jc .re_abt
+    mov edi, str_al_perf
+    call run_str_eq
+    jc .re_perf
+    mov edi, str_al_top
+    call run_str_eq
+    jc .re_perf
+    mov edi, str_al_taskmgr
+    call run_str_eq
+    jc .re_perf
+    mov edi, str_al_buttons
+    call run_str_eq
+    jc .re_buttons
+    mov edi, str_al_keys
+    call run_str_eq
+    jc .re_buttons
 
     ; Default: execute in Terminal
     mov edi, WIN_TERM
@@ -3337,6 +3444,71 @@ dlg_run_execute:
 .re_abt:  mov byte [active_modal], DLG_ABOUT
 .re_done:
     mov byte [gui_full_dirty], 1
+    popad
+    ret
+.re_perf: mov edi, WIN_PERFMON
+          jmp .re_open
+.re_buttons:
+          mov byte [diag_tab], 4
+          mov edi, WIN_DIAG
+          jmp .re_open
+
+; Clears active focused input field for Edit context menu -> Clear Field
+gui_clear_active_input:
+    pushad
+    movzx edx, byte [z_order + WIN_COUNT - 1]
+    cmp dl, WIN_TERM
+    jne .cl_web
+    mov byte [term_in_buf], 0
+    mov dword [term_in_len], 0
+    mov dword [term_in_cur], 0
+    jmp .cl_d
+.cl_web:
+    cmp dl, WIN_WEB
+    jne .cl_gem
+    cmp byte [web_find_focus], 1
+    jne .cl_w_url
+    mov byte [web_find_buf], 0
+    mov dword [web_find_len], 0
+    jmp .cl_d
+.cl_w_url:
+    mov byte [web_url_buf], 0
+    mov dword [web_url_len], 0
+    mov dword [web_url_cursor], 0
+    mov dword [web_url_hscroll], 0
+    jmp .cl_d
+.cl_gem:
+    cmp dl, WIN_GEMINI
+    jne .cl_diag
+    cmp byte [gem_key_mode], 1
+    jne .cl_g_pr
+    mov byte [gem_key_buf], 0
+    mov dword [gem_key_len], 0
+    jmp .cl_d
+.cl_g_pr:
+    mov byte [gem_prompt_buf], 0
+    mov dword [gem_prompt_len], 0
+    jmp .cl_d
+.cl_diag:
+    cmp dl, WIN_DIAG
+    jne .cl_files
+    cmp byte [diag_wf_focus], 1
+    jne .cl_d_pw
+    mov byte [wifi_ssid], 0
+    mov dword [wifi_ssid_len], 0
+    jmp .cl_d
+.cl_d_pw:
+    cmp byte [diag_wf_focus], 2
+    jne .cl_d
+    mov byte [wifi_pass], 0
+    mov dword [wifi_pass_len], 0
+    jmp .cl_d
+.cl_files:
+    cmp dl, WIN_FILES
+    jne .cl_d
+    mov byte [files_in_buf], 0
+    mov dword [files_in_len], 0
+.cl_d:
     popad
     ret
 
@@ -3441,10 +3613,10 @@ ml_hov:             dd -1
 ml_cur_y:           dd 0
 
 desk_icon_targets:
-    db WIN_DIAG, WIN_WEB, WIN_GEMINI, WIN_TERM, WIN_FILES, WIN_CALENDAR, WIN_NOTEPAD, WIN_PAINT, 0xFF, WIN_GREENHOUSE
+    db WIN_DIAG, WIN_WEB, WIN_GEMINI, WIN_TERM, WIN_FILES, WIN_CALENDAR, WIN_NOTEPAD, WIN_PAINT, 0xFF, WIN_GREENHOUSE, WIN_PERFMON
 
 desk_icon_labels:
-    dd str_di_0, str_di_1, str_di_2, str_di_3, str_di_4, str_di_5, str_di_6, str_di_7, str_di_8, str_di_9
+    dd str_di_0, str_di_1, str_di_2, str_di_3, str_di_4, str_di_5, str_di_6, str_di_7, str_di_8, str_di_9, str_di_10
 
 str_di_0: db "My X41T", 0
 str_di_1: db "Cyber Web", 0
@@ -3456,6 +3628,7 @@ str_di_6: db "Notepad", 0
 str_di_7: db "Paint", 0
 str_di_8: db "Display", 0
 str_di_9: db "Greenhouse", 0
+str_di_10: db "Perf Mon", 0
 
 ; Menu tables (label_ptr, icon_id, action_id; icon_id=-2 -> separator)
 menu_start_items:
@@ -3465,6 +3638,7 @@ menu_start_items:
     dd str_ms_gh,    15, ACT_OPEN_GH
     dd str_ms_term,  5,  ACT_OPEN_TERM
     dd str_ms_files, 7,  ACT_OPEN_FILES
+    dd str_ms_perf,  16, ACT_OPEN_PERF
     dd str_sep,     -2,  ACT_NONE
     dd str_ms_set,  11,  ACT_SUB_SETTINGS
     dd str_ms_run,  12,  ACT_DLG_RUN
@@ -3483,11 +3657,13 @@ menu_prog_items:
     dd str_mp_note,  3, ACT_OPEN_NOTE
     dd str_mp_paint, 4, ACT_OPEN_PAINT
     dd str_mp_diag,  2, ACT_OPEN_DIAG
+    dd str_ms_perf,  16, ACT_OPEN_PERF
     dd str_mp_hub,   0, ACT_OPEN_PROGMGR
     dd 0, 0, 0
 
 menu_set_items:
     dd str_st_disp, 11, ACT_DLG_DISPLAY
+    dd str_st_btn,   2, ACT_OPEN_BUTTONS
     dd str_st_wifi,  2, ACT_OPEN_WIFI
     dd str_st_pen,   2, ACT_OPEN_PEN
     dd str_st_cal,   2, ACT_CALIBRATE
@@ -3536,6 +3712,7 @@ menu_desk_items:
     dd str_ms_web,   6, ACT_OPEN_WEB
     dd str_ms_gem,   8, ACT_OPEN_GEMINI
     dd str_ms_gh,    15, ACT_OPEN_GH
+    dd str_ms_perf,  16, ACT_OPEN_PERF
     dd str_sep,     -2, ACT_NONE
     dd str_mw_casc, 10, ACT_CASCADE
     dd str_mw_tile, 10, ACT_TILE
@@ -3545,8 +3722,17 @@ menu_desk_items:
     dd str_st_disp, 11, ACT_DLG_DISPLAY
     dd 0, 0, 0
 
+menu_edit_items:
+    dd str_ed_cut,   -1, ACT_EDIT_CUT
+    dd str_ed_copy,  -1, ACT_EDIT_COPY
+    dd str_ed_paste, -1, ACT_EDIT_PASTE
+    dd str_ed_all,   -1, ACT_EDIT_SELALL
+    dd str_sep,      -2, ACT_NONE
+    dd str_ed_clr,   -1, ACT_EDIT_CLEAR
+    dd 0, 0, 0
+
 ; Shell strings
-str_hud_line1:      db "HackOS 95 // CYBER ED. v0.11", 0
+str_hud_line1:      db "HackOS 95 // CYBER ED. v0.12", 0
 str_hud_line2:      db "IBM X41T // 32-BIT x86 ASM", 0
 str_hud_classic:    db "HackOS 95 // X41 Tablet", 0
 str_tb_start:       db "Start", 0
@@ -3563,6 +3749,7 @@ str_ms_gem:         db "Gemini AI Link", 0
 str_ms_gh:          db "Greenhouse Hub", 0
 str_ms_term:        db "Terminal Shell", 0
 str_ms_files:       db "File Manager", 0
+str_ms_perf:        db "Perf Monitor", 0
 str_ms_set:         db "Settings", 0
 str_ms_run:         db "Run...", 0
 str_ms_abt:         db "About HackOS 95...", 0
@@ -3575,6 +3762,7 @@ str_mp_diag:        db "System Diagnostics", 0
 str_mp_hub:         db "App Hub", 0
 
 str_st_disp:        db "Display Properties..", 0
+str_st_btn:         db "Hardware Buttons...", 0
 str_st_wifi:        db "Wi-Fi & Network", 0
 str_st_pen:         db "Wacom Pen Setup", 0
 str_st_cal:         db "Calibrate Stylus", 0
@@ -3599,6 +3787,11 @@ str_ctx_min:        db "Minimize", 0
 str_ctx_max:        db "Maximize", 0
 str_ctx_cls:        db "Close", 0
 str_dk_nt:          db "Next Theme", 0
+str_ed_cut:         db "Cut     (Ctrl+X)", 0
+str_ed_copy:        db "Copy    (Ctrl+C)", 0
+str_ed_paste:       db "Paste   (Ctrl+V)", 0
+str_ed_all:         db "Select All", 0
+str_ed_clr:         db "Clear Field", 0
 
 str_dlg_disp_t:     db "Display Properties", 0
 str_dp_scheme:      db "Color Scheme:", 0
@@ -3654,3 +3847,8 @@ str_al_note:        db "note", 0
 str_al_paint:       db "paint", 0
 str_al_disp:        db "display", 0
 str_al_abt:         db "about", 0
+str_al_perf:        db "perf", 0
+str_al_top:         db "top", 0
+str_al_taskmgr:     db "taskmgr", 0
+str_al_buttons:     db "buttons", 0
+str_al_keys:        db "keys", 0

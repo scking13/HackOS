@@ -48,18 +48,48 @@ ps2_init:
 
     ; Aux: Set Defaults (0xF6)
     mov al, 0xF6
-    call ps2_mouse_write
+    call ps2_mouse_cmd_ack
+
+    ; Probe IntelliMouse 4-byte scroll wheel protocol:
+    ; Set Sample Rate (0xF3) -> 200, 100, 80, then Get Device ID (0xF2)
+    mov byte [mouse_has_wheel], 0
+    mov al, 0xF3
+    call ps2_mouse_cmd_ack
+    mov al, 200
+    call ps2_mouse_cmd_ack
+    mov al, 0xF3
+    call ps2_mouse_cmd_ack
+    mov al, 100
+    call ps2_mouse_cmd_ack
+    mov al, 0xF3
+    call ps2_mouse_cmd_ack
+    mov al, 80
+    call ps2_mouse_cmd_ack
+
+    mov al, 0xF2
+    call ps2_mouse_cmd_ack
     call ps2_wait_read
     in al, PS2_DATA
+    cmp al, 3
+    je .wheel_ok
+    cmp al, 4
+    jne .no_wheel
+.wheel_ok:
+    mov byte [mouse_has_wheel], 1
+.no_wheel:
 
     ; Aux: Enable Data Reporting (0xF4)
     mov al, 0xF4
-    call ps2_mouse_write
-    call ps2_wait_read
-    in al, PS2_DATA
+    call ps2_mouse_cmd_ack
 
     call ps2_flush
     popad
+    ret
+
+ps2_mouse_cmd_ack:
+    call ps2_mouse_write
+    call ps2_wait_read
+    in al, PS2_DATA
     ret
 
 ps2_wait_write:
@@ -137,7 +167,9 @@ irq12_mouse:
     je .byte0
     cmp bl, 1
     je .byte1
-    jmp .byte2
+    cmp bl, 2
+    je .byte2
+    jmp .byte3
 
 .byte0:
     test al, 0x08
@@ -153,6 +185,15 @@ irq12_mouse:
 
 .byte2:
     mov [mouse_pkt + 2], al
+    cmp byte [mouse_has_wheel], 1
+    jne .process_pkt
+    mov byte [mouse_cycle], 3
+    jmp .eoi
+
+.byte3:
+    mov [mouse_pkt + 3], al
+
+.process_pkt:
     mov byte [mouse_cycle], 0
 
     mov al, [mouse_pkt + 0]
@@ -161,9 +202,40 @@ irq12_mouse:
 
     ; Update PS/2 button state & merge with Wacom pen buttons
     and al, 0x07
+    mov bl, [ps2_buttons]
     mov [ps2_buttons], al
+    cmp al, bl
+    je .btns_same
+    ; If Settings -> Buttons tab is open, refresh live button LEDs immediately
+    cmp byte [diag_tab], 4
+    jne .btns_same
+    cmp byte [win_table + WIN_DIAG*WIN_STRUCT_SZ + WF_STATE], 1
+    jne .btns_same
+    mov byte [gui_full_dirty], 1
+.btns_same:
     or al, [pen_buttons]
     mov [mouse_buttons], al
+
+    ; Extract IntelliMouse 4-bit signed wheel delta (if 4-byte mode active)
+    cmp byte [mouse_has_wheel], 1
+    jne .no_dz
+    mov al, [mouse_pkt + 3]
+    and al, 0x0F
+    test al, al
+    jz .no_dz
+    test al, 0x08
+    jz .dz_pos
+    or al, 0xF0
+.dz_pos:
+    movsx eax, al
+    add [mouse_wheel_acc], eax
+    add [mouse_wheel_total], eax
+    cmp byte [diag_tab], 4
+    jne .no_dz
+    cmp byte [win_table + WIN_DIAG*WIN_STRUCT_SZ + WF_STATE], 1
+    jne .no_dz
+    mov byte [gui_full_dirty], 1
+.no_dz:
 
     ; Sign-extend dx
     movzx eax, byte [mouse_pkt + 1]
@@ -171,6 +243,40 @@ irq12_mouse:
     jz .dx_pos
     or eax, 0xFFFFFF00
 .dx_pos:
+    mov ecx, eax                        ; save dx
+
+    ; Sign-extend dy (invert for screen coordinates)
+    movzx eax, byte [mouse_pkt + 2]
+    test byte [mouse_pkt + 0], 0x20
+    jz .dy_pos
+    or eax, 0xFFFFFF00
+.dy_pos:
+    neg eax                             ; EAX = screen dy, ECX = dx
+
+    ; ThinkPad TrackPoint Middle-Button Drag-Scroll:
+    ; Holding middle button (bit 2) scrolls vertically instead of moving cursor!
+    test byte [ps2_buttons], 4
+    jz .normal_move
+    add [tp_scroll_acc], eax
+.tp_pos_loop:
+    cmp dword [tp_scroll_acc], 6
+    jl .tp_neg_loop
+    sub dword [tp_scroll_acc], 6
+    inc dword [mouse_wheel_acc]
+    inc dword [mouse_wheel_total]
+    jmp .tp_pos_loop
+.tp_neg_loop:
+    cmp dword [tp_scroll_acc], -6
+    jg .eoi
+    add dword [tp_scroll_acc], 6
+    dec dword [mouse_wheel_acc]
+    dec dword [mouse_wheel_total]
+    jmp .tp_neg_loop
+
+.normal_move:
+    mov dword [tp_scroll_acc], 0
+    push eax                            ; save dy
+    mov eax, ecx                        ; dx
     add eax, [mouse_x]
     cmp eax, 0
     jge .chk_x_max
@@ -184,13 +290,7 @@ irq12_mouse:
 .save_x:
     mov [mouse_x], eax
 
-    ; Sign-extend dy (invert for screen coordinates)
-    movzx eax, byte [mouse_pkt + 2]
-    test byte [mouse_pkt + 0], 0x20
-    jz .dy_pos
-    or eax, 0xFFFFFF00
-.dy_pos:
-    neg eax
+    pop eax                             ; dy
     add eax, [mouse_y]
     cmp eax, 0
     jge .chk_y_max
@@ -234,13 +334,23 @@ irq1_keyboard:
     cmp al, 0xE0
     jne .not_e0
     mov byte [kbd_e0], 1
+    cmp byte [diag_tab], 4
+    jne .eoi
+    cmp byte [win_table + WIN_DIAG*WIN_STRUCT_SZ + WF_STATE], 1
+    jne .eoi
     mov byte [gui_full_dirty], 1
     jmp .eoi
 
 .not_e0:
-    cmp byte [kbd_e0], 1
-    jne .normal_key
+    mov bl, [kbd_e0]
     mov byte [kbd_e0], 0
+    ; Record raw event for Settings -> Hardware Buttons tester & remapper.
+    ; Returns CF=1 if swallowed by [Learn] mode or matched an active binding.
+    call btn_record_raw_event
+    jc .eoi
+
+    cmp bl, 1
+    jne .normal_key
     ; Right Ctrl make / break
     cmp al, 0x1D
     je .ctrl_down
@@ -334,11 +444,17 @@ irq1_keyboard:
     test al, 0x80
     jnz .eoi
 
-    ; Ctrl+Esc toggles Start Menu
+    ; Ctrl+Shift+Esc -> Performance Monitor; Ctrl+Esc -> Start Menu
     cmp al, 0x01                        ; Esc
     jne .chk_alt_tab
     cmp byte [kbd_ctrl], 1
     jne .chk_alt_tab
+    cmp byte [kbd_shift], 1
+    jne .do_ctrl_esc
+    mov byte [perf_open_pending], 1
+    mov byte [gui_full_dirty], 1
+    jmp .eoi
+.do_ctrl_esc:
     mov byte [start_menu_pending], 1
     mov byte [gui_full_dirty], 1
     jmp .eoi
@@ -497,14 +613,24 @@ kbd_pop_char:
     clc
     ret
 
+; ps2_pop_wheel: atomically reads & clears accumulated signed scroll delta -> EAX
+ps2_pop_wheel:
+    xor eax, eax
+    xchg eax, [mouse_wheel_acc]
+    ret
+
 ; State
-mouse_x:        dd 512
-mouse_y:        dd 384
-ps2_buttons:    db 0
-mouse_buttons:  db 0
-mouse_prev_btn: db 0
-mouse_cycle:    db 0
-mouse_pkt:      db 0, 0, 0
+mouse_x:          dd 512
+mouse_y:          dd 384
+ps2_buttons:      db 0
+mouse_buttons:    db 0
+mouse_prev_btn:   db 0
+mouse_cycle:      db 0
+mouse_has_wheel:  db 0
+mouse_pkt:        db 0, 0, 0, 0
+mouse_wheel_acc:  dd 0
+mouse_wheel_total: dd 0
+tp_scroll_acc:    dd 0
 
 irq_kbd_cnt:    dd 0
 irq_ps2_cnt:    dd 0
@@ -519,6 +645,7 @@ alt_tab_pending: db 0
 start_menu_pending: db 0
 alt_f4_pending:  db 0
 run_dlg_pending: db 0
+perf_open_pending: db 0
 kbd_head:       db 0
 kbd_tail:       db 0
 kbd_buf:        times KBD_BUF_SIZE db 0

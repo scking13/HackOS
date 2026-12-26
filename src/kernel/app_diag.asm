@@ -6,29 +6,38 @@
 
 diag_handle_click:
     pushad
-    ; Check tab bar (y in [0..26))
+    ; Check tab bar (y in [0..26)) - 5 tabs
     cmp ebx, 26
     jge .tab_content
-    cmp eax, 102
+    cmp eax, 92
     jl .tab0
-    cmp eax, 206
+    cmp eax, 186
     jl .tab1
-    cmp eax, 310
+    cmp eax, 280
     jl .tab2
-    cmp eax, 414
+    cmp eax, 372
     jl .tab3
+    cmp eax, 476
+    jl .tab4
     jmp .done
 
 .tab0: mov byte [diag_tab], 0
+       mov byte [btn_learn_mode], 0
        mov byte [gui_full_dirty], 1
        jmp .done
 .tab1: mov byte [diag_tab], 1
+       mov byte [btn_learn_mode], 0
        mov byte [gui_full_dirty], 1
        jmp .done
 .tab2: mov byte [diag_tab], 2
+       mov byte [btn_learn_mode], 0
        mov byte [gui_full_dirty], 1
        jmp .done
 .tab3: mov byte [diag_tab], 3
+       mov byte [btn_learn_mode], 0
+       mov byte [gui_full_dirty], 1
+       jmp .done
+.tab4: mov byte [diag_tab], 4
        mov byte [gui_full_dirty], 1
        jmp .done
 
@@ -41,6 +50,11 @@ diag_handle_click:
     je .clk_wifi
     cmp byte [diag_tab], 3
     je .clk_pci
+    cmp byte [diag_tab], 4
+    je .clk_buttons
+    jmp .done
+.clk_buttons:
+    call diag_buttons_click
     jmp .done
 
 .clk_overview:
@@ -295,33 +309,40 @@ draw_client_diag:
     mov esi, [thm_btn_bg]
     call gfx_fill_rect
 
-    ; Draw 4 tabs
+    ; Draw 5 tabs
     mov edi, 0
     mov esi, str_dt_ov
     mov eax, [cli_x]
     add eax, 2
-    mov ecx, 98
+    mov ecx, 88
     call draw_diag_tab
 
     mov edi, 1
     mov esi, str_dt_pen
     mov eax, [cli_x]
-    add eax, 104
-    mov ecx, 100
+    add eax, 94
+    mov ecx, 90
     call draw_diag_tab
 
     mov edi, 2
     mov esi, str_dt_wifi
     mov eax, [cli_x]
-    add eax, 208
-    mov ecx, 100
+    add eax, 188
+    mov ecx, 90
     call draw_diag_tab
 
     mov edi, 3
     mov esi, str_dt_pci
     mov eax, [cli_x]
-    add eax, 312
-    mov ecx, 98
+    add eax, 282
+    mov ecx, 88
+    call draw_diag_tab
+
+    mov edi, 4
+    mov esi, str_dt_btn
+    mov eax, [cli_x]
+    add eax, 374
+    mov ecx, 100
     call draw_diag_tab
 
     ; Horizontal separator under tabs
@@ -339,6 +360,8 @@ draw_client_diag:
     je draw_diag_wacom
     cmp byte [diag_tab], 2
     je draw_diag_wifi
+    cmp byte [diag_tab], 4
+    je draw_diag_buttons
     jmp draw_diag_pci
 
 draw_diag_tab:
@@ -949,6 +972,14 @@ diag_handle_key:
     cmp byte [diag_wf_focus], 0
     je .done
 
+    ; OS-wide Clipboard: Ctrl+C (0x03), Ctrl+X (0x18), Ctrl+V (0x16)
+    cmp al, 0x03
+    je .clip_copy
+    cmp al, 0x18
+    je .clip_cut
+    cmp al, 0x16
+    je .clip_paste
+
     cmp al, 9                           ; Tab toggles SSID <-> Pass
     je .toggle_focus
     cmp al, 10                          ; Enter: SSID->Pass, Pass->Save & Connect
@@ -959,6 +990,50 @@ diag_handle_key:
     jb .done
     cmp al, 126
     ja .done
+    jmp .diag_ins_char
+
+.clip_copy:
+    mov esi, wifi_ssid
+    cmp byte [diag_wf_focus], 2
+    jne .cc_go
+    mov esi, wifi_pass
+.cc_go:
+    call sys_clip_copy_z
+    jmp .done
+
+.clip_cut:
+    cmp byte [diag_wf_focus], 2
+    je .cx_pw
+    mov esi, wifi_ssid
+    call sys_clip_copy_z
+    mov byte [wifi_ssid], 0
+    mov dword [wifi_ssid_len], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.cx_pw:
+    mov esi, wifi_pass
+    call sys_clip_copy_z
+    mov byte [wifi_pass], 0
+    mov dword [wifi_pass_len], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.clip_paste:
+    cmp byte [diag_wf_focus], 2
+    je .cp_pw
+    mov edi, wifi_ssid
+    mov ebx, wifi_ssid_len
+    mov ecx, 32
+    call sys_clip_paste_line
+    jmp .done
+.cp_pw:
+    mov edi, wifi_pass
+    mov ebx, wifi_pass_len
+    mov ecx, 63
+    call sys_clip_paste_line
+    jmp .done
+
+.diag_ins_char:
 
     cmp byte [diag_wf_focus], 1
     jne .app_pw
@@ -1589,6 +1664,7 @@ str_dt_ov:      db "Overview", 0
 str_dt_pen:     db "Pen/WACF", 0
 str_dt_wifi:    db "WiFi/Net", 0
 str_dt_pci:     db "PCI Bus", 0
+str_dt_btn:     db "Buttons", 0
 
 str_do_hdr:     db "SYSTEM OVERVIEW (LIVE)", 0
 str_do_cpu:     db "Processor (CPUID):", 0

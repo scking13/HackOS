@@ -40,6 +40,8 @@ kernel_entry:
     call ps2_init
     call wacom_init
     call detect_cpu
+    call perf_init
+    call btn_init
     call img_selftest
     call term_init
     call web_init
@@ -120,9 +122,20 @@ main_loop:
 
 .chk_run_key:
     cmp byte [run_dlg_pending], 1
-    jne .kbd_drain
+    jne .chk_perf_key
     mov byte [run_dlg_pending], 0
     call gui_open_run_dialog
+
+.chk_perf_key:
+    cmp byte [perf_open_pending], 1
+    jne .chk_btn_action
+    mov byte [perf_open_pending], 0
+    mov edi, WIN_PERFMON
+    call win_restore_and_focus
+    mov byte [gui_full_dirty], 1
+
+.chk_btn_action:
+    call btn_poll_pending
 
 .kbd_drain:
     call kbd_pop_char
@@ -138,6 +151,7 @@ main_loop:
     call gui_refresh_datetime_strings
     call cal_check_reminders
     call gh_tick_1hz
+    call perf_tick_1hz
     mov byte [gui_full_dirty], 1
 
 .mouse_step:
@@ -158,7 +172,9 @@ main_loop:
     call gfx_cursor_update
 
 .idle:
+    call perf_enter_idle
     hlt
+    call perf_exit_idle
     jmp main_loop
 
 ; Include kernel modules
@@ -181,6 +197,8 @@ main_loop:
 %include "src/kernel/gcal.asm"
 %include "src/kernel/app_cal.asm"
 %include "src/kernel/app_diag.asm"
+%include "src/kernel/buttons.asm"
+%include "src/kernel/app_perf.asm"
 %include "src/kernel/app_term.asm"
 %include "src/kernel/img.asm"
 %include "src/kernel/app_web.asm"

@@ -755,8 +755,14 @@ term_handle_key:
     je .pw_key
 
     ; 3. Local shell shortcuts & line editing
-    cmp al, 0x03                        ; Ctrl+C -> cancel line
+    cmp al, 0x03                        ; Ctrl+C -> copy input (or cancel line)
     je .ctrl_c
+    cmp al, 0x18                        ; Ctrl+X -> cut input to clipboard
+    je .ctrl_x
+    cmp al, 0x16                        ; Ctrl+V -> paste clipboard into input
+    je .ctrl_v
+    cmp al, 0x01                        ; Ctrl+A -> cursor to start
+    je .cur_home
     cmp al, 0x0C                        ; Ctrl+L -> clear screen
     je .ctrl_l
     cmp al, 0x15                        ; Ctrl+U -> clear input
@@ -870,7 +876,11 @@ term_handle_key:
     jmp .done
 
 .ctrl_c:
+    cmp dword [term_in_len], 0
+    je .cc_cancel
     mov esi, term_in_buf
+    call sys_clip_copy_z
+.cc_cancel:
     mov byte [term_in_buf], 0
     mov dword [term_in_len], 0
     mov dword [term_in_cur], 0
@@ -878,6 +888,22 @@ term_handle_key:
     mov al, 3
     call term_print
     mov byte [gui_full_dirty], 1
+    jmp .done
+.ctrl_x:
+    mov esi, term_in_buf
+    call sys_clip_copy_z
+    mov byte [term_in_buf], 0
+    mov dword [term_in_len], 0
+    mov dword [term_in_cur], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.ctrl_v:
+    mov edi, term_in_buf
+    mov ebx, term_in_len
+    mov ecx, TERM_IN_MAX - 1
+    call sys_clip_paste_line
+    mov eax, [term_in_len]
+    mov [term_in_cur], eax
     jmp .done
 .ctrl_l:
     call term_clear

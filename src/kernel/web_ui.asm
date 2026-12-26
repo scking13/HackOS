@@ -2155,6 +2155,13 @@ web_handle_key:
     jmp .done
 
 .chk_ctrl:
+    ; OS-wide Clipboard control codes (PS/2 maps Ctrl+C/X/V -> 0x03/0x18/0x16)
+    cmp al, 0x03                        ; Ctrl+C
+    je .sc_copy
+    cmp al, 0x18                        ; Ctrl+X
+    je .sc_cut
+    cmp al, 0x16                        ; Ctrl+V
+    je .sc_paste
     cmp byte [kbd_ctrl], 1
     jne .chk_find_focus
     cmp al, 'l'
@@ -2199,22 +2206,50 @@ web_handle_key:
     je .sc_paste
     jmp .chk_find_focus
 .sc_copy:
+    cmp byte [web_find_focus], 1
+    jne .sc_c_url
+    mov esi, web_find_buf
+    call sys_clip_copy_z
+    jmp .done
+.sc_c_url:
     mov esi, web_url_buf
-    mov edi, web_clip_url
-    mov ecx, WEB_URL_MAX
-    call web_copy_bounded
+    call sys_clip_copy_z
+    jmp .done
+.sc_cut:
+    cmp byte [web_find_focus], 1
+    jne .sc_x_url
+    mov esi, web_find_buf
+    call sys_clip_copy_z
+    mov byte [web_find_buf], 0
+    mov dword [web_find_len], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.sc_x_url:
+    mov esi, web_url_buf
+    call sys_clip_copy_z
+    mov byte [web_url_buf], 0
+    mov dword [web_url_len], 0
+    mov dword [web_url_cursor], 0
+    mov dword [web_url_hscroll], 0
+    mov byte [gui_full_dirty], 1
     jmp .done
 .sc_paste:
-    cmp byte [web_clip_url], 0
-    je .done
-    mov esi, web_clip_url
+    cmp byte [web_find_focus], 1
+    jne .sc_p_url
+    mov edi, web_find_buf
+    mov ebx, web_find_len
+    mov ecx, 60
+    call sys_clip_paste_line
+    call web_find_scan
+    jmp .done
+.sc_p_url:
     mov edi, web_url_buf
-    mov ecx, WEB_URL_MAX
-    call web_copy_bounded
-    mov esi, web_url_buf
-    call str_len
-    mov [web_url_len], eax
+    mov ebx, web_url_len
+    mov ecx, WEB_URL_MAX - 1
+    call sys_clip_paste_line
+    mov eax, [web_url_len]
     mov [web_url_cursor], eax
+    mov byte [web_url_focus], 1
     mov byte [gui_full_dirty], 1
     jmp .done
 .sc_addr: mov byte [web_url_focus], 1

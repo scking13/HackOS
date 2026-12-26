@@ -35,6 +35,12 @@ files_handle_key:
     je .sel_dn
     cmp byte [files_in_focus], 1
     jne .done
+    cmp al, 0x03
+    je .fi_copy
+    cmp al, 0x18
+    je .fi_cut
+    cmp al, 0x16
+    je .fi_paste
     cmp al, 8                           ; Backspace
     je .bs
     cmp al, 10                          ; Enter -> create new file
@@ -43,6 +49,25 @@ files_handle_key:
     jb .done
     cmp al, 126
     ja .done
+    jmp .fi_ins
+.fi_copy:
+    mov esi, files_in_buf
+    call sys_clip_copy_z
+    jmp .done
+.fi_cut:
+    mov esi, files_in_buf
+    call sys_clip_copy_z
+    mov byte [files_in_buf], 0
+    mov dword [files_in_len], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.fi_paste:
+    mov edi, files_in_buf
+    mov ebx, files_in_len
+    mov ecx, 30
+    call sys_clip_paste_line
+    jmp .done
+.fi_ins:
     mov ecx, [files_in_len]
     cmp ecx, 30
     jae .done

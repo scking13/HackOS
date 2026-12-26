@@ -138,6 +138,11 @@ stage2_start:
     call enable_a20
 
     ; ------------------------------------------------------------------------
+    ; 2b. Detect Total Usable Physical RAM (INT 15h E820 -> E801 -> 64 MB)
+    ; ------------------------------------------------------------------------
+    call detect_ram_kb
+
+    ; ------------------------------------------------------------------------
     ; 3. Query VESA VBE & Pick Best Linear Framebuffer Mode
     ; ------------------------------------------------------------------------
     mov si, msg_vbe
@@ -445,6 +450,91 @@ a20_wait_read:
     loop .r
 .ok:
     ret
+
+; ----------------------------------------------------------------------------
+; Physical RAM Detection (16-bit Real Mode)
+;   Tries INT 15h AX=0xE820 -> INT 15h AX=0xE801 -> 65536 KB fallback
+;   Writes total usable RAM in KB to dword [BOOTINFO_ADDR + BI_MEM_KB]
+;   Uses scratch buffer 0x6300..0x631F (gap between VBE_MODE_ADDR and BOOTINFO_ADDR)
+; ----------------------------------------------------------------------------
+detect_ram_kb:
+    pushad
+    xor eax, eax
+    mov [s2_mem_kb], eax
+    xor ebx, ebx
+    mov si, 64                          ; max 64 E820 entries
+.e820_loop:
+    mov di, 0x6300
+    xor eax, eax
+    mov [di + 0], eax
+    mov [di + 4], eax
+    mov [di + 8], eax
+    mov [di + 12], eax
+    mov [di + 16], eax
+    mov [di + 20], eax
+    mov eax, 0x0000E820
+    mov ecx, 24
+    mov edx, 0x534D4150                 ; 'SMAP'
+    int 0x15
+    jc .e820_end
+    cmp eax, 0x534D4150
+    jne .e820_end
+    cmp dword [0x6310], 1               ; Type == 1 (usable RAM)?
+    jne .e820_next
+    mov eax, [0x6308]                   ; length low
+    mov edx, [0x630C]                   ; length high
+    shrd eax, edx, 10                   ; bytes -> KB
+    shr edx, 10
+    test edx, edx
+    jz .e820_add
+    mov eax, 0x003FFFFF                 ; cap 4 GB in KB
+.e820_add:
+    add [s2_mem_kb], eax
+    jnc .e820_next
+    mov dword [s2_mem_kb], 0x003FFFFF
+.e820_next:
+    test ebx, ebx
+    jz .e820_end
+    dec si
+    jnz .e820_loop
+.e820_end:
+    mov eax, [s2_mem_kb]
+    cmp eax, 1024
+    jae .ram_done
+
+    ; Fallback: INT 15h AX=0xE801
+    xor ax, ax
+    xor bx, bx
+    xor cx, cx
+    xor dx, dx
+    mov ax, 0xE801
+    int 0x15
+    jc .ram_fb
+    test ax, ax
+    jnz .e801_ok
+    test bx, bx
+    jnz .e801_ok
+    mov ax, cx
+    mov bx, dx
+.e801_ok:
+    movzx eax, ax                       ; KB between 1M..16M
+    add eax, 1024                       ; + conventional 1 MB
+    movzx ebx, bx                       ; 64 KB blocks above 16M
+    shl ebx, 6
+    add eax, ebx
+    cmp eax, 1024
+    jae .ram_store
+.ram_fb:
+    mov eax, 65536                      ; safe 64 MB fallback
+.ram_store:
+    mov [s2_mem_kb], eax
+.ram_done:
+    mov eax, [s2_mem_kb]
+    mov [BOOTINFO_ADDR + BI_MEM_KB], eax
+    popad
+    ret
+
+s2_mem_kb:    dd 0
 
 ; ----------------------------------------------------------------------------
 ; BIOS teletype print

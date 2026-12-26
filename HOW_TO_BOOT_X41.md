@@ -1,4 +1,4 @@
-# Booting & Installing HackOS 95 (v0.11.0 — Full Cyber 95 Desktop, SSH-2, Navigator 95, GCal, Greenhouse) on an IBM ThinkPad X41 Tablet
+# Booting & Installing HackOS 95 (v0.12.0 — Performance Monitor, Scroll Wheel & Clipboard, X41T Button Configurator) on an IBM ThinkPad X41 Tablet
 
 HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% standalone on the **IBM ThinkPad X41 Tablet**:
 - Dual-theme **Cyber 3.11 / Classic 3.11** desktop (9 apps + featured Gemini AI bar in Program Manager)
@@ -14,7 +14,24 @@ HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% stan
 
 ---
 
-## 1. What's New in v0.7 & v0.8
+## 1. What's New in v0.12.0
+
+- **v0.12.0 — Performance Monitor, Robust Mouse & Keyboard, X41T Hardware Button Tester (`kernel.bin` = 264,055 / 311,296 B, `stage2.bin` = 1,331 / 8,192 B, `mbr.asm` untouched):**
+  - **Performance Monitor (`src/kernel/app_perf.asm`, `Ctrl+Shift+Esc` / `Start → Perf Monitor` / Desktop icon / `Run → perf|top|taskmgr`):**
+    - Real physical RAM detection via BIOS `INT 15h E820` (with `E801` & 64 MB fallback) stored at `BOOTINFO_ADDR + BI_MEM_KB` (`0x28`).
+    - Live `RDTSC` busy-vs-`hlt` idle CPU % + MHz + 60-second scrolling neon waveform graph, physical memory allocation breakdown, **`Programs`** Task Manager tab (all 11 apps with `[Switch To]`, `[Minimize]`, `[End Task]`, `[Launch]`), and **`System I/O`** tab (1 Hz IRQ rates, network link/IP/GW, HackFS count, uptime).
+    - High-RAM history arena at `0x01300000` (`PERF_RAM_BASE`).
+  - **Robust Mouse & Keyboard (`src/kernel/ps2.asm`, `src/kernel/gui.asm`, `src/kernel/gui_shell.asm`):**
+    - IntelliMouse **4-byte scroll wheel** (`0xF3 200,100,80` + `0xF2` probe) with safe 3-byte fallback, plus **ThinkPad TrackPoint Middle-Button Drag-Scroll**.
+    - Universal scroll wheel routing to the window under cursor (Navigator 95, Terminal, Notepad, File Manager, Gemini AI, PerfMon, Diagnostics Buttons/PCI).
+    - Universal **right-click Edit Context Menu** (`Cut`, `Copy`, `Paste`, `Select All`, `Clear Field`) inside text-capable apps.
+    - **OS-Wide Clipboard** (`NOTE_CLIP_ADDR = 0x008B0000` shared across Notepad, Terminal, Navigator 95 address/find, Gemini prompt & API key, Diagnostics Wi-Fi SSID/pass, File Manager, Greenhouse URL, and `Run...` dialog).
+  - **Settings → Hardware Buttons (`src/kernel/buttons.asm`, `Start → Settings → Hardware Buttons...` / Diagnostics Tab 4 / `Run → buttons|keys`):**
+    - Live raw PS/2 scancode hex + `E0` prefix + Make/Break + friendly name, modifier pills (`SHF`/`CTL`/`ALT`/`CAP`), Mouse `L/M/R` + wheel counter, Wacom Pen `TIP/SID/ERS` + pressure, `(4B Wheel)` vs `(3B TrackPt)` indicator, and 3-event raw tape.
+    - Interactive 12-slot IBM ThinkPad X41 Tablet button remapper (`[Learn]`, `[Action>]`, `[Clear]`, `[Save]`, `[Defaults]`) pre-seeded with X41 bezel/media keys and persisted to HackFS **`buttons.cfg`**.
+    - High-RAM arena at `0x01310000` (`BTN_RAM_BASE`).
+
+## 2. Previous Milestones (v0.7 – v0.11.1)
 
 - **v0.7 — Pure-Assembly TLS 1.3 + Rich Browser:**
   - Verified live `https://example.com` (`HTTP/1.1 200 OK`, `[TLS1.3]`) and all 6 RFC/NIST crypto self-tests (`SHA-256`, `HMAC-SHA256`, `AES-128-GCM`, `X25519`).

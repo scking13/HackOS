@@ -522,6 +522,13 @@ gem_handle_key:
     cmp byte [gem_key_mode], 1
     je .edit_key
 
+    ; OS-wide Clipboard for prompt (Ctrl+C copies prompt or last reply)
+    cmp al, 0x03
+    je .pr_copy
+    cmp al, 0x18
+    je .pr_cut
+    cmp al, 0x16
+    je .pr_paste
     cmp al, 8
     je .pr_bs
     cmp al, 10
@@ -534,6 +541,29 @@ gem_handle_key:
     jb .done
     cmp al, 126
     ja .done
+    jmp .pr_ins
+.pr_copy:
+    mov esi, gem_prompt_buf
+    cmp dword [gem_prompt_len], 0
+    jne .prc_go
+    mov esi, gem_reply_buf
+.prc_go:
+    call sys_clip_copy_z
+    jmp .done
+.pr_cut:
+    mov esi, gem_prompt_buf
+    call sys_clip_copy_z
+    mov byte [gem_prompt_buf], 0
+    mov dword [gem_prompt_len], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.pr_paste:
+    mov edi, gem_prompt_buf
+    mov ebx, gem_prompt_len
+    mov ecx, GEM_PROMPT_MAX - 1
+    call sys_clip_paste_line
+    jmp .done
+.pr_ins:
     mov ecx, [gem_prompt_len]
     cmp ecx, GEM_PROMPT_MAX - 1
     jae .done
@@ -577,6 +607,12 @@ gem_handle_key:
     jmp .done
 
 .edit_key:
+    cmp al, 0x03
+    je .k_copy
+    cmp al, 0x18
+    je .k_cut
+    cmp al, 0x16
+    je .k_paste
     cmp al, 8
     je .k_bs
     cmp al, 10
@@ -585,6 +621,25 @@ gem_handle_key:
     jb .done
     cmp al, 126
     ja .done
+    jmp .k_ins
+.k_copy:
+    mov esi, gem_key_buf
+    call sys_clip_copy_z
+    jmp .done
+.k_cut:
+    mov esi, gem_key_buf
+    call sys_clip_copy_z
+    mov byte [gem_key_buf], 0
+    mov dword [gem_key_len], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.k_paste:
+    mov edi, gem_key_buf
+    mov ebx, gem_key_len
+    mov ecx, GEM_KEY_MAX - 1
+    call sys_clip_paste_line
+    jmp .done
+.k_ins:
     mov ecx, [gem_key_len]
     cmp ecx, GEM_KEY_MAX - 1
     jae .done
