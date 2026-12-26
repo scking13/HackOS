@@ -771,9 +771,10 @@ fs_load_smb:
     jne .done
     mov esi, str_fn_smb
     mov edi, fs_cfg_buf
-    mov ecx, 240
+    mov ecx, 120
     call fs_read_file
     jnc .done
+    mov byte [fs_cfg_buf + eax], 0
     mov esi, fs_cfg_buf
     mov edi, smb_host
     call .rd_line

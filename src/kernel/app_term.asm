@@ -4539,34 +4539,54 @@ term_cmd_table:
 str_c_smb:      db "smb", 0
 str_h_smb:      db "SMB2/Samba share (status|connect|ls|cd|play|get)", 0
 
-; Helper: read next space-delimited token from [ESI] -> EDI (max ECX), advances ESI
+; Helper: read next space-delimited token (or "..." / '...') from [ESI] -> EDI (max ECX)
 smb_tok:
     push eax
+    push ebx
     push ecx
     push edi
 .sk:
     mov al, [esi]
     cmp al, ' '
-    jne .cp
+    jne .chk_q
     inc esi
     jmp .sk
+.chk_q:
+    xor bl, bl
+    cmp al, '"'
+    je .open_q
+    cmp al, 39                          ; single quote '
+    jne .cp
+.open_q:
+    mov bl, al
+    inc esi
 .cp:
-    test ecx, ecx
-    jz .end
     mov al, [esi]
     test al, al
     jz .end
+    test bl, bl
+    jz .cp_sp
+    cmp al, bl
+    jne .cp_st
+    inc esi
+    jmp .end
+.cp_sp:
     cmp al, ' '
     je .end
+.cp_st:
+    test ecx, ecx
+    jz .cp_skip
     mov [edi], al
-    inc esi
     inc edi
     dec ecx
+.cp_skip:
+    inc esi
     jmp .cp
 .end:
     mov byte [edi], 0
     pop edi
     pop ecx
+    pop ebx
     pop eax
     ret
 

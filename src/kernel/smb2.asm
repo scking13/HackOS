@@ -785,12 +785,74 @@ smb_find_ntlmssp:
     ret
 
 ; ----------------------------------------------------------------------------
-; smb_open_session: TCP -> NEGOTIATE -> SESSION_SETUP (NTLMv2 / Guest)
-;   Also extracts MsvAvNbComputerName (AvId=1) into smb_srv_name.
+; smb_open_session: Smart orchestrator supporting NTLMv2, No-Pass User/Guest,
+;   and MS-NLMP Anonymous auth with automatic fallback on auth failure.
 ;   Output: CF=1 on authenticated SMB2 session
 ; ----------------------------------------------------------------------------
 smb_open_session:
     pushad
+    cmp byte [smb_pass], 0
+    je .empty_pass
+    ; Password provided -> standard NTLMv2
+    xor al, al
+    call smb_open_session_mode
+    jc .ok
+    jmp .fail
+
+.empty_pass:
+    cmp byte [smb_user], 0
+    je .both_empty
+    ; User provided, empty password:
+    ;   1) No-password user (Samba guest ok / null pass)
+    mov al, 1
+    call smb_open_session_mode
+    jc .ok
+    cmp byte [smb_last_stage], 4
+    jne .fail
+    ;   2) NTLMv2 with MD4("")
+    xor al, al
+    call smb_open_session_mode
+    jc .ok
+    cmp byte [smb_last_stage], 4
+    jne .fail
+    ;   3) MS-NLMP Anonymous
+    mov al, 2
+    call smb_open_session_mode
+    jc .ok
+    jmp .fail
+
+.both_empty:
+    ; Blank user & blank password:
+    ;   1) MS-NLMP Anonymous
+    mov al, 2
+    call smb_open_session_mode
+    jc .ok
+    cmp byte [smb_last_stage], 4
+    jne .fail
+    ;   2) "Guest" + empty password
+    mov al, 1
+    call smb_open_session_mode
+    jc .ok
+    jmp .fail
+
+.ok:
+    popad
+    stc
+    ret
+.fail:
+    popad
+    clc
+    ret
+
+; ----------------------------------------------------------------------------
+; smb_open_session_mode: AL = 0 (NTLMv2), 1 (User/Guest No-Pass), 2 (Anonymous)
+;   Also extracts MsvAvNbComputerName (AvId=1) & MsvAvTimestamp (AvId=7).
+;   Sets smb_last_stage: 1=dns, 2=tcp, 3=neg, 4=auth, 0=ok
+; ----------------------------------------------------------------------------
+smb_open_session_mode:
+    pushad
+    mov [smb_auth_mode], al
+    mov byte [smb_last_stage], 1
     call smb_parse_host_port
     mov esi, smb_host_clean
     call smb_parse_ip
@@ -800,6 +862,7 @@ smb_open_session:
 .got_ip:
     mov [smb_ip], eax
 
+    mov byte [smb_last_stage], 2
     mov bx, [smb_port]
     call tcp_connect
     jnc .tcp_err
@@ -811,8 +874,11 @@ smb_open_session:
     mov dword [smb_session_hi], 0
     mov dword [smb_tree_id], 0
     mov byte [smb_srv_name], 0
+    mov dword [smb_srv_ts + 0], 0x12345678
+    mov dword [smb_srv_ts + 4], 0x01DB5000
 
     ; --- 1. SMB2 NEGOTIATE (0x0000) ---
+    mov byte [smb_last_stage], 3
     mov ax, 0x0000
     xor ecx, ecx
     call smb_init_hdr
@@ -849,11 +915,13 @@ smb_open_session:
     mov [smb_max_read], eax
 
     ; --- 2. SMB2 SESSION_SETUP Round 1 (NTLMSSP Type 1 Negotiate) ---
+    mov byte [smb_last_stage], 4
     mov edi, SMB_WORK_BUF + SMBW_NTLMSSP
     mov dword [edi + 0], "NTLM"
     mov dword [edi + 4], 0x00505353     ; "SSP\0"
     mov dword [edi + 8], 1              ; Type 1
-    mov dword [edi + 12], 0xA2088207
+    ; No NTLMSSP_NEGOTIATE_VERSION (0x02000000) since we send a 32-byte header
+    mov dword [edi + 12], 0x00088207
     mov dword [edi + 16], 0
     mov dword [edi + 20], 0
     mov dword [edi + 24], 0
@@ -934,31 +1002,56 @@ smb_open_session:
     cmp ebx, edx
     ja .build_type3
     cmp eax, 1                          ; MsvAvNbComputerName
-    jne .av_next
+    jne .av_chk_ts
     mov edi, smb_srv_name
     push edx
     mov edx, 31
     call smb_u16_to_ascii
     pop edx
     call smb_backfill_host_name
+    jmp .av_next
+.av_chk_ts:
+    cmp eax, 7                          ; MsvAvTimestamp
+    jne .av_next
+    cmp ecx, 8
+    jne .av_next
+    mov eax, [esi + 0]
+    mov [smb_srv_ts + 0], eax
+    mov eax, [esi + 4]
+    mov [smb_srv_ts + 4], eax
 .av_next:
     add esi, ecx
     jmp .av_loop
 
-    ; --- 3. Build & Send NTLMSSP Type 3 (NTLMv2 Auth) ---
+    ; --- 3. Build & Send NTLMSSP Type 3 (mode 0=NTLMv2, 1=NoPass/Guest, 2=Anon) ---
 .build_type3:
+    mov dword [smb_lm_len], 0
+    mov dword [smb_nt_len], 0
+    mov dword [smb_u_len], 0
+    mov dword [smb_t3_flags], 0x00088205
+
+    cmp byte [smb_auth_mode], 2
+    jne .t3_user
+    ; Mode 2: MS-NLMP Anonymous (User="", LMResp=1B 0x00, NTResp=0B, ANONYMOUS flag)
+    mov dword [smb_lm_len], 1
+    mov dword [smb_t3_flags], 0x00080A05
+    jmp .pack_t3
+
+.t3_user:
     mov esi, smb_user
+    cmp byte [esi], 0
+    jne .t3_u_ok
+    mov esi, str_smb_guest              ; Mode 1 fallback with blank user -> "Guest"
+.t3_u_ok:
     mov edi, SMB_WORK_BUF + SMBW_U16_A
     xor bl, bl
     call smb_ascii_to_u16
     mov [smb_u_len], eax
 
-    xor eax, eax
-    mov [smb_nt_len], eax
-    cmp byte [smb_user], 0
-    je .pack_t3                         ; Guest/Anonymous: empty NT response
+    cmp byte [smb_auth_mode], 1
+    je .pack_t3                         ; Mode 1: empty LMResp & empty NTResp
 
-    ; NT_Hash = MD4(UTF16LE(pass))
+    ; Mode 0: NT_Hash = MD4(UTF16LE(pass))
     mov esi, smb_pass
     mov edi, SMB_WORK_BUF + SMBW_U16_B
     xor bl, bl
@@ -980,12 +1073,14 @@ smb_open_session:
     mov edi, smb_resp_key
     call hmac_md5
 
-    ; Build temp blob at SMBW_BLOB
+    ; Build temp blob at SMBW_BLOB (uses server MsvAvTimestamp!)
     mov edi, SMB_WORK_BUF + SMBW_BLOB
     mov dword [edi + 0],  0x00000101
     mov dword [edi + 4],  0
-    mov dword [edi + 8],  0x12345678
-    mov dword [edi + 12], 0x01DB5000
+    mov eax, [smb_srv_ts + 0]
+    mov [edi + 8], eax
+    mov eax, [smb_srv_ts + 4]
+    mov [edi + 12], eax
     mov eax, [pit_ticks]
     xor eax, 0xA5C39E17
     mov [edi + 16], eax
@@ -1033,12 +1128,20 @@ smb_open_session:
     mov dword [edi + 0],  "NTLM"
     mov dword [edi + 4],  0x00505353
     mov dword [edi + 8],  3
-    mov dword [edi + 16], 64
+    ; LMResp (0B normally, or 1B 0x00 for Anonymous at offset 64 + u_len)
+    mov eax, [smb_lm_len]
+    mov [edi + 12], ax
+    mov [edi + 14], ax
+    mov eax, 64
+    add eax, [smb_u_len]
+    mov [edi + 16], eax
+    ; NTResp (offset 64 + u_len + lm_len)
     mov eax, [smb_nt_len]
     mov [edi + 20], ax
     mov [edi + 22], ax
     mov eax, 64
     add eax, [smb_u_len]
+    add eax, [smb_lm_len]
     mov [edi + 24], eax
     mov dword [edi + 32], 64
     mov eax, [smb_u_len]
@@ -1046,12 +1149,22 @@ smb_open_session:
     mov [edi + 38], ax
     mov dword [edi + 40], 64
     mov dword [edi + 48], 64
-    mov dword [edi + 60], 0xA2088205
+    mov eax, [smb_t3_flags]
+    mov [edi + 60], eax
 
     add edi, 64
-    mov esi, SMB_WORK_BUF + SMBW_U16_A
     mov ecx, [smb_u_len]
+    test ecx, ecx
+    jz .pk_lm
+    mov esi, SMB_WORK_BUF + SMBW_U16_A
     rep movsb
+.pk_lm:
+    mov ecx, [smb_lm_len]
+    test ecx, ecx
+    jz .pk_nt
+    mov byte [edi], 0                   ; MS-NLMP Anonymous 1-byte LM response
+    inc edi
+.pk_nt:
     mov ecx, [smb_nt_len]
     test ecx, ecx
     jz .t3_send
@@ -1091,6 +1204,7 @@ smb_open_session:
     test eax, eax
     jnz .auth_err
 
+    mov byte [smb_last_stage], 0
     popad
     stc
     ret
@@ -1099,13 +1213,32 @@ smb_open_session:
            jmp .fail
 .tcp_err:  mov dword [smb_status_ptr], str_smb_st_tcp
            jmp .fail
-.neg_err:  mov dword [smb_status_ptr], str_smb_st_neg
+.neg_err:  mov esi, str_smb_pfx_neg
+           call smb_set_nt_err
            jmp .fail_cls
-.auth_err: mov dword [smb_status_ptr], str_smb_st_auth
+.auth_err: mov esi, str_smb_pfx_auth
+           call smb_set_nt_err
 .fail_cls: call tcp_close
 .fail:     popad
            clc
            ret
+
+; Formats ESI prefix + 8-hex-digit [smb_last_nt] into smb_err_buf -> smb_status_ptr
+smb_set_nt_err:
+    pushad
+    mov edi, smb_err_buf
+    call copy_z_adv
+    mov eax, [smb_last_nt]
+    mov ecx, 4
+.hx:
+    rol eax, 8
+    call fmt_hex8_raw
+    add edi, 2
+    loop .hx
+    mov byte [edi], 0
+    mov dword [smb_status_ptr], smb_err_buf
+    popad
+    ret
 
 ; Copies smb_srv_name into matching SMB_HOST_TABLE entry if its name is empty
 smb_backfill_host_name:
@@ -2686,6 +2819,16 @@ str_smb_st_rpc:     db "SMB2: SRVSVC RPC failed", 0
 str_smb_st_shok:    db "SMB2: Shares ready! Click one.", 0
 str_smb_ipc:        db "IPC$", 0
 str_smb_srvsvc:     db "srvsvc", 0
+str_smb_guest:      db "Guest", 0
+str_smb_pfx_auth:   db "SMB2: Auth err ", 0
+str_smb_pfx_neg:    db "SMB2: Neg err ", 0
+
+smb_auth_mode:      db 0
+smb_last_stage:     db 0
+smb_lm_len:         dd 0
+smb_t3_flags:       dd 0
+smb_srv_ts:         dd 0x12345678, 0x01DB5000
+smb_err_buf:        times 32 db 0
 
 ; 72-byte DCE/RPC Bind PDU for SRVSVC 4b324fc8-1670-01d3-1278-5a47bf6ee188 v3.0
 rpc_bind_srvsvc:
