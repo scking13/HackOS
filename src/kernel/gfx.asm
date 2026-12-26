@@ -1848,6 +1848,132 @@ ln_sy:       dd 0
 ln_err:      dd 0
 ln_col:      dd 0
 
+; ----------------------------------------------------------------------------
+; gfx_blit_argb_scaled: blits 0x00RRGGBB source buffer scaled to dst rect
+;   Input: ESI=src, EAX=dst_x, EBX=dst_y, ECX=dst_w, EDX=dst_h
+;          [gfx_bs_sw]=src_w, [gfx_bs_sh]=src_h
+; ----------------------------------------------------------------------------
+gfx_blit_argb_scaled:
+    pushad
+    mov [gfx_bs_src], esi
+    mov [gfx_bs_dx], eax
+    mov [gfx_bs_dy], ebx
+    mov [gfx_bs_dw], ecx
+    mov [gfx_bs_dh], edx
+    cmp dword [gfx_bs_sw], 0
+    jle .done
+    cmp dword [gfx_bs_sh], 0
+    jle .done
+    test ecx, ecx
+    jle .done
+    test edx, edx
+    jle .done
+
+    ; Compute 16.16 fixed-point step_x = (src_w << 16) / dst_w, step_y = (src_h << 16) / dst_h
+    mov eax, [gfx_bs_sw]
+    xor edx, edx
+    shld edx, eax, 16
+    shl eax, 16
+    div dword [gfx_bs_dw]
+    mov [gfx_bs_sx], eax
+
+    mov eax, [gfx_bs_sh]
+    xor edx, edx
+    shld edx, eax, 16
+    shl eax, 16
+    div dword [gfx_bs_dh]
+    mov [gfx_bs_sy], eax
+
+    xor ebp, ebp                        ; cur_y = 0
+    mov dword [gfx_bs_yf], 0            ; src_y (16.16)
+.row:
+    cmp ebp, [gfx_bs_dh]
+    jae .done
+    mov ebx, [gfx_bs_dy]
+    add ebx, ebp
+    test ebx, ebx
+    jl .next_row
+    cmp ebx, [screen_h]
+    jge .done
+
+    ; Compute src row pointer
+    mov eax, [gfx_bs_yf]
+    shr eax, 16
+    cmp eax, [gfx_bs_sh]
+    jb .sy_ok
+    mov eax, [gfx_bs_sh]
+    dec eax
+.sy_ok:
+    imul eax, [gfx_bs_sw]
+    shl eax, 2
+    add eax, [gfx_bs_src]
+    mov [gfx_bs_sr], eax
+
+    ; Compute dst row start
+    mov edi, ebx
+    imul edi, [bb_pitch]
+    add edi, BACKBUF_ADDR
+    mov eax, [gfx_bs_dx]
+    lea edi, [edi + eax*4]
+
+    ; Fast 1:1 row copy when src_w == dst_w and fully in-bounds
+    mov eax, [gfx_bs_sw]
+    cmp eax, [gfx_bs_dw]
+    jne .scale_row
+    mov eax, [gfx_bs_dx]
+    test eax, eax
+    jl .scale_row
+    add eax, [gfx_bs_dw]
+    cmp eax, [screen_w]
+    jg .scale_row
+    mov esi, [gfx_bs_sr]
+    mov ecx, [gfx_bs_dw]
+    rep movsd
+    jmp .next_row
+
+.scale_row:
+    mov esi, [gfx_bs_sr]
+    xor edx, edx                        ; src_x (16.16)
+    xor ecx, ecx                        ; col
+.col:
+    cmp ecx, [gfx_bs_dw]
+    jae .next_row
+    mov eax, [gfx_bs_dx]
+    add eax, ecx
+    test eax, eax
+    jl .c_nx
+    cmp eax, [screen_w]
+    jge .next_row
+    mov eax, edx
+    shr eax, 16
+    mov eax, [esi + eax*4]
+    mov [edi + ecx*4], eax
+.c_nx:
+    add edx, [gfx_bs_sx]
+    inc ecx
+    jmp .col
+
+.next_row:
+    mov eax, [gfx_bs_sy]
+    add [gfx_bs_yf], eax
+    inc ebp
+    jmp .row
+.done:
+    popad
+    ret
+
+gfx_bs_src: dd 0
+gfx_bs_sw:  dd 0
+gfx_bs_sh:  dd 0
+gfx_bs_dx:  dd 0
+gfx_bs_dy:  dd 0
+gfx_bs_dw:  dd 0
+gfx_bs_dh:  dd 0
+gfx_bs_sx:  dd 0
+gfx_bs_sy:  dd 0
+gfx_bs_yf:  dd 0
+gfx_bs_sr:  dd 0
+
 hex_chars:  db "0123456789ABCDEF"
 
 ; Classic Windows 3.11 Arrow Cursor (0=transparent, 1=black, 2=white)

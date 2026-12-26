@@ -200,6 +200,21 @@ ch:06 au:09 as:0C eap:4 gtk:1 dh:3 ok:04 er:00
   - Unified file routing (`files_classify_ext` in `src/kernel/app_files.asm`): `0`=Text→Notepad, `1`=Audio→Media Player 95, `2`=HTML→Cyber Browser, `3`=BMP→Paintbrush (`paint_load_bmp_mem`), `4`=WebImg→Cyber Browser (`about:localimg`), `5`=Video/notice, `6`=Bin/notice.
   - SMB2 protocol stack supports MS-SMB2 3.1.4.1 HMAC-SHA256 packet signing (`v0.13.9`), `FileIdBothDirectoryInformation` `FileName` offset `104` + UTF-16LE sanitization + dir sort (`v0.13.10`), LAN discovery + DCE/RPC `NetrShareEnum` (`v0.13.6`), and NTLMv2 auth with Guest/Anonymous fallback (`v0.13.7`–`v0.13.8`).
 - **No Paging / Single Address Space:** Flat ring-0 32-bit protected mode; no process isolation or virtual memory.
-- **No Video Decoding Yet:** MP4/MKV/AVI video files show a safe status-bar notice instead of loading multi-GB files into RAM.
+- **v0.16.0 Pure-Assembly H.264 Baseline Video & HLZ4 Stage 2 Kernel:**
+  - **HLZ4 Kernel Compression (`src/boot/stage2.asm`, `build.ps1`):** Disk slot `LBA 17..624` (`311,296` B max) now stores an `HLZ4`-compressed kernel payload (`kernel.lz4 = 271,766` B), which Stage 2 snapshots raw to `KERNEL_CLEAN_COPY` (`0x00900000`) for `hdd_install.asm` and decompresses into `KERNEL_LOAD` (`0x00010000`, `524,288` B max; `kernel.bin = 379,276` B, ~145 KB free in RAM). `src/boot/mbr.asm` (`512` B) is untouched.
+  - **8 MB H.264 Arena (`H264_RAM_BASE` @ `0x03800000..0x03FFFFFF`):**
+    - `H264_DPB_BASE` (`0x03800000`, 4 MB: 8×512 KB YUV420p slots)
+    - `H264_RGB_BUF` (`0x03C00000`, 1.5 MB BT.601 ARGB32 output)
+    - `H264_MB_CTX` (`0x03D80000`, 512 KB per-MB neighbor/MV/nC context)
+    - `H264_RBSP_BUF` (`0x03E00000`, 512 KB de-emulated NAL RBSP)
+    - `MP4_SAMPLE_TAB` (`0x03E80000`, 1 MB flat `{file_off, byte_len}` table)
+    - `H264_WORK_BUF` (`0x03F80000`, 512 KB demuxer & CAVLC/IDCT scratch)
+  - **ISOBMFF MP4 & Annex-B Demuxer (`src/kernel/mp4.asm`):** Supports `avc1`/`avc3` + `avcC`, `stts`/`stsc`/`stco`/`co64`/`stsz`, and raw Annex-B `.h264`/`.264` elementary streams (`h264_probe_mem`, `mp4_parse_mem`, `annexb_index_mem`).
+  - **H.264 Constrained Baseline / Baseline Decoder (`src/kernel/h264.asm`, `src/kernel/h264_tables.inc`):** Pure 32-bit x86 NASM CAVLC decoder (canonical Apache-2.0 `h264bsd` VLC tables + Table 9-4 `coded_block_pattern`), 4×4 integer IDCT, 4×4 Luma / 2×2 Chroma DC Hadamard transforms, all 9 `Intra_4x4` + 4 `Intra_16x16` + 4 `Intra_Chroma` modes + `I_PCM`, P-slices (`P_Skip` with §8.4.1.1 zero-MV rule, `P_16x16`, `P_16x8`, `P_8x16`, `P_8x8`/`P_8x8ref0` sub-MBs `0..3`, Intra-in-P), §8.4.1.3.1 median MV prediction with `D` fallback, 6-tap half-pel / QPel luma & 1/8-pel bilinear chroma MC, Section 8.7 in-loop deblocking, and BT.601 YUV420p→ARGB32. Supports up to `640x480` progressive YUV 4:2:0 (`cabac=0`).
+  - **UI & Routing (`gfx.asm`, `app_media.asm`, `app_files.asm`):** Added `gfx_blit_argb_scaled`, Media Player 95 Video Mode (`Play/Pause/Stop/Step/Loop/Audio`, `WxH`, `cur/total`), `6:H264` demo (`h264_demo.inc`), green `264` self-test pill (`ST: WAV ADP QOA MOD MP3 AIF 264`), and File Manager / `curl -p` / `smb play` auto-routing.
+  - **QEMU Verification vs FFmpeg (`cv2.VideoCapture`):**
+    - `T1-DEMO` (`6:H264`, 160×128 MP4, animated): **46.48 dB** (`changed=True`, I-frame max diff = 3)
+    - `T2-320` (HTTP `curl -p`, 320×240 MP4, P-frames 2–4): **46.48–46.50 dB**
+    - `T3-ANXB` (SMB2 `smb play`, 160×128 Annex-B): **46.47 dB**
 - **Single-threaded Polling Net:** Blocking loops use `hlt` with PIT tick deadlines (`10 ms` granularity).
 - **QEMU TCG Boot Time:** Boot-time 4096-iter `PBKDF2-HMAC-SHA1` self-test takes ~8–12 s in unaccelerated QEMU TCG (fast on real Pentium M silicon).

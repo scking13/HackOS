@@ -58,10 +58,12 @@ media_play_loaded:
     popad
     ret
 
-; 1-click demo launchers (EDI = 1..5: Synth/ADPCM/QOA/MOD/MP3)
+; 1-click demo launchers (EDI = 1..6: Synth/ADPCM/QOA/MOD/MP3/H264)
 media_play_demo:
     pushad
     call ac97_stop_stream
+    call h264_stop
+    mov byte [h264_active], 0
     cmp edi, 1
     jne .d2
     call audio_load_demo_synth
@@ -86,18 +88,98 @@ media_play_demo:
     mov dword [media_track_ptr], str_md_d4
     jmp .go
 .d5:
+    cmp edi, 5
+    jne .d6
     call audio_load_demo_mp3
     mov dword [media_track_ptr], str_md_d5
 .go:
     call media_play_loaded
     popad
     ret
+.d6:
+    mov esi, h264_demo_start
+    mov ecx, H264_DEMO_SIZE
+    mov edx, str_md_d6
+    call media_open_and_play_video
+    popad
+    ret
+
+; Unified video launcher: stops AC'97, copies title, opens H.264 MP4/Annex-B
+;   Input: ESI = buf, ECX = len, EDX = track_name_ptr -> CF=1 on success
+media_open_and_play_video:
+    pushad
+    push esi
+    push ecx
+    call ac97_stop_stream
+    mov byte [audio_mp3_stream], 0
+    mov byte [audio_mp3_eof], 1
+    cmp edx, media_ext_track
+    je .vp_set
+    cmp edx, media_url_buf
+    je .vp_set
+    test edx, edx
+    jz .vp_no
+    push esi
+    push edi
+    mov esi, edx
+    mov edi, media_ext_track
+    mov ecx, 90
+.vpn_l:
+    lodsb
+    mov [edi], al
+    test al, al
+    jz .vpn_d
+    inc edi
+    dec ecx
+    jnz .vpn_l
+    mov byte [edi], 0
+.vpn_d:
+    pop edi
+    pop esi
+    mov edx, media_ext_track
+.vp_set:
+    mov [media_track_ptr], edx
+.vp_no:
+    pop ecx
+    pop esi
+    call h264_open_mem
+    jnc .vp_err
+    call h264_decode_next_frame
+    jnc .vp_err
+    mov byte [h264_playing], 1
+    mov byte [media_state], MEDIA_PLAYING
+    mov dword [media_status_ptr], str_md_st_vid
+    mov byte [gui_full_dirty], 1
+    popad
+    stc
+    ret
+.vp_err:
+    call h264_stop
+    mov byte [h264_active], 0
+    mov byte [media_state], MEDIA_STOPPED
+    mov eax, [h264_err_ptr]
+    mov [media_status_ptr], eax
+    mov byte [gui_full_dirty], 1
+    popad
+    clc
+    ret
 
 ; Unified launcher: stops AC'97, copies track title, runs smart codec probe/decode
+;   (Auto-routes H.264 MP4/Annex-B to media_open_and_play_video when AUTO!)
 ;   Input:  ESI = buffer, ECX = len, EDX = track_name_ptr
 ;   Output: CF=1 if playing, CF=0 on error (with [media_status_ptr] = [audio_err_ptr])
 media_open_and_play_mem:
     pushad
+    cmp dword [audio_forced_codec], 0
+    jne .not_vid
+    call h264_probe_mem
+    jnc .not_vid
+    call media_open_and_play_video
+    popad
+    ret
+.not_vid:
+    call h264_stop
+    mov byte [h264_active], 0
     push esi
     push ecx
     call ac97_stop_stream
@@ -321,13 +403,24 @@ media_handle_key:
     call media_play_demo
     jmp .done
 .k5: cmp al, '5'
-    jne .k_spc
+    jne .k6
     mov edi, 5
+    call media_play_demo
+    jmp .done
+.k6: cmp al, '6'
+    jne .k_spc
+    mov edi, 6
     call media_play_demo
     jmp .done
 .k_spc:
     cmp al, ' '
     jne .k_v
+    cmp byte [h264_active], 1
+    jne .k_spc_aud
+    xor byte [h264_playing], 1
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.k_spc_aud:
     cmp byte [media_state], MEDIA_PLAYING
     jne .k_res
     call ac97_stop_stream
@@ -449,6 +542,60 @@ media_handle_click:
     pushad
     mov byte [media_url_focus], 0
 
+    ; Video Mode transport bar: y in [28..50)
+    cmp byte [h264_active], 1
+    jne .aud_click
+    cmp ebx, 28
+    jl .done
+    cmp ebx, 50
+    jge .done
+    cmp eax, 10
+    jl .done
+    cmp eax, 62
+    jge .vb_pause
+    mov byte [h264_playing], 1
+    mov byte [media_state], MEDIA_PLAYING
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.vb_pause:
+    cmp eax, 120
+    jge .vb_stop
+    mov byte [h264_playing], 0
+    mov byte [media_state], MEDIA_PAUSED
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.vb_stop:
+    cmp eax, 174
+    jge .vb_step
+    call h264_stop
+    call h264_rewind
+    call h264_decode_next_frame
+    mov byte [media_state], MEDIA_STOPPED
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.vb_step:
+    cmp eax, 228
+    jge .vb_loop
+    mov byte [h264_playing], 0
+    call h264_decode_next_frame
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.vb_loop:
+    cmp eax, 284
+    jge .vb_aud
+    xor byte [h264_loop], 1
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.vb_aud:
+    cmp eax, 348
+    jg .done
+    call h264_stop
+    mov byte [h264_active], 0
+    mov byte [media_state], MEDIA_STOPPED
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.aud_click:
     ; Transport & Volume Row: y in [112..136)
     cmp ebx, 112
     jl .done
@@ -526,33 +673,39 @@ media_handle_click:
 .dm_chk:
     cmp eax, 10
     jl .done
-    cmp eax, 88
+    cmp eax, 68
     jge .dm2
     mov edi, 1
     call media_play_demo
     jmp .done
 .dm2:
-    cmp eax, 168
+    cmp eax, 128
     jge .dm3
     mov edi, 2
     call media_play_demo
     jmp .done
 .dm3:
-    cmp eax, 234
+    cmp eax, 186
     jge .dm4
     mov edi, 3
     call media_play_demo
     jmp .done
 .dm4:
-    cmp eax, 302
+    cmp eax, 244
     jge .dm5
     mov edi, 4
     call media_play_demo
     jmp .done
 .dm5:
-    cmp eax, 370
-    jg .done
+    cmp eax, 302
+    jge .dm6
     mov edi, 5
+    call media_play_demo
+    jmp .done
+.dm6:
+    cmp eax, 372
+    jg .done
+    mov edi, 6
     call media_play_demo
     jmp .done
 
@@ -627,6 +780,9 @@ draw_client_media:
 
     mov esi, [thm_panel_bg]
     call gfx_fill_rect
+
+    cmp byte [h264_active], 1
+    je draw_media_video
 
     ; --- Visualizer Box (x=10, y=8, w=cli_w-20, h=74) ---
     mov eax, [cli_x]
@@ -918,27 +1074,31 @@ draw_client_media:
     mov esi, str_md_b_vp
     call media_draw_btn
 
-    ; --- Built-in 5-Codec Demo Bar + Right-Aligned [Mode:AUTO] (y=142..166) ---
+    ; --- Built-in 6-Codec Demo Bar + Right-Aligned [Mode:AUTO] (y=142..166) ---
     mov eax, 10
     mov ebx, 142
-    mov ecx, 76
+    mov ecx, 56
     mov esi, str_md_d1_b
     call media_draw_btn
-    mov eax, 90
-    mov ecx, 76
+    mov eax, 70
+    mov ecx, 56
     mov esi, str_md_d2_b
     call media_draw_btn
-    mov eax, 170
-    mov ecx, 62
+    mov eax, 130
+    mov ecx, 54
     mov esi, str_md_d3_b
     call media_draw_btn
-    mov eax, 236
-    mov ecx, 64
+    mov eax, 188
+    mov ecx, 54
     mov esi, str_md_d4_b
     call media_draw_btn
-    mov eax, 304
-    mov ecx, 64
+    mov eax, 246
+    mov ecx, 54
     mov esi, str_md_d5_b
+    call media_draw_btn
+    mov eax, 304
+    mov ecx, 66
+    mov esi, str_md_d6_b
     call media_draw_btn
 
     ; Codec selection mode pill (accent-outlined in AUTO mode)
@@ -1089,45 +1249,220 @@ draw_client_media:
     xor edi, edi
     call ui_draw_status_bar
 
-    ; Right-side 6-codec self-test badge (cleared from resize grip)
+    ; Right-side 7-codec self-test badge (cleared from resize grip)
     mov eax, [cli_x]
     add eax, [cli_w]
-    sub eax, 246
+    sub eax, 278
     mov ebx, [cli_y]
     add ebx, [cli_h]
     sub ebx, 19
     mov esi, str_md_st_hdr
     mov edi, 0x0080A0B8
     call gfx_draw_string
-    add eax, 30
+    add eax, 28
     mov esi, str_md_st_w
     test byte [audio_selftest_mask], 1
-    call .st_pill
+    call media_st_pill
     add eax, 32
     mov esi, str_md_st_a
     test byte [audio_selftest_mask], 2
-    call .st_pill
+    call media_st_pill
     add eax, 32
     mov esi, str_md_st_q
     test byte [audio_selftest_mask], 4
-    call .st_pill
+    call media_st_pill
     add eax, 32
     mov esi, str_md_st_m
     test byte [audio_selftest_mask], 8
-    call .st_pill
+    call media_st_pill
     add eax, 32
     mov esi, str_md_st_p
     test byte [audio_selftest_mask], 16
-    call .st_pill
+    call media_st_pill
     add eax, 32
     mov esi, str_md_st_f
     test byte [audio_selftest_mask], 32
-    call .st_pill
+    call media_st_pill
+    add eax, 32
+    mov esi, str_md_st_v
+    test byte [h264_selftest_ok], 1
+    call media_st_pill
 
     popad
     ret
 
-.st_pill:
+; ----------------------------------------------------------------------------
+; draw_media_video: H.264 Video Mode viewport (tail-jumped from draw_client_media)
+; ----------------------------------------------------------------------------
+draw_media_video:
+    ; Top telemetry row (y=8): track title + WxH + frame progress
+    mov eax, [cli_x]
+    add eax, 10
+    mov ebx, [cli_y]
+    add ebx, 8
+    mov ecx, 24
+    mov esi, [media_track_ptr]
+    mov edi, 0x0000F0FF
+    call gfx_draw_string_trunc
+
+    ; Progress bar (x=210..cli_w-12, y=10, h=10)
+    mov eax, [cli_x]
+    add eax, 210
+    mov ebx, [cli_y]
+    add ebx, 10
+    mov ecx, [cli_w]
+    sub ecx, 222
+    mov edx, 10
+    xor esi, esi
+    mov edi, [h264_total_frames]
+    test edi, edi
+    jz .vp_d
+    push eax
+    push edx
+    mov eax, [h264_cur_frame]
+    mov ecx, 100
+    mul ecx
+    div edi
+    cmp eax, 100
+    jbe .vp_ok
+    mov eax, 100
+.vp_ok:
+    mov esi, eax
+    pop edx
+    pop eax
+    mov ecx, [cli_w]
+    sub ecx, 222
+.vp_d:
+    mov edi, 0x00FF2090
+    call perf_draw_bar
+
+    ; Video transport buttons (y=28..50)
+    mov eax, 10
+    mov ebx, 28
+    mov ecx, 48
+    mov edx, 22
+    mov esi, str_md_b_play
+    xor edi, edi
+    call ui_draw_btn
+    mov eax, 62
+    mov ecx, 54
+    mov esi, str_md_b_pause
+    call ui_draw_btn
+    mov eax, 120
+    mov ecx, 50
+    mov esi, str_md_b_stop
+    call ui_draw_btn
+    mov eax, 174
+    mov ecx, 50
+    mov esi, str_md_b_step
+    call ui_draw_btn
+    mov eax, 228
+    mov ecx, 52
+    mov esi, str_md_b_loop
+    xor edi, edi
+    cmp byte [h264_loop], 1
+    jne .lp_n
+    mov edi, 1
+.lp_n:
+    call ui_draw_btn
+    mov eax, 284
+    mov ecx, 60
+    mov esi, str_md_b_aud
+    xor edi, edi
+    call ui_draw_btn
+
+    ; Resolution / frame counter right-aligned
+    mov eax, [cli_x]
+    add eax, [cli_w]
+    sub eax, 172
+    mov ebx, [cli_y]
+    add ebx, 31
+    push eax
+    mov eax, [h264_disp_w]
+    mov edi, num_buf
+    call fmt_dec
+    pop eax
+    mov esi, num_buf
+    mov edi, 0x0040F090
+    call gfx_draw_string
+    add eax, 26
+    mov esi, str_md_vx
+    call gfx_draw_string
+    add eax, 10
+    push eax
+    mov eax, [h264_disp_h]
+    mov edi, num_buf
+    call fmt_dec
+    pop eax
+    mov esi, num_buf
+    call gfx_draw_string
+    add eax, 32
+    push eax
+    mov eax, [h264_cur_frame]
+    mov edi, num_buf
+    call fmt_dec
+    pop eax
+    mov esi, num_buf
+    mov edi, [thm_panel_fg]
+    call gfx_draw_string
+    add eax, 26
+    mov esi, str_md_vsl
+    call gfx_draw_string
+    add eax, 10
+    push eax
+    mov eax, [h264_total_frames]
+    mov edi, num_buf
+    call fmt_dec
+    pop eax
+    mov esi, num_buf
+    call gfx_draw_string
+
+    ; Video Viewport box (x=10, y=54, w=cli_w-20, h=cli_h-80)
+    mov eax, [cli_x]
+    add eax, 10
+    mov ebx, [cli_y]
+    add ebx, 54
+    mov ecx, [cli_w]
+    sub ecx, 20
+    mov edx, [cli_h]
+    sub edx, 80
+    mov [md_vx], eax
+    mov [md_vy], ebx
+    mov [md_vw], ecx
+    mov [md_vh], edx
+    mov esi, 0x00020508
+    call gfx_fill_rect
+    mov esi, [thm_accent]
+    call gfx_rect_outline
+
+    ; Blit H264_RGB_BUF scaled to viewport interior (aspect-preserving letterbox)
+    cmp dword [h264_disp_w], 0
+    je .vst
+    cmp dword [h264_disp_h], 0
+    je .vst
+    mov eax, [h264_disp_w]
+    mov [gfx_bs_sw], eax
+    mov eax, [h264_disp_h]
+    mov [gfx_bs_sh], eax
+    mov esi, H264_RGB_BUF
+    mov eax, [md_vx]
+    inc eax
+    mov ebx, [md_vy]
+    inc ebx
+    mov ecx, [md_vw]
+    sub ecx, 2
+    mov edx, [md_vh]
+    sub edx, 2
+    call gfx_blit_argb_scaled
+
+.vst:
+    mov esi, [media_status_ptr]
+    xor edi, edi
+    call ui_draw_status_bar
+    popad
+    ret
+
+media_st_pill:
     mov edi, 0x0040F090
     jnz .sp_d
     mov edi, 0x00FF5050
@@ -1199,23 +1534,32 @@ str_md_b_mute:      db "Mute", 0
 str_md_b_unm:       db "Unmt", 0
 str_md_b_vm:        db "V-", 0
 str_md_b_vp:        db "V+", 0
-str_md_d1_b:        db "1:Synth", 0
-str_md_d2_b:        db "2:ADPCM", 0
+str_md_d1_b:        db "1:WAV", 0
+str_md_d2_b:        db "2:ADP", 0
 str_md_d3_b:        db "3:QOA", 0
 str_md_d4_b:        db "4:MOD", 0
 str_md_d5_b:        db "5:MP3", 0
+str_md_d6_b:        db "6:H264", 0
+str_md_b_step:      db "Step", 0
+str_md_b_loop:      db "Loop", 0
+str_md_b_aud:       db "Audio", 0
+str_md_vx:          db "x", 0
+str_md_vsl:         db "/", 0
 str_md_d1:          db "Demo: Cyber Synth WAV", 0
 str_md_d2:          db "Demo: IMA-ADPCM Test", 0
 str_md_d3:          db "Demo: QOA LMS Test", 0
 str_md_d4:          db "Demo: ProTracker MOD", 0
 str_md_d5:          db "Demo: MPEG-1 Layer III", 0
+str_md_d6:          db "Demo: H.264 Baseline MP4", 0
+str_md_st_vid:      db "Playing H.264 Baseline video...", 0
+str_md_st_v:        db "264", 0
 str_md_url_hint:    db "http://host/track.mp3 (or .wav/.qoa/.mod)", 0
 str_md_b_stream:    db "Stream", 0
 str_md_b_smb:       db "SMB LAN", 0
 str_md_fs_hdr:      db "HACKFS AUDIO FILES (CLICK TO PLAY)", 0
 str_md_b_lbl:       db "B", 0
 
-str_md_st_ready:    db "Press 1-5 for instant codec demos.", 0
+str_md_st_ready:    db "Press 1-6 for codec demos.", 0
 str_md_st_play:     db "Playing via AC'97 DMA...", 0
 str_md_st_eof:      db "Playback finished.", 0
 str_md_st_err:      db "No decoded audio loaded.", 0

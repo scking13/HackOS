@@ -16,8 +16,8 @@
 ;   0x00006600 - 0x00007BFF           16-bit Real Mode stack (SS=0, SP=0x7C00)
 ;   0x00007C00 - 0x00007DFF  (512 B)  Stage 1 MBR
 ;   0x00007E00 - 0x00009DFF  (8 KB)   Stage 2 Loader
-;   0x00010000 - 0x0005BFFF  (304 KB) 32-bit Protected Mode Kernel
-;   0x00060000 - 0x0008FFFF  (192 KB) Stage 2 temporary firmware load buffer
+;   0x00010000 - 0x0008FFFF  (512 KB) 32-bit Protected Mode Kernel (decompressed from HLZ4)
+;   0x00060000 - 0x0008FFFF  (192 KB) Stage 2 temporary firmware load buffer (copied to 0x00700000)
 ;   0x00100000 - 0x001F0000           32-bit Kernel Stack (ESP=0x001F0000)
 ;   0x00200000 - 0x005FFFFF  (4 MB)   32-bit ARGB Software Backbuffer
 ;   0x00600000 - 0x0060FFFF  (64 KB)  Paintbrush 320x200 1-byte/pixel canvas buffer
@@ -74,6 +74,7 @@
 ;   0x01780000 - 0x017FFFFF  (512 KB) SMB2 TX/RX buffers, dir table & NTLMv2 work
 ;   0x01800000 - 0x027FFFFF  (16 MB)  Media file / large download buffer (MEDIA_FILE_BUF)
 ;   0x02800000 - 0x037FFFFF  (16 MB)  Decoded 16-bit stereo PCM circular ring (MEDIA_PCM_BUF)
+;   0x03800000 - 0x03FFFFFF  (8 MB)   H.264 Baseline decoder & MP4 sample arena (H264_RAM_BASE)
 ; ============================================================================
 
 FONT_ADDR       equ 0x00005000
@@ -152,6 +153,13 @@ MEDIA_PCM_BUF      equ 0x02800000
 MEDIA_PCM_MAX      equ 16777216
 MEDIA_PCM_FRAMES   equ 4194304       ; 0x00400000 (exact power of 2)
 MEDIA_PCM_MASK     equ 0x003FFFFF
+H264_RAM_BASE      equ 0x03800000
+H264_DPB_BASE      equ (H264_RAM_BASE + 0x000000) ; 8 x 512 KB YUV420p slots (4 MB)
+H264_RGB_BUF       equ (H264_RAM_BASE + 0x400000) ; 1.5 MB decoded ARGB32 frame (up to 640x480)
+H264_MB_CTX        equ (H264_RAM_BASE + 0x580000) ; 512 KB macroblock context (2048 x 256 B)
+H264_RBSP_BUF      equ (H264_RAM_BASE + 0x600000) ; 512 KB de-emulated NAL RBSP
+MP4_SAMPLE_TAB     equ (H264_RAM_BASE + 0x680000) ; 1 MB sample table (131072 x 8 B)
+H264_WORK_BUF      equ (H264_RAM_BASE + 0x780000) ; 512 KB CAVLC LUTs & scratch
 MP3_WORK_BASE      equ 0x01740000
 SMB_RAM_BASE       equ 0x01780000
 SMB_TX_BUF         equ (SMB_RAM_BASE + 0x00000)

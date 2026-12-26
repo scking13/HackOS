@@ -77,16 +77,119 @@ $Stage2Len = (Get-Item $Stage2Bin).Length
 $KernelLen = (Get-Item $KernelBin).Length
 $FwLen     = (Get-Item $FwPath).Length
 
+if (-not ("HackOSLz4" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Collections.Generic;
+
+public static class HackOSLz4 {
+    public static byte[] Compress(byte[] src) {
+        int n = src.Length;
+        var outBuf = new List<byte>(n);
+        int[] ht = new int[65536];
+        for (int k = 0; k < ht.Length; k++) ht[k] = -1;
+        int anchor = 0, i = 0;
+        while (i < n - 12) {
+            uint v = (uint)(src[i] | (src[i+1] << 8) | (src[i+2] << 16) | (src[i+3] << 24));
+            int h = (int)((v * 2654435761u) >> 16) & 0xFFFF;
+            int prev = ht[h];
+            ht[h] = i;
+            if (prev >= 0 && (i - prev) <= 65535 && (i - prev) > 0 &&
+                src[prev] == src[i] && src[prev+1] == src[i+1] &&
+                src[prev+2] == src[i+2] && src[prev+3] == src[i+3]) {
+                int ml = 4;
+                while (i + ml < n - 5 && src[prev + ml] == src[i + ml]) ml++;
+                int litLen = i - anchor;
+                byte tok = (byte)((Math.Min(litLen, 15) << 4) | Math.Min(ml - 4, 15));
+                outBuf.Add(tok);
+                if (litLen >= 15) {
+                    int rem = litLen - 15;
+                    while (rem >= 255) { outBuf.Add(255); rem -= 255; }
+                    outBuf.Add((byte)rem);
+                }
+                for (int j = anchor; j < i; j++) outBuf.Add(src[j]);
+                int off = i - prev;
+                outBuf.Add((byte)(off & 0xFF));
+                outBuf.Add((byte)((off >> 8) & 0xFF));
+                if (ml - 4 >= 15) {
+                    int rem = ml - 4 - 15;
+                    while (rem >= 255) { outBuf.Add(255); rem -= 255; }
+                    outBuf.Add((byte)rem);
+                }
+                i += ml;
+                anchor = i;
+                continue;
+            }
+            i++;
+        }
+        int lastLit = n - anchor;
+        outBuf.Add((byte)(Math.Min(lastLit, 15) << 4));
+        if (lastLit >= 15) {
+            int rem = lastLit - 15;
+            while (rem >= 255) { outBuf.Add(255); rem -= 255; }
+            outBuf.Add((byte)rem);
+        }
+        for (int j = anchor; j < n; j++) outBuf.Add(src[j]);
+        return outBuf.ToArray();
+    }
+
+    public static byte[] Decompress(byte[] comp, int rawLen) {
+        byte[] dst = new byte[rawLen];
+        int si = 0, di = 0, end = comp.Length;
+        while (si < end) {
+            int tok = comp[si++];
+            int lit = tok >> 4;
+            if (lit == 15) { int b; do { b = comp[si++]; lit += b; } while (b == 255); }
+            for (int k = 0; k < lit; k++) dst[di++] = comp[si++];
+            if (si >= end) break;
+            int off = comp[si] | (comp[si + 1] << 8);
+            si += 2;
+            int ml = tok & 15;
+            if (ml == 15) { int b; do { b = comp[si++]; ml += b; } while (b == 255); }
+            ml += 4;
+            int mi = di - off;
+            for (int k = 0; k < ml; k++) dst[di++] = dst[mi++];
+        }
+        if (di != rawLen) throw new InvalidOperationException("LZ4 size mismatch: " + di + " vs " + rawLen);
+        return dst;
+    }
+
+    public static byte[] WrapHlz4(byte[] raw) {
+        byte[] comp = Compress(raw);
+        byte[] check = Decompress(comp, raw.Length);
+        for (int i = 0; i < raw.Length; i++) {
+            if (check[i] != raw[i]) throw new InvalidOperationException("LZ4 round-trip mismatch at " + i);
+        }
+        byte[] hdr = new byte[12 + comp.Length];
+        hdr[0] = (byte)'H'; hdr[1] = (byte)'L'; hdr[2] = (byte)'Z'; hdr[3] = (byte)'4';
+        BitConverter.GetBytes(comp.Length).CopyTo(hdr, 4);
+        BitConverter.GetBytes(raw.Length).CopyTo(hdr, 8);
+        Array.Copy(comp, 0, hdr, 12, comp.Length);
+        return hdr;
+    }
+}
+"@
+}
+
+$KernelLz4Bin = Join-Path $BuildDir "kernel.lz4"
+$KernelRawBytes = [System.IO.File]::ReadAllBytes($KernelBin)
+$KernelLz4Bytes = [HackOSLz4]::WrapHlz4($KernelRawBytes)
+[System.IO.File]::WriteAllBytes($KernelLz4Bin, $KernelLz4Bytes)
+$KernelLz4Len = $KernelLz4Bytes.Length
+
 Write-Host "[2/4] Verifying binary sizes..." -ForegroundColor Cyan
 Write-Host ("  mbr.bin        : {0,6} /    512 bytes" -f $MbrLen)
 Write-Host ("  stage2.bin     : {0,6} /   8192 bytes" -f $Stage2Len)
-Write-Host ("  kernel.bin     : {0,6} / 311296 bytes" -f $KernelLen)
+Write-Host ("  kernel.bin     : {0,6} / 524288 bytes (RAM, uncompressed)" -f $KernelLen)
+Write-Host ("  kernel.lz4     : {0,6} / 311296 bytes (Disk LBA 17..624, HLZ4)" -f $KernelLz4Len)
 Write-Host ("  ipw2200-bss.fw : {0,6} / 196608 bytes" -f $FwLen)
 
-if ($MbrLen -ne 512)       { throw "mbr.bin must be exactly 512 bytes (got $MbrLen)." }
-if ($Stage2Len -gt 8192)   { throw "stage2.bin exceeds 8192 bytes (got $Stage2Len)." }
-if ($KernelLen -gt 311296) { throw "kernel.bin exceeds 311296 bytes (got $KernelLen)." }
-if ($FwLen -gt 196608)     { throw "ipw2200-bss.fw exceeds 196608 bytes (got $FwLen)." }
+if ($MbrLen -ne 512)          { throw "mbr.bin must be exactly 512 bytes (got $MbrLen)." }
+if ($Stage2Len -gt 8192)      { throw "stage2.bin exceeds 8192 bytes (got $Stage2Len)." }
+if ($KernelLen -gt 524288)    { throw "kernel.bin exceeds 524288 bytes (got $KernelLen)." }
+if ($KernelLz4Len -gt 311296) { throw "kernel.lz4 exceeds 311296 bytes (got $KernelLz4Len)." }
+if ($FwLen -gt 196608)        { throw "ipw2200-bss.fw exceeds 196608 bytes (got $FwLen)." }
 
 Write-Host "[3/4] Building bootable disk image ($ImagePath)..." -ForegroundColor Cyan
 $TotalSize = 1474560   # 2880 sectors (1.44 MB)
@@ -94,14 +197,13 @@ $ImgBytes  = New-Object byte[] $TotalSize
 
 $MbrBytes    = [System.IO.File]::ReadAllBytes($MbrBin)
 $Stage2Bytes = [System.IO.File]::ReadAllBytes($Stage2Bin)
-$KernelBytes = [System.IO.File]::ReadAllBytes($KernelBin)
 $FwBytes     = [System.IO.File]::ReadAllBytes($FwPath)
 
-# LBA 0: MBR (512B), LBA 1..16: Stage 2 (8KB), LBA 17..624: Kernel (304KB), LBA 625..1008: FW (192KB)
-[Array]::Copy($MbrBytes,    0, $ImgBytes, 0,             $MbrBytes.Length)
-[Array]::Copy($Stage2Bytes, 0, $ImgBytes, 512,           $Stage2Bytes.Length)
-[Array]::Copy($KernelBytes, 0, $ImgBytes, 17 * 512,      $KernelBytes.Length)
-[Array]::Copy($FwBytes,     0, $ImgBytes, 625 * 512,     $FwBytes.Length)
+# LBA 0: MBR (512B), LBA 1..16: Stage 2 (8KB), LBA 17..624: HLZ4 Kernel (304KB), LBA 625..1008: FW (192KB)
+[Array]::Copy($MbrBytes,       0, $ImgBytes, 0,             $MbrBytes.Length)
+[Array]::Copy($Stage2Bytes,    0, $ImgBytes, 512,           $Stage2Bytes.Length)
+[Array]::Copy($KernelLz4Bytes, 0, $ImgBytes, 17 * 512,      $KernelLz4Bytes.Length)
+[Array]::Copy($FwBytes,        0, $ImgBytes, 625 * 512,     $FwBytes.Length)
 
 [System.IO.File]::WriteAllBytes($ImagePath, $ImgBytes)
 Write-Host "[4/4] Build complete! hackos.img = $TotalSize bytes." -ForegroundColor Green

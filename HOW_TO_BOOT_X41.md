@@ -152,6 +152,14 @@ HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% stan
   - Click **`[Key]`** (or run `gemini key <AIza...>` in Terminal) to save your Gemini API key to HackFS `gemini.key`.
   - Click **`[gemini-helium]`** to cycle models (`gemini-helium`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-3.5-flash-lite`), type your prompt, and press **`Enter`** or **`[SEND]`**.
   - **Install to X41 Internal HDD:** Boot from USB, confirm your internal drive with `install` in Terminal, then run **`install YES`** (or click **`[InstHDD]` → `[CONF HDD?]`** in File Manager). Wait for **`INSTALL COMPLETE & VERIFIED!`**, then unplug the USB drive and reboot straight into HackOS from the X41's hard drive!
+- **v0.16 — Pure-Assembly H.264 Baseline Video Player:**
+  - Open **Media Player 95** (`media` or Desktop icon). All 7 codec self-tests display green in the bottom status bar: `ST: WAV ADP QOA MOD MP3 AIF 264`.
+  - Press **`6`** (or click **`6:H264`**) to play the built-in 160×128 24-frame Constrained Baseline H.264 MP4 demo in **Video Mode** (`Play`, `Pause`, `Stop`, `Step`, `Loop`, `Audio`).
+  - Stream or play external H.264 MP4/M4V/MOV or raw Annex-B `.h264`/`.264` files (up to 640×480, Baseline/CAVLC, YUV 4:2:0):
+    - Terminal HTTP: **`curl -p http://<host>/video.mp4`**
+    - Terminal SMB2: **`smb play <video.mp4>`**
+    - **File Manager (`HackFS` / `SMB LAN`):** Click any `.mp4`/`.m4v`/`.mov`/`.h264`/`.264` file to open directly in Media Player 95 Video Mode.
+  - Stage 2 now transparently decompresses the `HLZ4`-compressed kernel (`kernel.lz4` on disk, `LBA 17..624`, 304 KB slot) to up to **512 KB** in RAM (`0x00010000`), leaving ample headroom for future codecs and features.
 
 ---
 

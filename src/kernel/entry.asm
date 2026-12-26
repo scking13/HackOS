@@ -20,16 +20,11 @@ kernel_entry:
     fninit
 
     ; Zero trailing .bss section relocated to high RAM (KERNEL_BSS_HIGH)
+    ; (Pristine on-disk HLZ4 kernel payload already snapshotted at KERNEL_CLEAN_COPY by stage2.asm!)
     xor eax, eax
     mov edi, bss_start
     mov ecx, (bss_end - bss_start + 3) / 4
     rep stosd
-
-    ; Snapshot pristine kernel (304 KB) before any globals are mutated (for HDD installer)
-    mov esi, KERNEL_LOAD
-    mov edi, KERNEL_CLEAN_COPY
-    mov ecx, 77824
-    rep movsd
 
     ; Initialize hardware & OS subsystems
     call gfx_init
@@ -52,6 +47,8 @@ kernel_entry:
     call ac97_init
     call mp3_init
     call audio_selftest
+    call h264_init
+    call h264_selftest
     call media_init
     call smb_init
     call smb_selftest
@@ -109,6 +106,7 @@ kernel_entry:
 main_loop:
     call wacom_poll
     call ac97_poll
+    call h264_poll
     cmp byte [ssh_tcp_open], 1
     jne .net_idle
     call ssh_poll
@@ -200,6 +198,8 @@ main_loop:
 %include "src/kernel/ac97.asm"
 %include "src/kernel/mp3.asm"
 %include "src/kernel/audio_dec.asm"
+%include "src/kernel/mp4.asm"
+%include "src/kernel/h264.asm"
 %include "src/kernel/app_media.asm"
 %include "src/kernel/pci.asm"
 %include "src/kernel/wifi.asm"
@@ -397,8 +397,8 @@ panic_line:         resb 64
 wacom_rx_ring:      resb 64
 bss_end:
 
-%if (text_end - kernel_entry) > 311296
-    %error "Kernel code+data exceeds 304 KB (311296 B) Stage 2 ceiling!"
+%if (text_end - kernel_entry) > 524288
+    %error "Kernel code+data exceeds 512 KB (524288 B) RAM ceiling!"
 %endif
 %if (bss_end - bss_start) > 65536
     %error "High-RAM .bss exceeds 64 KB KERNEL_BSS_HIGH arena!"

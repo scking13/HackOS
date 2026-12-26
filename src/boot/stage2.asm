@@ -601,11 +601,78 @@ pm_start:
     mov gs, ax
     mov ss, ax
     mov esp, KERNEL_STACK
+    cld
 
-    ; Copy ipw2200-bss.fw from low RAM (0x00030000) -> page-aligned high RAM (0x00700000)
+    ; Copy ipw2200-bss.fw from low RAM (0x00060000) -> page-aligned high RAM (0x00700000)
     mov esi, FW_STAGE_LOW
     mov edi, IWI_FW_DMA
     mov ecx, (196608 / 4)
     rep movsd
 
+    ; Snapshot pristine on-disk kernel payload (304 KB) -> KERNEL_CLEAN_COPY (0x00900000)
+    ; (Preserved verbatim for hdd_install.asm before optional HLZ4 decompression!)
+    mov esi, KERNEL_LOAD
+    mov edi, KERNEL_CLEAN_COPY
+    mov ecx, (311296 / 4)
+    rep movsd
+
+    ; If compressed with HackOS HLZ4 header ("HLZ4", u32 comp_len, u32 raw_len), decompress
+    cmp dword [KERNEL_CLEAN_COPY], "HLZ4"
+    jne .launch_k
+    lea esi, [KERNEL_CLEAN_COPY + 12]
+    mov ebx, [KERNEL_CLEAN_COPY + 4]
+    add ebx, esi                        ; src_end
+    mov edi, KERNEL_LOAD
+.lz4_loop:
+    cmp esi, ebx
+    jae .launch_k
+    movzx edx, byte [esi]               ; token
+    inc esi
+    ; Literal length = token >> 4
+    mov ecx, edx
+    shr ecx, 4
+    cmp ecx, 15
+    jne .lz4_lit_cp
+.lz4_lit_ext:
+    cmp esi, ebx
+    jae .launch_k
+    movzx eax, byte [esi]
+    inc esi
+    add ecx, eax
+    cmp al, 255
+    je .lz4_lit_ext
+.lz4_lit_cp:
+    rep movsb
+    cmp esi, ebx
+    jae .launch_k
+    ; Match offset (16-bit LE)
+    movzx eax, word [esi]
+    add esi, 2
+    test eax, eax
+    jz .launch_k
+    ; Match length = (token & 15) + 4
+    mov ecx, edx
+    and ecx, 15
+    cmp ecx, 15
+    jne .lz4_mat_go
+.lz4_mat_ext:
+    cmp esi, ebx
+    jae .launch_k
+    push eax
+    movzx eax, byte [esi]
+    inc esi
+    add ecx, eax
+    cmp al, 255
+    pop eax
+    je .lz4_mat_ext
+.lz4_mat_go:
+    add ecx, 4
+    push esi
+    mov esi, edi
+    sub esi, eax
+    rep movsb                           ; byte-by-byte handles overlapping RLE matches!
+    pop esi
+    jmp .lz4_loop
+
+.launch_k:
     jmp 0x08:KERNEL_LOAD

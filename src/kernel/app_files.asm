@@ -579,7 +579,7 @@ files_ext_tbl:
     db 3, "bmp", 0
     db 4, "gif", 0, 4, "png", 0, 4, "jpg", 0, 4, "jpeg", 0
     db 5, "mp4", 0, 5, "mkv", 0, 5, "avi", 0, 5, "mov", 0, 5, "m4v", 0
-    db 5, "webm", 0, 5, "mpg", 0, 5, "mpeg", 0
+    db 5, "webm", 0, 5, "mpg", 0, 5, "mpeg", 0, 5, "h264", 0, 5, "264", 0
     db 6, "zip", 0, 6, "iso", 0, 6, "bin", 0, 6, "exe", 0, 6, "pdf", 0
     db 6, "tar", 0, 6, "gz", 0, 6, "7z", 0, 6, "rar", 0, 6, "img", 0
     db 0xFF
@@ -732,7 +732,24 @@ files_open_selected:
     ret
 
 .open_vid:
-    mov dword [files_status_ptr], str_smb_st_vid
+    push esi
+    mov edi, MEDIA_FILE_BUF
+    mov ecx, MEDIA_FILE_MAX
+    call fs_read_large
+    pop edx
+    jnc .err
+    mov esi, MEDIA_FILE_BUF
+    mov ecx, eax
+    call media_open_and_play_video
+    mov edi, WIN_MEDIA
+    call win_restore_and_focus
+    jnc .open_vid_err
+    mov dword [files_status_ptr], str_md_st_vid
+    popad
+    ret
+.open_vid_err:
+    mov eax, [h264_err_ptr]
+    mov [files_status_ptr], eax
     popad
     ret
 
@@ -1848,6 +1865,42 @@ files_smb_open_sel:
     jmp .done
 
 .open_vid:
+    ; 4 KB pre-flight probe: reject unsupported MKV/AVI/WebM without full read
+    mov dword [smb_status_ptr], str_smb_st_ld
+    call term_live_flush
+    mov esi, SMB_WORK_BUF + SMBW_PATH_REL
+    mov edi, MEDIA_FILE_BUF
+    mov ecx, 4096
+    call smb_read_file
+    jnc .rd_err
+    mov [smb_aud_len], eax
+    mov esi, MEDIA_FILE_BUF
+    mov ecx, eax
+    call h264_probe_mem
+    jnc .vid_unsupported
+    cmp dword [smb_cur_eof_lo], 4096
+    jbe .vid_play_go
+    mov esi, SMB_WORK_BUF + SMBW_PATH_REL
+    mov edi, MEDIA_FILE_BUF
+    mov ecx, MEDIA_FILE_MAX
+    call smb_read_file
+    jnc .rd_err
+    mov [smb_aud_len], eax
+.vid_play_go:
+    mov esi, MEDIA_FILE_BUF
+    mov ecx, [smb_aud_len]
+    mov edx, [smb_open_name]
+    call media_open_and_play_video
+    mov edi, WIN_MEDIA
+    call win_restore_and_focus
+    jnc .vid_err
+    mov dword [smb_status_ptr], str_md_st_vid
+    jmp .done
+.vid_err:
+    mov eax, [h264_err_ptr]
+    mov [smb_status_ptr], eax
+    jmp .done
+.vid_unsupported:
     mov dword [smb_status_ptr], str_smb_st_vid
     jmp .done
 .open_bin:
