@@ -679,6 +679,7 @@ smb_ascii_to_u16:
     ret
 
 ; smb_u16_to_ascii: ESI=u16, ECX=byte_len, EDI=dst, EDX=max_chars -> NUL-term
+; smb_u16_to_ascii: ESI=u16, ECX=byte_len, EDI=dst, EDX=max_chars -> NUL-term
 smb_u16_to_ascii:
     pushad
     shr ecx, 1                          ; char count
@@ -689,7 +690,28 @@ smb_u16_to_ascii:
     jz .d
     cmp ebx, edx
     jae .d
-    mov al, [esi]
+    mov ax, [esi]
+    test ax, ax
+    jz .d
+    test ah, ah
+    jz .asc_chk
+    cmp ax, 0x2013                      ; en-dash
+    je .dash
+    cmp ax, 0x2014                      ; em-dash
+    je .dash
+    mov al, '?'
+    jmp .store
+.dash:
+    mov al, '-'
+    jmp .store
+.asc_chk:
+    cmp al, 32
+    jb .qmark
+    cmp al, 126
+    jbe .store
+.qmark:
+    mov al, '?'
+.store:
     mov [edi + ebx], al
     add esi, 2
     inc ebx
@@ -2837,10 +2859,10 @@ smb_list_dir:
     jbe .fn_ok
     mov ecx, 190
 .fn_ok:
-    ; Skip "." entry
+    ; Skip "." entry (MS-FSCC 2.4.17 FileIdBothDirectoryInformation: FileName @ +104)
     cmp ecx, 2
     jne .not_dot
-    cmp word [esi + 94], '.'
+    cmp word [esi + 104], '.'
     je .ent_nx
 .not_dot:
     mov edi, [smb_dir_count]
@@ -2859,7 +2881,7 @@ smb_list_dir:
     jz .not_dir
     mov byte [edi + 108], 1
 .not_dir:
-    add esi, 94                         ; FileName UTF-16LE
+    add esi, 104                        ; FileName UTF-16LE (after Reserved2+FileId)
     pop edi
     mov edx, 95
     call smb_u16_to_ascii
@@ -2875,6 +2897,67 @@ smb_list_dir:
 
 .qd_close:
     call smb_close_fid
+    ; Stable bubble sort: ".." first, then [DIR] entries, then files
+    mov eax, [smb_dir_count]
+    cmp eax, 2
+    jb .ld_done
+    mov dword [smb_enum_i], 0
+.ld_so_o:
+    mov eax, [smb_enum_i]
+    inc eax
+    cmp eax, [smb_dir_count]
+    jae .ld_done
+    xor ecx, ecx
+    mov ebx, [smb_dir_count]
+    dec ebx
+    sub ebx, [smb_enum_i]
+.ld_so_i:
+    cmp ecx, ebx
+    jae .ld_so_nx
+    imul esi, ecx, SMB_DIR_ENT_SZ
+    add esi, SMB_DIR_TABLE
+    lea edi, [esi + SMB_DIR_ENT_SZ]
+    ; Compute rank: 0 = "..", 1 = dir, 2 = file
+    mov al, 2
+    cmp byte [esi + 108], 1
+    jne .rk_l
+    mov al, 1
+    cmp word [esi + 0], '..'
+    jne .rk_l
+    cmp byte [esi + 2], 0
+    jne .rk_l
+    xor al, al
+.rk_l:
+    mov ah, 2
+    cmp byte [edi + 108], 1
+    jne .rk_r
+    mov ah, 1
+    cmp word [edi + 0], '..'
+    jne .rk_r
+    cmp byte [edi + 2], 0
+    jne .rk_r
+    xor ah, ah
+.rk_r:
+    cmp al, ah
+    jbe .ld_so_inc
+    push ecx
+    mov ecx, SMB_DIR_ENT_SZ / 4
+.ld_sw:
+    mov eax, [esi]
+    mov edx, [edi]
+    mov [esi], edx
+    mov [edi], eax
+    add esi, 4
+    add edi, 4
+    loop .ld_sw
+    pop ecx
+.ld_so_inc:
+    inc ecx
+    jmp .ld_so_i
+.ld_so_nx:
+    inc dword [smb_enum_i]
+    jmp .ld_so_o
+.ld_done:
     popad
     stc
     ret
@@ -2950,7 +3033,7 @@ smb_read_file:
     mov ecx, [SMB_RX_BUF + 64 + 4]      ; DataLength
     test ecx, ecx
     jz .rd_done
-    movzx esi, word [SMB_RX_BUF + 64 + 2]
+    movzx esi, byte [SMB_RX_BUF + 64 + 2]
     add esi, SMB_RX_BUF
     mov edi, [smb_rd_dst]
     add edi, [smb_rd_total]
