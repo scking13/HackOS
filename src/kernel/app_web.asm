@@ -1164,6 +1164,7 @@ web_render_html:
     ret
 
 web_newline:
+    push eax
     mov eax, [wb_left]
     cmp [wb_cx], eax
     je .done
@@ -1171,6 +1172,7 @@ web_newline:
     add dword [wb_cy], 18
     mov byte [wb_last_sp], 1
 .done:
+    pop eax
     ret
 
 web_pick_color:

@@ -27,7 +27,10 @@ kernel_entry:
     call detect_cpu
     call term_init
     call web_init
+    call files_init
     call gui_init
+    call fs_init
+    call fs_load_all_state
 
     ; Initial render before enabling interrupts
     call gui_render_scene
@@ -116,4 +119,7 @@ main_loop:
 %include "src/kernel/app_diag.asm"
 %include "src/kernel/app_term.asm"
 %include "src/kernel/app_web.asm"
+%include "src/kernel/ata.asm"
+%include "src/kernel/fs.asm"
+%include "src/kernel/app_files.asm"
 %include "src/kernel/gui.asm"

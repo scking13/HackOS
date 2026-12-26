@@ -63,12 +63,12 @@ $FwLen     = (Get-Item $FwPath).Length
 Write-Host "[2/4] Verifying binary sizes..." -ForegroundColor Cyan
 Write-Host ("  mbr.bin        : {0,6} /    512 bytes" -f $MbrLen)
 Write-Host ("  stage2.bin     : {0,6} /   8192 bytes" -f $Stage2Len)
-Write-Host ("  kernel.bin     : {0,6} /  98304 bytes" -f $KernelLen)
+Write-Host ("  kernel.bin     : {0,6} / 262144 bytes" -f $KernelLen)
 Write-Host ("  ipw2200-bss.fw : {0,6} / 196608 bytes" -f $FwLen)
 
 if ($MbrLen -ne 512)       { throw "mbr.bin must be exactly 512 bytes (got $MbrLen)." }
 if ($Stage2Len -gt 8192)   { throw "stage2.bin exceeds 8192 bytes (got $Stage2Len)." }
-if ($KernelLen -gt 98304)  { throw "kernel.bin exceeds 98304 bytes (got $KernelLen)." }
+if ($KernelLen -gt 262144) { throw "kernel.bin exceeds 262144 bytes (got $KernelLen)." }
 if ($FwLen -gt 196608)     { throw "ipw2200-bss.fw exceeds 196608 bytes (got $FwLen)." }
 
 Write-Host "[3/4] Building bootable disk image ($ImagePath)..." -ForegroundColor Cyan
@@ -80,11 +80,11 @@ $Stage2Bytes = [System.IO.File]::ReadAllBytes($Stage2Bin)
 $KernelBytes = [System.IO.File]::ReadAllBytes($KernelBin)
 $FwBytes     = [System.IO.File]::ReadAllBytes($FwPath)
 
-# LBA 0: MBR (512B), LBA 1..16: Stage 2 (8KB), LBA 17..208: Kernel (96KB), LBA 209..592: FW (192KB)
+# LBA 0: MBR (512B), LBA 1..16: Stage 2 (8KB), LBA 17..528: Kernel (256KB), LBA 529..912: FW (192KB)
 [Array]::Copy($MbrBytes,    0, $ImgBytes, 0,             $MbrBytes.Length)
 [Array]::Copy($Stage2Bytes, 0, $ImgBytes, 512,           $Stage2Bytes.Length)
 [Array]::Copy($KernelBytes, 0, $ImgBytes, 17 * 512,      $KernelBytes.Length)
-[Array]::Copy($FwBytes,     0, $ImgBytes, 209 * 512,     $FwBytes.Length)
+[Array]::Copy($FwBytes,     0, $ImgBytes, 529 * 512,     $FwBytes.Length)
 
 [System.IO.File]::WriteAllBytes($ImagePath, $ImgBytes)
 Write-Host "[4/4] Build complete! hackos.img = $TotalSize bytes." -ForegroundColor Green
@@ -165,167 +165,149 @@ if ($Run) {
 
 if ($Verify) {
     $MonPort  = 4444
-    $HttpPort = 8089
-    $httpJob = $null
 
     if ($Cirrus) {
-        $BootPpm = Join-Path $BuildDir "verify_v5_cirrus.ppm"
-        $BootPng = Join-Path $BuildDir "verify_v5_cirrus.png"
+        $BootPpm = Join-Path $BuildDir "verify_v6_cirrus.ppm"
+        $BootPng = Join-Path $BuildDir "verify_v6_cirrus.png"
         Remove-Item $BootPpm, $BootPng -ErrorAction SilentlyContinue
+
+        Write-Host "Starting headless QEMU (cirrus) for v0.6 verification..." -ForegroundColor Cyan
+        $proc = Start-Process -FilePath $Qemu -ArgumentList @(
+            "-drive", "format=raw,file=$ImagePath",
+            "-m", "256",
+            "-vga", "cirrus",
+            "-netdev", "user,id=net0",
+            "-device", "e1000,netdev=net0",
+            "-display", "none",
+            "-monitor", "tcp:127.0.0.1:$MonPort,server,nowait"
+        ) -PassThru
+        try {
+            Start-Sleep -Seconds 16
+            $mc = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $MonPort)
+            $wr = New-Object System.IO.StreamWriter($mc.GetStream()); $wr.AutoFlush = $true
+            $wr.WriteLine("screendump " + $BootPpm.Replace('\', '/')); Start-Sleep -Milliseconds 500
+            $wr.WriteLine("quit"); Start-Sleep -Milliseconds 250
+            $mc.Close()
+        } finally {
+            if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+        }
+        Convert-PpmToPng $BootPpm $BootPng
+        Remove-Item $BootPpm -ErrorAction SilentlyContinue
+        Write-Host "Saved $BootPng" -ForegroundColor Green
     } else {
-        $WfPpm   = Join-Path $BuildDir "verify_v5_wifi_setup.ppm"
-        $WfPng   = Join-Path $BuildDir "verify_v5_wifi_setup.png"
-        $WebPpm  = Join-Path $BuildDir "verify_v5_browser_url.ppm"
-        $WebPng  = Join-Path $BuildDir "verify_v5_browser_url.png"
-        $TmPpm   = Join-Path $BuildDir "verify_v5_term.ppm"
-        $TmPng   = Join-Path $BuildDir "verify_v5_term.png"
-        Remove-Item $WfPpm, $WfPng, $WebPpm, $WebPng, $TmPpm, $TmPng -ErrorAction SilentlyContinue
+        $HddImg   = Join-Path $BuildDir "verify_hdd.img"
+        Copy-Item $ImagePath $HddImg -Force
 
-        $httpJob = Start-Job -ArgumentList $HttpPort -ScriptBlock {
-            param($port)
-            $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $port)
-            $listener.Start()
+        $WfPpm    = Join-Path $BuildDir "verify_v6_wifi.ppm"
+        $WfPng    = Join-Path $BuildDir "verify_v6_wifi.png"
+        $TmPpm    = Join-Path $BuildDir "verify_v6_term_fs.ppm"
+        $TmPng    = Join-Path $BuildDir "verify_v6_term_fs.png"
+        $FlPpm    = Join-Path $BuildDir "verify_v6_files.ppm"
+        $FlPng    = Join-Path $BuildDir "verify_v6_files.png"
+        $WebPpm   = Join-Path $BuildDir "verify_v6_web_local.ppm"
+        $WebPng   = Join-Path $BuildDir "verify_v6_web_local.png"
+        Remove-Item $WfPpm,$WfPng,$TmPpm,$TmPng,$FlPpm,$FlPng,$WebPpm,$WebPng -ErrorAction SilentlyContinue
+
+        function Invoke-QemuSession($DrivePath, $ScriptBlock) {
+            $p = Start-Process -FilePath $Qemu -ArgumentList @(
+                "-drive", "format=raw,file=$DrivePath,index=0,media=disk",
+                "-m", "256",
+                "-vga", "std",
+                "-netdev", "user,id=net0",
+                "-device", "e1000,netdev=net0",
+                "-display", "none",
+                "-monitor", "tcp:127.0.0.1:$MonPort,server,nowait"
+            ) -PassThru
             try {
-                $body = "<html><head><title>HackOS v0.5 Live</title></head><body>" +
-                        "<h1>HackOS v0.5 Works!</h1><hr>" +
-                        "<p>Typed URL directly in <b>Cyber Browser</b>!</p>" +
-                        "<ul><li>SSID: <code>Barnlink</code> (case-sensitive)</li>" +
-                        "<li>Crypto: <code>PBKDF2+SHA1+AES+CCMP PASS</code></li>" +
-                        "<li>Driver: <i>Intel 2915ABG 4-Way WPA2-PSK</i></li>" +
-                        "<li><a>http://10.0.2.2:8089/</a></li></ul></body></html>"
-                $bodyBytes = [System.Text.Encoding]::ASCII.GetBytes($body)
-                $hdr = "HTTP/1.0 200 OK`r`nContent-Type: text/html`r`nContent-Length: $($bodyBytes.Length)`r`nConnection: close`r`n`r`n"
-                $hdrBytes = [System.Text.Encoding]::ASCII.GetBytes($hdr)
-                $deadline = (Get-Date).AddSeconds(50)
-                while ((Get-Date) -lt $deadline) {
-                    if (-not $listener.Pending()) { Start-Sleep -Milliseconds 50; continue }
-                    $c = $listener.AcceptTcpClient()
-                    $s = $c.GetStream()
-                    $buf = New-Object byte[] 1024
-                    $null = $s.Read($buf, 0, $buf.Length)
-                    $s.Write($hdrBytes, 0, $hdrBytes.Length)
-                    $s.Write($bodyBytes, 0, $bodyBytes.Length)
-                    $s.Flush()
-                    $c.Close()
+                Start-Sleep -Seconds 16
+                $mc = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $MonPort)
+                $wr = New-Object System.IO.StreamWriter($mc.GetStream()); $wr.AutoFlush = $true
+
+                function Send-Mon($cmd, $waitMs = 150) {
+                    $wr.WriteLine($cmd)
+                    Start-Sleep -Milliseconds $waitMs
                 }
-            } finally {
-                $listener.Stop()
-            }
-        }
-        Start-Sleep -Milliseconds 300
-    }
-
-    Write-Host "Starting headless QEMU ($VgaMode) for v0.5 verification..." -ForegroundColor Cyan
-    $proc = Start-Process -FilePath $Qemu -ArgumentList @(
-        "-drive", "format=raw,file=$ImagePath",
-        "-m", "256",
-        "-vga", $VgaMode,
-        "-netdev", "user,id=net0",
-        "-device", "e1000,netdev=net0",
-        "-display", "none",
-        "-monitor", "tcp:127.0.0.1:$MonPort,server,nowait"
-    ) -PassThru
-
-    try {
-        Start-Sleep -Seconds 16
-        $monClient = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $MonPort)
-        $monStream = $monClient.GetStream()
-        $writer = New-Object System.IO.StreamWriter($monStream)
-        $writer.AutoFlush = $true
-
-        function Send-Mon($cmd, $waitMs = 150) {
-            $writer.WriteLine($cmd)
-            Start-Sleep -Milliseconds $waitMs
-        }
-
-        function Type-Text($text, $waitMs = 50) {
-            foreach ($ch in $text.ToCharArray()) {
-                $k = switch ($ch) {
-                    ' ' { 'spc' }
-                    '.' { 'dot' }
-                    ':' { 'shift-semicolon' }
-                    '/' { 'slash' }
-                    '-' { 'minus' }
-                    default {
-                        if ([char]::IsUpper($ch)) { "shift-$($ch.ToString().ToLower())" }
-                        else { $ch.ToString() }
+                function Type-Text($text, $waitMs = 50) {
+                    foreach ($ch in $text.ToCharArray()) {
+                        $k = switch ($ch) {
+                            ' ' { 'spc' }
+                            '.' { 'dot' }
+                            ':' { 'shift-semicolon' }
+                            '/' { 'slash' }
+                            '-' { 'minus' }
+                            '!' { 'shift-1' }
+                            default {
+                                if ([char]::IsUpper($ch)) { "shift-$($ch.ToString().ToLower())" }
+                                else { $ch.ToString() }
+                            }
+                        }
+                        Send-Mon "sendkey $k" $waitMs
                     }
                 }
-                Send-Mon "sendkey $k" $waitMs
+                function Move-Rel($dx, $dy) {
+                    $rx = $dx; $ry = $dy
+                    while ($rx -ne 0 -or $ry -ne 0) {
+                        $sx = [Math]::Max(-120, [Math]::Min(120, $rx))
+                        $sy = [Math]::Max(-120, [Math]::Min(120, $ry))
+                        Send-Mon "mouse_move $sx $sy" 40
+                        $rx -= $sx; $ry -= $sy
+                    }
+                }
+                function Click-At($curX, $curY, $targetX, $targetY) {
+                    Move-Rel ($targetX - $curX) ($targetY - $curY)
+                    Send-Mon "mouse_button 1" 100
+                    Send-Mon "mouse_button 0" 160
+                }
+
+                & $ScriptBlock
+                Send-Mon "quit" 300
+                $mc.Close()
+            } finally {
+                if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
             }
         }
 
-        function Move-Rel($dx, $dy) {
-            $rx = $dx; $ry = $dy
-            while ($rx -ne 0 -or $ry -ne 0) {
-                $sx = [Math]::Max(-120, [Math]::Min(120, $rx))
-                $sy = [Math]::Max(-120, [Math]::Min(120, $ry))
-                Send-Mon "mouse_move $sx $sy" 40
-                $rx -= $sx; $ry -= $sy
-            }
-        }
-
-        function Click-At($curX, $curY, $targetX, $targetY) {
-            Move-Rel ($targetX - $curX) ($targetY - $curY)
-            Send-Mon "mouse_button 1" 100
-            Send-Mon "mouse_button 0" 160
-        }
-
-        if ($Cirrus) {
-            Send-Mon ("screendump " + $BootPpm.Replace('\', '/')) 450
-        } else {
-            # TEST 1: Diagnostics -> WiFi/Net tab (804, 94) showing Barnlink setup + PBKDF2 PASS
+        Write-Host "Starting QEMU Run 1/2 (format HackFS + write file)..." -ForegroundColor Cyan
+        Invoke-QemuSession $HddImg {
+            # Diagnostics -> WiFi/Net tab (804, 94)
             Click-At 512 384 804 94
             Start-Sleep -Milliseconds 300
             Send-Mon ("screendump " + $WfPpm.Replace('\', '/')) 450
 
-            # TEST 2: Open Web Browser (212, 12), click [X] clear (744, 182), type URL directly, press Enter
-            Click-At 804 94 212 12
-            Start-Sleep -Milliseconds 200
-            Click-At 212 12 744 182
-            Type-Text "http://10.0.2.2:8089/"
-            Send-Mon "sendkey ret" 1800
-            Send-Mon ("screendump " + $WebPpm.Replace('\', '/')) 450
-
-            # TEST 3: Terminal -> wifi, ping 10.0.2.2, then wifi set MyNet pass1234 (live PBKDF2!)
-            Click-At 744 182 166 12
-            Type-Text "wifi"
-            Send-Mon "sendkey ret" 150
-            Type-Text "ping 10.0.2.2"
-            Send-Mon "sendkey ret" 1800
-            Type-Text "wifi set MyNet pass1234"
-            Send-Mon "sendkey ret" 15000
+            # Terminal (155, 12): diskinfo, format YES, write, ls, cat
+            Click-At 804 94 155 12
+            Type-Text "diskinfo"; Send-Mon "sendkey ret" 200
+            Type-Text "format YES"; Send-Mon "sendkey ret" 1000
+            Type-Text "write hello.txt Saved on HackFS!"; Send-Mon "sendkey ret" 500
+            Type-Text "ls"; Send-Mon "sendkey ret" 200
+            Type-Text "cat hello.txt"; Send-Mon "sendkey ret" 300
             Send-Mon ("screendump " + $TmPpm.Replace('\', '/')) 450
         }
 
-        Send-Mon "quit" 250
-        $monClient.Close()
-    }
-    finally {
-        if ($proc -and -not $proc.HasExited) {
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-        }
-        if ($httpJob) {
-            Stop-Job $httpJob -ErrorAction SilentlyContinue
-            Remove-Job $httpJob -Force -ErrorAction SilentlyContinue
-        }
-    }
+        Start-Sleep -Milliseconds 500
+        Write-Host "Starting QEMU Run 2/2 (reboot persistence check)..." -ForegroundColor Cyan
+        Invoke-QemuSession $HddImg {
+            # Open File Manager (Top Deck 'File' at x=241, y=12)
+            Click-At 512 384 241 12
+            Start-Sleep -Milliseconds 300
+            Send-Mon ("screendump " + $FlPpm.Replace('\', '/')) 450
 
-    $pairs = @()
-    if ($Cirrus) {
-        $pairs += ,@($BootPpm, $BootPng)
-    } else {
-        $pairs += ,@($WfPpm,  $WfPng)
-        $pairs += ,@($WebPpm, $WebPng)
-        $pairs += ,@($TmPpm,  $TmPng)
-    }
-    foreach ($pair in $pairs) {
-        if (Test-Path $pair[0]) {
-            Convert-PpmToPng $pair[0] $pair[1]
-            Remove-Item $pair[0] -ErrorAction SilentlyContinue
-            Write-Host "Saved $($pair[1])" -ForegroundColor Green
-        } else {
-            throw "Failed to capture $($pair[0])"
+            # Select row 1 (index.htm) at (220, 273) and click [Open] at (150, 197)
+            Click-At 241 12 220 273
+            Click-At 220 273 150 197
+            Start-Sleep -Milliseconds 300
+            Send-Mon ("screendump " + $WebPpm.Replace('\', '/')) 450
+        }
+
+        Remove-Item $HddImg -ErrorAction SilentlyContinue
+        foreach ($pair in @(@($WfPpm,$WfPng), @($TmPpm,$TmPng), @($FlPpm,$FlPng), @($WebPpm,$WebPng))) {
+            if (Test-Path $pair[0]) {
+                Convert-PpmToPng $pair[0] $pair[1]
+                Remove-Item $pair[0] -ErrorAction SilentlyContinue
+                Write-Host "Saved $($pair[1])" -ForegroundColor Green
+            } else {
+                throw "Failed to capture $($pair[0])"
+            }
         }
     }
 }

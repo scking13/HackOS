@@ -109,6 +109,7 @@ wacom_reset_cal:
     mov [pen_cal_max_x], eax
     mov eax, [pen_max_y]
     mov [pen_cal_max_y], eax
+    call fs_save_wacom
     mov byte [gui_full_dirty], 1
     ret
 
@@ -689,6 +690,7 @@ wacom_cal_record_tap:
 
     mov byte [pen_calibrated], 1
     mov byte [pen_cal_mode], 0
+    call fs_save_wacom
     mov esi, melody_wifi_ok
     call sound_play_melody
     mov byte [gui_full_dirty], 1

@@ -878,6 +878,258 @@ cmd_browse:
     ret
 
 ; ----------------------------------------------------------------------------
+; HackFS Disk & File Commands (v0.6)
+; ----------------------------------------------------------------------------
+cmd_diskinfo:
+    mov edi, term_tmp_line
+    mov esi, str_dk_ata_l
+    call copy_z_adv
+    mov esi, ata_model_str
+    call copy_z_adv
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    mov al, 1
+    call term_print
+
+    mov edi, term_tmp_line
+    mov esi, str_dk_sz_l
+    call copy_z_adv
+    mov eax, [ata_size_mb]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov esi, str_dk_mb_l
+    call copy_z_adv
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    xor al, al
+    call term_print
+
+    mov esi, str_dk_mnt_y
+    mov al, 2
+    cmp byte [fs_mounted], 1
+    je .di_d
+    mov esi, str_dk_mnt_n
+    mov al, 3
+.di_d:
+    call term_print
+    ret
+
+cmd_format:
+    mov edi, str_fmt_yes
+    call str_icmp_eq
+    jc .do_fmt
+    mov esi, str_fmt_warn
+    mov al, 3
+    call term_print
+    ret
+.do_fmt:
+    call fs_format
+    jnc .fmt_e
+    mov esi, str_fmt_ok
+    mov al, 2
+    call term_print
+    ret
+.fmt_e:
+    mov esi, str_fmt_err
+    mov al, 4
+    call term_print
+    ret
+
+cmd_ls:
+    cmp byte [fs_mounted], 1
+    jne .ls_nm
+    mov eax, [fs_file_count]
+    test eax, eax
+    jnz .ls_go
+    mov esi, str_ls_empty
+    mov al, 3
+    call term_print
+    ret
+.ls_go:
+    xor edx, edx
+.ls_l:
+    cmp edx, FS_MAX_FILES
+    jae .ls_d
+    mov edi, edx
+    imul edi, FS_ENTRY_SZ
+    add edi, FS_DIR_BUF
+    cmp byte [edi + FSE_FLAGS], 0
+    je .ls_nx
+    push edx
+    push edi
+    mov esi, edi
+    mov edi, term_tmp_line
+    mov byte [edi], ' '
+    inc edi
+    call copy_z_adv
+    mov byte [edi], ' '
+    mov byte [edi + 1], '('
+    add edi, 2
+    pop esi
+    push esi
+    mov eax, [esi + FSE_SIZE]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov byte [edi], 'B'
+    mov byte [edi + 1], ')'
+    mov byte [edi + 2], 0
+    mov esi, term_tmp_line
+    mov al, 2
+    call term_print
+    pop edi
+    pop edx
+.ls_nx:
+    inc edx
+    jmp .ls_l
+.ls_d:
+    ret
+.ls_nm:
+    mov esi, str_dk_mnt_n
+    mov al, 3
+    call term_print
+    ret
+
+cmd_cat:
+    cmp byte [esi], 0
+    jne .cat_go
+    mov esi, str_cat_use
+    mov al, 3
+    call term_print
+    ret
+.cat_go:
+    mov edi, FS_IO_BUF
+    mov ecx, 255
+    call fs_read_file
+    jnc .cat_nf
+    ; Print up to 6 lines splitting on CR/LF
+    mov esi, FS_IO_BUF
+.cat_l:
+    mov edi, term_tmp_line
+    xor ecx, ecx
+.cat_c:
+    lodsb
+    test al, al
+    jz .cat_flush
+    cmp al, 13
+    je .cat_c
+    cmp al, 10
+    je .cat_flush
+    cmp ecx, 58
+    jae .cat_flush
+    mov [edi], al
+    inc edi
+    inc ecx
+    jmp .cat_c
+.cat_flush:
+    mov byte [edi], 0
+    test ecx, ecx
+    jz .cat_chk
+    push esi
+    push eax
+    mov esi, term_tmp_line
+    xor al, al
+    call term_print
+    pop eax
+    pop esi
+.cat_chk:
+    test al, al
+    jnz .cat_l
+    ret
+.cat_nf:
+    mov esi, str_cat_nf
+    mov al, 4
+    call term_print
+    ret
+
+cmd_write:
+    ; Parse "<filename> <text>"
+    cmp byte [esi], 0
+    je .wr_use
+    mov edi, term_tmp_name
+    xor ecx, ecx
+.wr_n:
+    mov al, [esi]
+    test al, al
+    jz .wr_use
+    cmp al, ' '
+    je .wr_nd
+    cmp ecx, 31
+    jae .wr_ns
+    mov [edi], al
+    inc edi
+    inc ecx
+.wr_ns:
+    inc esi
+    jmp .wr_n
+.wr_nd:
+    mov byte [edi], 0
+.wr_sp:
+    cmp byte [esi], ' '
+    jne .wr_go
+    inc esi
+    jmp .wr_sp
+.wr_go:
+    mov edx, esi
+    call str_len
+    mov ecx, eax
+    mov esi, term_tmp_name
+    mov bl, 1
+    call fs_write_file
+    jnc .wr_err
+    mov esi, str_wr_ok
+    mov al, 2
+    call term_print
+    ret
+.wr_use:
+    mov esi, str_wr_use
+    mov al, 3
+    call term_print
+    ret
+.wr_err:
+    mov esi, str_wr_err
+    mov al, 4
+    call term_print
+    ret
+
+cmd_rm:
+    cmp byte [esi], 0
+    jne .rm_go
+    mov esi, str_rm_use
+    mov al, 3
+    call term_print
+    ret
+.rm_go:
+    call fs_delete_file
+    jnc .rm_err
+    mov esi, str_rm_ok
+    mov al, 2
+    call term_print
+    ret
+.rm_err:
+    mov esi, str_cat_nf
+    mov al, 4
+    call term_print
+    ret
+
+cmd_save:
+    cmp byte [fs_mounted], 1
+    jne .sv_nm
+    call fs_save_all_state
+    mov esi, str_sv_ok
+    mov al, 2
+    call term_print
+    ret
+.sv_nm:
+    mov esi, str_dk_mnt_n
+    mov al, 3
+    call term_print
+    ret
+
+; ----------------------------------------------------------------------------
 ; draw_client_term: EAX=cx, EBX=cy, ECX=cw, EDX=ch
 ; ----------------------------------------------------------------------------
 draw_client_term:
@@ -964,6 +1216,7 @@ ping_recv_cnt:  dd 0
 term_in_buf:    times 64 db 0
 term_last_cmd:  times 64 db 0
 term_tmp_line:  times 96 db 0
+term_tmp_name:  times 36 db 0
 
 term_colors:
     dd 0x00E0F0FF                       ; 0: white
@@ -981,6 +1234,13 @@ term_cmd_table:
     dd str_c_ns,     cmd_nslookup,  str_h_ns
     dd str_c_arp,    cmd_arp,       str_h_arp
     dd str_c_browse, cmd_browse,    str_h_browse
+    dd str_c_disk,   cmd_diskinfo,  str_h_disk
+    dd str_c_fmt,    cmd_format,    str_h_fmt
+    dd str_c_ls,     cmd_ls,        str_h_ls
+    dd str_c_cat,    cmd_cat,       str_h_cat
+    dd str_c_write,  cmd_write,     str_h_write
+    dd str_c_rm,     cmd_rm,        str_h_rm
+    dd str_c_save,   cmd_save,      str_h_save
     dd str_c_cal,    cmd_calibrate, str_h_cal
     dd str_c_sys,    cmd_sysinfo,   str_h_sys
     dd str_c_pci,    cmd_pci,       str_h_pci
@@ -1027,6 +1287,38 @@ str_c_arp:      db "arp", 0
 str_h_arp:      db "resolve gateway MAC", 0
 str_c_browse:   db "browse", 0
 str_h_browse:   db "<url> open Web Browser", 0
+str_c_disk:     db "diskinfo", 0
+str_h_disk:     db "ATA HDD & HackFS info", 0
+str_c_fmt:      db "format", 0
+str_h_fmt:      db "YES - format HackFS v1", 0
+str_c_ls:       db "ls", 0
+str_h_ls:       db "list HackFS files", 0
+str_c_cat:      db "cat", 0
+str_h_cat:      db "<file> print file", 0
+str_c_write:    db "write", 0
+str_h_write:    db "<file> <text> save file", 0
+str_c_rm:       db "rm", 0
+str_h_rm:       db "<file> delete file", 0
+str_c_save:     db "save", 0
+str_h_save:     db "save WiFi/Cal/Notes", 0
+str_dk_ata_l:   db "  ATA : ", 0
+str_dk_sz_l:    db "  Size: ", 0
+str_dk_mb_l:    db " MB", 0
+str_dk_mnt_y:   db "  HackFS: MOUNTED", 0
+str_dk_mnt_n:   db "  HackFS: UNFORMATTED (run 'format YES')", 0
+str_fmt_yes:    db "YES", 0
+str_fmt_warn:   db "Type 'format YES' to initialize HackFS v1.", 0
+str_fmt_ok:     db "HackFS v1 formatted & state saved!", 0
+str_fmt_err:    db "Format failed (no ATA HDD?).", 0
+str_ls_empty:   db "(no files)", 0
+str_cat_use:    db "Usage: cat <filename>", 0
+str_cat_nf:     db "File not found.", 0
+str_wr_use:     db "Usage: write <filename> <text>", 0
+str_wr_ok:      db "File written to HackFS.", 0
+str_wr_err:     db "Write failed (HackFS mounted?).", 0
+str_rm_use:     db "Usage: rm <filename>", 0
+str_rm_ok:      db "File deleted.", 0
+str_sv_ok:      db "Saved WiFi, Wacom, Calendar & Notes!", 0
 str_c_cal:      db "calibrate", 0
 str_h_cal:      db "2-point Wacom cal", 0
 str_c_sys:      db "sysinfo", 0
@@ -1042,7 +1334,7 @@ str_h_cls:      db "clear screen", 0
 str_c_reb:      db "reboot", 0
 str_h_reb:      db "restart machine", 0
 
-str_tm_ban1:    db "HackOS Shell v0.5 // Bare-Metal TCP/IP", 0
+str_tm_ban1:    db "HackOS Shell v0.6 // HackFS + WPA2 + TCP", 0
 str_tm_ban2:    db "Intel e1000 + ICMP Ping + HTTP/1.0 Ready", 0
 str_tm_ban3:    db "Type 'help' for commands.", 0
 str_tm_prompt:  db "hackos:/$ ", 0

@@ -167,6 +167,7 @@ wifi_recompute_pmk:
 wifi_apply_and_connect:
     pushad
     call wifi_recompute_pmk
+    call fs_save_wifi
     call iwi_probe_init
     cmp byte [wifi_connected], 1
     jne .done

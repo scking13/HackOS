@@ -2,7 +2,7 @@
 ; HackOS Kernel - Cyber 3.11 / Classic 3.11 Window Manager (v0.2)
 ; ============================================================================
 
-WIN_COUNT       equ 7
+WIN_COUNT       equ 8
 WIN_PROGMGR     equ 0
 WIN_CALENDAR    equ 1
 WIN_DIAG        equ 2
@@ -10,6 +10,7 @@ WIN_NOTEPAD     equ 3
 WIN_PAINT       equ 4
 WIN_TERM        equ 5
 WIN_WEB         equ 6
+WIN_FILES       equ 7
 
 WIN_STRUCT_SZ   equ 32
 WF_X            equ 0
@@ -213,6 +214,8 @@ gui_handle_key:
     je .to_term
     cmp dl, WIN_WEB
     je .to_web
+    cmp dl, WIN_FILES
+    je .to_files
     jmp .done
 
 .to_cal:
@@ -226,6 +229,9 @@ gui_handle_key:
     jmp .done
 .to_web:
     call web_handle_key
+    jmp .done
+.to_files:
+    call files_handle_key
     jmp .done
 
 .to_note:
@@ -406,6 +412,10 @@ gui_handle_mouse:
     je .click_paint
     cmp dl, WIN_WEB
     je .click_web
+    cmp dl, WIN_FILES
+    je .click_files
+    cmp dl, WIN_NOTEPAD
+    je .click_note
     jmp .done
 
 .next_z:
@@ -443,19 +453,25 @@ gui_handle_mouse:
     jge .done
     cmp eax, 10
     jl .done
-    cmp eax, 120
+    cmp eax, 100
     jge .pm4
     mov edi, WIN_WEB
     call win_restore_and_focus
     jmp .done
 .pm4:
-    cmp eax, 240
+    cmp eax, 198
     jge .pm5
-    mov edi, WIN_NOTEPAD
+    mov edi, WIN_FILES
     call win_restore_and_focus
     jmp .done
 .pm5:
-    cmp eax, 370
+    cmp eax, 296
+    jge .pm6
+    mov edi, WIN_NOTEPAD
+    call win_restore_and_focus
+    jmp .done
+.pm6:
+    cmp eax, 394
     jge .done
     mov edi, WIN_PAINT
     call win_restore_and_focus
@@ -471,6 +487,39 @@ gui_handle_mouse:
 
 .click_web:
     call web_handle_click
+    jmp .done
+
+.click_files:
+    call files_handle_click
+    jmp .done
+
+.click_note:
+    ; Notepad toolbar: y in [2..24)
+    cmp ebx, 2
+    jl .done
+    cmp ebx, 24
+    jge .done
+    ; [Save] x in [296..350)
+    cmp eax, 296
+    jl .done
+    cmp eax, 350
+    jge .cn_clr
+    mov esi, note_filename
+    mov edx, note_buf
+    mov ecx, [note_len]
+    mov bl, 1
+    call fs_write_file
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.cn_clr:
+    ; [Clear] x in [356..414)
+    cmp eax, 356
+    jl .done
+    cmp eax, 414
+    jge .done
+    mov byte [note_buf], 0
+    mov dword [note_len], 0
+    mov byte [gui_full_dirty], 1
     jmp .done
 
 .click_paint:
@@ -555,56 +604,63 @@ handle_deck_click:
     pushad
     cmp eax, 4
     jl .done
-    cmp eax, 50
+    cmp eax, 46
     jge .d1
     mov edi, WIN_PROGMGR
     call win_restore_and_focus
     mov byte [gui_full_dirty], 1
     jmp .done
 .d1:
-    cmp eax, 92
+    cmp eax, 84
     jge .d2
     mov edi, WIN_CALENDAR
     call win_restore_and_focus
     mov byte [gui_full_dirty], 1
     jmp .done
 .d2:
-    cmp eax, 140
+    cmp eax, 130
     jge .d3
     mov edi, WIN_DIAG
     call win_restore_and_focus
     mov byte [gui_full_dirty], 1
     jmp .done
 .d3:
-    cmp eax, 188
+    cmp eax, 176
     jge .d4
     mov edi, WIN_TERM
     call win_restore_and_focus
     mov byte [gui_full_dirty], 1
     jmp .done
 .d4:
-    cmp eax, 232
+    cmp eax, 216
     jge .d5
     mov edi, WIN_WEB
     call win_restore_and_focus
     mov byte [gui_full_dirty], 1
     jmp .done
 .d5:
-    cmp eax, 280
+    cmp eax, 262
     jge .d6
-    mov edi, WIN_NOTEPAD
+    mov edi, WIN_FILES
     call win_restore_and_focus
     mov byte [gui_full_dirty], 1
     jmp .done
 .d6:
-    cmp eax, 336
+    cmp eax, 308
     jge .d7
-    mov edi, WIN_PAINT
+    mov edi, WIN_NOTEPAD
     call win_restore_and_focus
     mov byte [gui_full_dirty], 1
     jmp .done
 .d7:
-    cmp eax, 404
+    cmp eax, 360
+    jge .d8
+    mov edi, WIN_PAINT
+    call win_restore_and_focus
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.d8:
+    cmp eax, 422
     jge .done
     xor byte [theme_id], 1
     call gui_apply_theme
@@ -959,44 +1015,49 @@ draw_top_deck:
     mov esi, [thm_accent]
     call gfx_hline
 
-    ; Launcher buttons (compact so all 7 apps + theme fit cleanly)
+    ; Launcher buttons (8 apps + theme toggle fit cleanly in <= 422px)
     mov eax, 4
-    mov ecx, 46
+    mov ecx, 42
     mov esi, str_dk_pm
     call draw_deck_btn
 
-    mov eax, 54
-    mov ecx, 38
+    mov eax, 50
+    mov ecx, 34
     mov esi, str_dk_cal
     call draw_deck_btn
 
-    mov eax, 96
-    mov ecx, 44
+    mov eax, 88
+    mov ecx, 42
     mov esi, str_dk_diag
     call draw_deck_btn
 
-    mov eax, 144
-    mov ecx, 44
+    mov eax, 134
+    mov ecx, 42
     mov esi, str_dk_term
     call draw_deck_btn
 
-    mov eax, 192
-    mov ecx, 40
+    mov eax, 180
+    mov ecx, 36
     mov esi, str_dk_web
     call draw_deck_btn
 
-    mov eax, 236
-    mov ecx, 44
+    mov eax, 220
+    mov ecx, 42
+    mov esi, str_dk_file
+    call draw_deck_btn
+
+    mov eax, 266
+    mov ecx, 42
     mov esi, str_dk_note
     call draw_deck_btn
 
-    mov eax, 284
-    mov ecx, 52
+    mov eax, 312
+    mov ecx, 48
     mov esi, str_dk_paint
     call draw_deck_btn
 
-    mov eax, 340
-    mov ecx, 64
+    mov eax, 364
+    mov ecx, 58
     mov esi, str_dk_thm_cyber
     cmp byte [theme_id], 0
     je .dk_t
@@ -1386,6 +1447,8 @@ draw_window:
     je draw_client_term
     cmp edi, WIN_WEB
     je draw_client_web
+    cmp edi, WIN_FILES
+    je draw_client_files
     popad
     ret
 
@@ -1441,15 +1504,15 @@ draw_client_progmgr:
     mov edi, [thm_panel_fg]
     call gfx_draw_string
 
-    ; Row 2: Browser / Notepad / Paintbrush
+    ; Row 2: Browser / Files / Notepad / Paintbrush (4 columns)
     mov eax, [cli_x]
-    add eax, 44
+    add eax, 34
     mov ebx, [cli_y]
     add ebx, 76
     mov ecx, 5
     call draw_pm_icon
     mov eax, [cli_x]
-    add eax, 30
+    add eax, 20
     mov ebx, [cli_y]
     add ebx, 108
     mov esi, str_ico_web
@@ -1457,13 +1520,27 @@ draw_client_progmgr:
     call gfx_draw_string
 
     mov eax, [cli_x]
-    add eax, 166
+    add eax, 132
+    mov ebx, [cli_y]
+    add ebx, 76
+    mov ecx, 6
+    call draw_pm_icon
+    mov eax, [cli_x]
+    add eax, 126
+    mov ebx, [cli_y]
+    add ebx, 108
+    mov esi, str_ico_files
+    mov edi, [thm_panel_fg]
+    call gfx_draw_string
+
+    mov eax, [cli_x]
+    add eax, 232
     mov ebx, [cli_y]
     add ebx, 76
     mov ecx, 2
     call draw_pm_icon
     mov eax, [cli_x]
-    add eax, 150
+    add eax, 216
     mov ebx, [cli_y]
     add ebx, 108
     mov esi, str_ico_note
@@ -1471,13 +1548,13 @@ draw_client_progmgr:
     call gfx_draw_string
 
     mov eax, [cli_x]
-    add eax, 290
+    add eax, 330
     mov ebx, [cli_y]
     add ebx, 76
     mov ecx, 3
     call draw_pm_icon
     mov eax, [cli_x]
-    add eax, 264
+    add eax, 304
     mov ebx, [cli_y]
     add ebx, 108
     mov esi, str_ico_paint
@@ -1499,6 +1576,8 @@ draw_pm_icon:
     je .i_term
     cmp ecx, 5
     je .i_web
+    cmp ecx, 6
+    je .i_files
     ; Paintbrush
     mov ecx, 28
     mov edx, 22
@@ -1608,18 +1687,73 @@ draw_pm_icon:
     call gfx_draw_char
     popad
     ret
+.i_files:
+    mov ecx, 12
+    mov edx, 5
+    mov esi, 0x00FFB800
+    call gfx_fill_rect
+    add ebx, 4
+    mov ecx, 28
+    mov edx, 18
+    mov esi, 0x00FFD040
+    call gfx_fill_rect
+    mov esi, COL_BLACK
+    call gfx_rect_outline
+    popad
+    ret
 
 ; ----------------------------------------------------------------------------
-; Client 3: Notepad
+; Client 3: Notepad (with HackFS Save / Clear toolbar)
 ; ----------------------------------------------------------------------------
 draw_client_notepad:
     mov [cli_x], eax
     mov [cli_y], ebx
     mov [cli_w], ecx
     mov [cli_h], edx
+    ; White text area below 26px toolbar
+    push eax
+    push ebx
+    push edx
+    add ebx, 26
+    sub edx, 26
     mov esi, COL_WHITE
     call gfx_fill_rect
+    pop edx
+    pop ebx
+    pop eax
+    ; Toolbar
+    push edx
+    mov edx, 26
+    mov esi, [thm_frame]
+    call gfx_fill_rect
+    add ebx, 25
+    mov esi, COL_BLACK
+    call gfx_hline
+    pop edx
+    push eax
+    push ebx
+    add eax, 8
+    add ebx, 5
+    mov esi, note_filename
+    mov edi, COL_BLACK
+    call gfx_draw_string
+    pop ebx
+    pop eax
+    mov eax, 296
+    mov ebx, 2
+    mov ecx, 54
+    mov esi, str_nt_save
+    call diag_draw_btn
+    mov eax, 356
+    mov ebx, 2
+    mov ecx, 58
+    mov esi, str_clear
+    call diag_draw_btn
 
+    mov eax, [cli_x]
+    mov ebx, [cli_y]
+    add ebx, 26
+    mov ecx, [cli_w]
     mov edx, ecx
     sub edx, 16
     shr edx, 3
@@ -1903,7 +2037,7 @@ note_max_cols:    dd 40
 note_cur_x:       dd 0
 note_cur_y:       dd 0
 
-z_order:          db WIN_WEB, WIN_TERM, WIN_PAINT, WIN_NOTEPAD, WIN_PROGMGR, WIN_DIAG, WIN_CALENDAR
+z_order:          db WIN_FILES, WIN_WEB, WIN_TERM, WIN_PAINT, WIN_NOTEPAD, WIN_PROGMGR, WIN_DIAG, WIN_CALENDAR
 
 win_table:
     ; 0: Program Manager
@@ -1934,6 +2068,10 @@ win_table:
     dd 460, 120, 520, 420
     db 0, 0, 0, 0
     dd str_title_web, 0, 0
+    ; 7: File Manager
+    dd 110, 90, 510, 390
+    db 0, 0, 0, 0
+    dd str_title_files, 0, 0
 
 win_saved_rects:
     times (WIN_COUNT * 4) dd 0
@@ -1949,14 +2087,16 @@ str_title_note:   db "Notepad", 0
 str_title_paint:  db "Paintbrush", 0
 str_title_term:   db "Terminal", 0
 str_title_web:    db "Cyber Browser", 0
+str_title_files:  db "File Manager", 0
 str_menubar:      db "File  Options  Window  Help", 0
-str_corner_badge: db "HackOS v0.5.4 // X41T", 0
+str_corner_badge: db "HackOS v0.6 // X41T", 0
 
 str_dk_pm:        db "Prog", 0
 str_dk_cal:       db "Cal", 0
 str_dk_diag:      db "Diag", 0
 str_dk_term:      db "Term", 0
 str_dk_web:       db "Web", 0
+str_dk_file:      db "File", 0
 str_dk_note:      db "Note", 0
 str_dk_paint:     db "Paint", 0
 str_dk_thm_cyber: db "CYBER", 0
@@ -1970,8 +2110,12 @@ str_ico_cal:      db "Calendar", 0
 str_ico_diag:     db "Diag", 0
 str_ico_term:     db "Terminal", 0
 str_ico_web:      db "Browser", 0
+str_ico_files:    db "Files", 0
 str_ico_note:     db "Notepad", 0
 str_ico_paint:    db "Paintbrush", 0
+str_nt_save:      db "Save", 0
+note_filename:    db "notes.txt"
+                  times 36 - ($ - note_filename) db 0
 str_cal_tl:       db "Tap TOP-LEFT target (Esc to cancel)", 0
 str_cal_br:       db "Tap BOTTOM-RIGHT target (Esc to cancel)", 0
 str_prog_tip:     db "Alt+Tab cycles windows | Top deck launches", 0

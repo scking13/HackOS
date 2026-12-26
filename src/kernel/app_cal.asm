@@ -180,6 +180,7 @@ cal_handle_key:
     movzx ecx, byte [cal_sel_day]
     mov esi, cal_input_buf
     call cal_add_event_raw
+    call fs_save_calendar
     mov byte [cal_input_buf], 0
     mov dword [cal_input_len], 0
     mov esi, melody_alarm
@@ -329,6 +330,7 @@ cal_handle_click:
     cmp eax, 416
     jge .chk_chime
     call cal_delete_last_event
+    call fs_save_calendar
     mov byte [gui_full_dirty], 1
     jmp .done
 .chk_chime:

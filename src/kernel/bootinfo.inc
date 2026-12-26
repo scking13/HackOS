@@ -1,11 +1,12 @@
 ; ============================================================================
-; HackOS - Shared Boot & Memory Contract (v0.4 "2915ABG WPA2 + DHCP + DNS")
+; HackOS - Shared Boot & Memory Contract (v0.6 "256KB + ATA + HackFS")
 ; ============================================================================
 ; Disk Layout (build\hackos.img, 1,474,560 bytes = 2,880 sectors):
 ;   LBA 0        (512 B)    Stage 1 MBR (loads LBA 1..16 and LBA 17..144)
-;   LBA 1..16    (8 KB)     Stage 2 Loader (loads LBA 145..208 and 209..592)
-;   LBA 17..208  (96 KB)    32-bit Protected Mode Kernel (max 98,304 bytes)
-;   LBA 209..592 (192 KB)   Intel ipw2200-bss.fw v3.0/3.1 firmware image
+;   LBA 1..16    (8 KB)     Stage 2 Loader (loads LBA 145..528 and 529..912)
+;   LBA 17..528  (256 KB)   32-bit Protected Mode Kernel (max 262,144 bytes)
+;   LBA 529..912 (192 KB)   Intel ipw2200-bss.fw v3.0 firmware image
+;   LBA 1024..end           HackFS v1 persistent filesystem (superblock + dir + data)
 ;
 ; Physical Memory Map:
 ;   0x00005000 - 0x00005FFF  (4 KB)   IBM 8x16 VGA BIOS ROM font
@@ -15,8 +16,8 @@
 ;   0x00006600 - 0x00007BFF           16-bit Real Mode stack (SS=0, SP=0x7C00)
 ;   0x00007C00 - 0x00007DFF  (512 B)  Stage 1 MBR
 ;   0x00007E00 - 0x00009DFF  (8 KB)   Stage 2 Loader
-;   0x00010000 - 0x00027FFF  (96 KB)  32-bit Protected Mode Kernel
-;   0x00030000 - 0x0005FFFF  (192 KB) Stage 2 temporary firmware load buffer
+;   0x00010000 - 0x0004FFFF  (256 KB) 32-bit Protected Mode Kernel
+;   0x00050000 - 0x0007FFFF  (192 KB) Stage 2 temporary firmware load buffer
 ;   0x00100000 - 0x001F0000           32-bit Kernel Stack (ESP=0x001F0000)
 ;   0x00200000 - 0x005FFFFF  (4 MB)   32-bit ARGB Software Backbuffer
 ;   0x00600000 - 0x0060FFFF  (64 KB)  Paintbrush 1-byte/pixel canvas buffer
@@ -30,6 +31,9 @@
 ;   0x006A0000 - 0x006BFFFF  (128 KB) iwi2915 RX data buffers (32 x 4096 B)
 ;   0x00700000 - 0x0073FFFF  (256 KB) Intel ipw2200-bss.fw contiguous copy
 ;   0x00740000 - 0x0077FFFF  (256 KB) iwi2915 firmware DMA staging buffer
+;   0x00780000 - 0x00780FFF  (4 KB)   HackFS directory cache (64 x 64 B)
+;   0x00781000 - 0x00781FFF  (4 KB)   HackFS superblock cache
+;   0x00782000 - 0x00791FFF  (64 KB)  HackFS file read/write scratch buffer
 ; ============================================================================
 
 FONT_ADDR       equ 0x00005000
@@ -37,7 +41,7 @@ VBE_INFO_ADDR   equ 0x00006000
 VBE_MODE_ADDR   equ 0x00006200
 BOOTINFO_ADDR   equ 0x00006400
 KERNEL_LOAD     equ 0x00010000
-FW_STAGE_LOW    equ 0x00030000
+FW_STAGE_LOW    equ 0x00050000
 KERNEL_STACK    equ 0x001F0000
 BACKBUF_ADDR    equ 0x00200000
 PAINT_BUF_ADDR  equ 0x00600000
@@ -58,6 +62,10 @@ IWI_TX_BUFS     equ 0x00680000
 IWI_RX_BUFS     equ 0x006A0000
 IWI_FW_DMA      equ 0x00700000
 IWI_FW_STAGE    equ 0x00740000
+
+FS_DIR_BUF      equ 0x00780000
+FS_SUPER_BUF    equ 0x00781000
+FS_IO_BUF       equ 0x00782000
 
 ; BootInfo field offsets (all dwords, 32-bit)
 BI_FB_ADDR      equ 0x00    ; physical linear framebuffer pointer

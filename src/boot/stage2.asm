@@ -55,8 +55,8 @@ stage2_start:
     cmp bx, 0xAA55
     jne .skip_extra_load
 
-    ; Kernel overflow: 4 chunks x 16 sectors from LBA 145 -> 0x2000:0000
-    mov bp, 4
+    ; Kernel overflow: 24 chunks x 16 sectors (192 KB) from LBA 145..528 -> 0x2000:0000..0x4E00:0000
+    mov bp, 24
     mov word [s2_dap_count], 16
     mov word [s2_dap_off], 0
     mov word [s2_dap_seg], 0x2000
@@ -73,12 +73,12 @@ stage2_start:
     dec bp
     jnz .load_k_ext
 
-    ; Firmware: 24 chunks x 16 sectors from LBA 209 -> 0x3000:0000 (192 KB)
+    ; Firmware: 24 chunks x 16 sectors from LBA 529..912 -> 0x5000:0000 (192 KB)
     mov bp, 24
     mov word [s2_dap_count], 16
     mov word [s2_dap_off], 0
-    mov word [s2_dap_seg], 0x3000
-    mov dword [s2_dap_lba_lo], 209
+    mov word [s2_dap_seg], 0x5000
+    mov dword [s2_dap_lba_lo], 529
     mov dword [s2_dap_lba_hi], 0
 .load_fw:
     mov ah, 0x42
@@ -91,9 +91,9 @@ stage2_start:
     dec bp
     jnz .load_fw
 
-    ; Validate firmware header at 0x3000:0000 and record size in BootInfo
+    ; Validate firmware header at 0x5000:0000 and record size in BootInfo
     push ds
-    mov ax, 0x3000
+    mov ax, 0x5000
     mov ds, ax
     cmp byte [2], 3                     ; vermaj >= 3?
     jb .fw_bad

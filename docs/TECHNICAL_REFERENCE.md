@@ -1,7 +1,7 @@
-# HackOS v0.5.4 — Technical Reference Manual
+# HackOS v0.6 — Technical Reference Manual
 
-> **Milestone Baseline:** First verified real-hardware build with **Intel PRO/Wireless 2915ABG (`8086:4224`) WPA2-PSK (AES-128-CCMP)** Wi-Fi, live **DHCP lease**, **ICMP ping**, **UDP DNS**, and **HTTP/1.0 web browsing** on an **IBM ThinkPad X41 Tablet**.
-> **Git Tag:** `v0.5.4-internet-ok` | **Golden Image:** `archives/hackos-v0.5.4-working-internet.img`
+> **Milestone Baseline:** Built on proven real-hardware **v0.5.4** (`v0.5.4-internet-ok`) — adds **256 KB kernel budget**, **ATA/IDE PIO LBA28** driver, **HackFS v1** persistent flat filesystem, **File Manager** GUI app, and automatic state persistence (`wifi.cfg`, `wacom.cal`, `calendar.dat`, `notes.txt`).
+> **Git Tags:** `v0.5.4-internet-ok` (proven X41 internet) → `v0.6.0-storage-fs` (current) | **Golden Image:** `archives/hackos-v0.5.4-working-internet.img`
 
 ---
 
@@ -16,7 +16,7 @@
 | :--- | ---: | ---: | :--- |
 | `build/mbr.bin` | `512` B | `512` B (exact) | Untouched since v0.1; proven on real X41 Tablet BIOS USB-HDD |
 | `build/stage2.bin` | `1,099` B | `8,192` B (16 sectors) | Real-mode loader, VBE, font, A20, PM switch |
-| `build/kernel.bin` | `67,893` B | `98,304` B (192 sectors) | **30,411 B free headroom** (~29.7 KB) |
+| `build/kernel.bin` | `77,304` B | `262,144` B (512 sectors) | **184,840 B free headroom** (~180.5 KB) |
 | `firmware/ipw2200-bss.fw` | `191,154` B | `196,608` B (384 sectors) | Official Intel/Debian `v3.0` (`OLD=1.0`, `VER=3.0`, `BOOT=6464`, `UCODE=16254`, `MAIN=168420`) |
 | `build/hackos.img` | `1,474,560` B | `1,474,560` B (2,880 sectors) | Raw 1.44 MB-sized image flashed via Rufus DD mode |
 
@@ -29,8 +29,9 @@
 | `0` | `1` | `512` B | `0x0000:0x7C00` (BIOS) | Stage 1 MBR (`mbr.asm`) |
 | `1..16` | `16` | `8` KB | `0x0000:0x7E00` (by MBR) | Stage 2 Loader (`stage2.asm`) |
 | `17..144` | `128` | `64` KB | `0x1000:0x0000` (by MBR, 8×16 sect) | Kernel part 1 (`kernel.bin`, `0x10000..0x1FFFF`) |
-| `145..208` | `64` | `32` KB | `0x2000:0x0000` (by Stage 2, 4×16 sect) | Kernel overflow (`kernel.bin`, `0x20000..0x27FFF`) |
-| `209..592` | `384` | `192` KB | `0x3000:0x0000` (by Stage 2, 24×16 sect) → copied to `0x00700000` in PM | `ipw2200-bss.fw` |
+| `145..528` | `384` | `192` KB | `0x2000:0x0000` (by Stage 2, 24×16 sect) | Kernel overflow (`kernel.bin`, `0x20000..0x4FFFF`) |
+| `529..912` | `384` | `192` KB | `0x5000:0x0000` (by Stage 2, 24×16 sect) → copied to `0x00700000` in PM | `ipw2200-bss.fw` |
+| `1024..end` | — | — | On-disk (mounted at boot if `"HACKFS01"`) | HackFS v1 (`1024` superblock, `1025..1032` dir, `1033+` data) |
 
 ---
 
@@ -45,8 +46,8 @@
 | `0x00006600 - 0x00007BFF` | ~`5.5` KB | 16-bit Real Mode stack (`SP=0x7C00`) |
 | `0x00007C00 - 0x00007DFF` | `512` B | Stage 1 MBR |
 | `0x00007E00 - 0x00009DFF` | `8` KB | Stage 2 Loader |
-| `0x00010000 - 0x00027FFF` | `96` KB | 32-bit flat Kernel (`[org 0x10000]`, identity-mapped, no paging) |
-| `0x00030000 - 0x0005FFFF` | `192` KB | Stage 2 temporary firmware load buffer |
+| `0x00010000 - 0x0004FFFF` | `256` KB | 32-bit flat Kernel (`[org 0x10000]`, identity-mapped, no paging) |
+| `0x00050000 - 0x0007FFFF` | `192` KB | Stage 2 temporary firmware load buffer (`FW_STAGE_LOW`) |
 | `0x00100000 - 0x001F0000` | `960` KB | 32-bit Kernel Stack (`ESP=0x001F0000`, grows down) |
 | `0x00200000 - 0x005FFFFF` | `4` MB | 32-bit ARGB cursor-free software backbuffer (`BACKBUF_ADDR`) |
 | `0x00600000 - 0x0060FFFF` | `64` KB | Paintbrush 1B/px canvas (`280×168` used) |
@@ -60,6 +61,9 @@
 | `0x006A0000 - 0x006BFFFF` | `128` KB | `iwi2915` RX data buffers (`32 × 4096` B) |
 | `0x00700000 - 0x0073FFFF` | `256` KB | `ipw2200-bss.fw` contiguous copy in PM |
 | `0x00740000 - 0x0077FFFF` | `256` KB | `iwi2915` firmware DMA staging buffer (`IWI_FW_STAGE`) |
+| `0x00780000 - 0x00780FFF` | `4` KB | HackFS v1 directory cache (`FS_DIR_BUF`, 64×64 B entries) |
+| `0x00781000 - 0x00781FFF` | `4` KB | HackFS v1 superblock buffer (`FS_SUPER_BUF`) |
+| `0x00782000 - 0x00791FFF` | `64` KB | HackFS v1 sector I/O staging buffer (`FS_IO_BUF`) |
 
 ---
 
