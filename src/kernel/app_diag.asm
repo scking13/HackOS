@@ -1251,6 +1251,15 @@ draw_diag_wifi:
     mov edi, 0x00FF5050
 .cr_st_d:
     call gfx_draw_string
+    add eax, 210
+    mov esi, str_df_tls_ok
+    mov edi, 0x0050E890
+    cmp byte [tls_selftest_ok], 1
+    je .tls_st_d
+    mov esi, str_df_tls_no
+    mov edi, 0x00FF5050
+.tls_st_d:
+    call gfx_draw_string
     pop eax
 
     add ebx, 18
@@ -1610,6 +1619,8 @@ str_df_fw_no:    db "MISSING ipw2200-bss.fw", 0
 str_df_crypto:   db "WPA2:", 0
 str_df_cr_ok:    db "PBKDF2+SHA1+AES+CCMP PASS", 0
 str_df_cr_no:    db "SELF-TEST FAIL", 0
+str_df_tls_ok:   db "TLS1.3:PASS", 0
+str_df_tls_no:   db "TLS1.3:FAIL", 0
 str_df_stage:    db "2915ABG:", 0
 str_df_pcirf:    db "PCI/RF:", 0
 str_df_iplink:   db "IP/GW:", 0

@@ -801,7 +801,7 @@ tcp_send_pkt:
     mov byte [edi + 12], 0x50           ; 20-byte header
     mov al, [tcp_tmp_flags]
     mov [edi + 13], al
-    mov word [edi + 14], 0x0040         ; window = 16384 (0x4000 BE)
+    mov word [edi + 14], 0x0080         ; window = 32768 (0x8000 BE)
     mov word [edi + 16], 0              ; checksum = 0
     mov word [edi + 18], 0
 
@@ -884,216 +884,96 @@ tcp_send_pkt:
     ret
 
 ; ----------------------------------------------------------------------------
-; net_http_get: real TCP 3-way handshake + HTTP/1.0 GET -> HTML_BUF_ADDR
-; Input:  EAX = dst_ip (BE), BX = port (HO), ESI = host_str, EDI = path_str
-; Output: CF=1 on success (ECX = body_len, html_body_ptr & http_status_str set)
+; Streaming TCP Socket API (v0.7 — used by TLS 1.3 & HTTP/1.1)
 ; ----------------------------------------------------------------------------
-net_http_get:
+TCP_RX_CAP          equ 65536
+TCP_MSS             equ 1360
+
+; tcp_connect: EAX=dst_ip_be, BX=dst_port_ho -> CF=1 on ESTABLISHED
+tcp_connect:
     pushad
     mov [tcp_dst_ip], eax
     mov [tcp_dst_port], bx
-    mov [http_host_ptr], esi
-    mov [http_path_ptr], edi
-    mov dword [html_raw_len], 0
-    mov dword [html_body_len], 0
-    mov dword [html_body_ptr], HTML_BUF_ADDR
-    mov byte [HTML_BUF_ADDR], 0
-    mov byte [http_status_str], 0
-
+    mov dword [tcp_rx_pos], 0
+    mov dword [tcp_rx_len], 0
+    mov byte [tcp_eof], 0
     call net_has_link
-    jnc .err_no_nic
-
+    jnc .fail
     call net_arp_resolve
-    jnc .err_arp
+    jnc .fail
 
-    ; Pick ephemeral port
     inc word [tcp_ephem_port]
     mov ax, [tcp_ephem_port]
+    cmp ax, 49152
+    jae .p_ok
+    mov ax, 49152
+    mov [tcp_ephem_port], ax
+.p_ok:
     mov [tcp_src_port], ax
-    mov dword [tcp_seq], 0x10203040
+    mov eax, [pit_ticks]
+    shl eax, 16
+    xor eax, 0x10203040
+    mov [tcp_seq], eax
     mov dword [tcp_ack], 0
 
-    ; 1. Send SYN (retry once at +150 ticks)
     mov bl, 0x02                        ; SYN
     xor esi, esi
     xor ecx, ecx
     call tcp_send_pkt
     inc dword [tcp_seq]
 
-    ; 2. Wait for SYN|ACK (up to 300 ticks = 3s)
     mov ebp, [pit_ticks]
-    add ebp, 300
+    add ebp, 400
     mov byte [tcp_syn_retried], 0
 .wait_sa:
     mov edi, NET_RX_BUF
     call net_rx_frame
     test ecx, ecx
-    jz .sa_time
+    jz .sa_t
     mov esi, NET_RX_BUF
     call net_handle_arp_req
     cmp word [esi + 12], 0x0008
     jne .wait_sa
-    cmp byte [esi + 23], 6              ; TCP
+    cmp byte [esi + 23], 6
     jne .wait_sa
+    movzx eax, byte [esi + 14]
+    and eax, 0x0F
+    shl eax, 2
+    lea ebx, [esi + 14 + eax]           ; TCP header
     mov ax, [tcp_src_port]
     call htons
-    cmp word [esi + 36], ax             ; dst port matches our src port
+    cmp word [ebx + 2], ax
     jne .wait_sa
-    mov al, [esi + 47]                  ; TCP flags
+    mov al, [ebx + 13]
     test al, 0x04                       ; RST?
-    jnz .err_conn
+    jnz .fail
     and al, 0x12                        ; SYN|ACK
     cmp al, 0x12
     jne .wait_sa
 
-    ; Capture server seq -> tcp_ack = server_seq + 1
-    mov eax, [esi + 38]
+    mov eax, [ebx + 4]
     bswap eax
     inc eax
     mov [tcp_ack], eax
 
-    ; 3. Send ACK (handshake complete!)
     mov bl, 0x10                        ; ACK
     xor esi, esi
     xor ecx, ecx
     call tcp_send_pkt
+    popad
+    stc
+    ret
 
-    ; 4. Build HTTP/1.0 GET request in http_req_buf
-    mov edi, http_req_buf
-    mov esi, str_http_get1
-    call copy_z_adv
-    mov esi, [http_path_ptr]
-    call copy_z_adv
-    mov esi, str_http_get2
-    call copy_z_adv
-    mov esi, [http_host_ptr]
-    call copy_z_adv
-    mov esi, str_http_get3
-    call copy_z_adv
-    mov byte [edi], 0
-
-    mov esi, http_req_buf
-    call str_len
-    mov ecx, eax                        ; request length
-    mov bl, 0x18                        ; PSH | ACK
-    call tcp_send_pkt
-    add [tcp_seq], ecx
-
-    ; 5. Stream incoming TCP data into HTML_BUF_ADDR
-    mov dword [html_raw_len], 0
-    mov ebp, [pit_ticks]
-    add ebp, 400                        ; overall 4s deadline
-    mov dword [http_idle_dl], ebp
-
-.recv_loop:
-    mov edi, NET_RX_BUF
-    call net_rx_frame
-    test ecx, ecx
-    jz .chk_recv_time
-
-    mov esi, NET_RX_BUF
-    call net_handle_arp_req
-    cmp word [esi + 12], 0x0008
-    jne .recv_loop
-    cmp byte [esi + 23], 6
-    jne .recv_loop
-    mov ax, [tcp_src_port]
-    call htons
-    cmp word [esi + 36], ax
-    jne .recv_loop
-
-    ; Compute IP header length & TCP header length
-    movzx eax, byte [esi + 14]
-    and eax, 0x0F
-    shl eax, 2                          ; ip_hdr_len
-    movzx ebx, word [esi + 16]          ; ip total len (BE)
-    xchg bl, bh                         ; host order
-    mov edx, eax                        ; edx = ip_hdr_len
-    lea eax, [esi + 14]
-    add eax, edx                        ; eax = TCP header ptr
-    movzx ecx, byte [eax + 12]
-    shr ecx, 4
-    shl ecx, 2                          ; tcp_hdr_len
-
-    ; Check payload length = ip_tot_len - ip_hdr_len - tcp_hdr_len
-    sub ebx, edx
-    sub ebx, ecx                        ; ebx = payload_len
-    mov dl, [eax + 13]                  ; tcp flags
-
-    ; Only accept in-order data (seq == tcp_ack); else re-ACK tcp_ack
-    test ebx, ebx
-    jle .chk_fin
-    mov esi, [eax + 4]
-    bswap esi
-    cmp esi, [tcp_ack]
-    je .in_order
-    push edx
-    mov bl, 0x10
-    xor esi, esi
-    xor ecx, ecx
-    call tcp_send_pkt
-    pop edx
-    jmp .recv_loop
-.in_order:
-    mov esi, NET_RX_BUF
-
-    ; Append payload to HTML_BUF_ADDR (cap at 60000 bytes)
-    push edx
-    mov edi, [html_raw_len]
-    lea ebp, [edi + ebx]
-    cmp ebp, 60000
-    ja .skip_copy
-    add edi, HTML_BUF_ADDR
-    push esi
-    lea esi, [eax + ecx]
-    push ecx
-    mov ecx, ebx
-    rep movsb
-    pop ecx
-    pop esi
-    add [html_raw_len], ebx
-    add [tcp_ack], ebx
-.skip_copy:
-    pop edx
-
-    ; ACK received data
-    push edx
-    mov bl, 0x10
-    xor esi, esi
-    xor ecx, ecx
-    call tcp_send_pkt
-    pop edx
-
-    ; Refresh idle deadline (+150 ticks = 1.5s)
-    mov eax, [pit_ticks]
-    add eax, 150
-    mov [http_idle_dl], eax
-
-.chk_fin:
-    test dl, 0x01                       ; FIN
-    jnz .got_fin
-    test dl, 0x04                       ; RST
-    jnz .parse_http
-    jmp .recv_loop
-
-.got_fin:
-    inc dword [tcp_ack]
-    mov bl, 0x11                        ; FIN | ACK
-    xor esi, esi
-    xor ecx, ecx
-    call tcp_send_pkt
-    jmp .parse_http
-
-.sa_time:
+.sa_t:
     mov eax, [pit_ticks]
     cmp eax, ebp
-    jae .err_conn
+    jae .fail
     cmp byte [tcp_syn_retried], 1
-    je .sa_hlt
+    je .sa_h
     mov edx, ebp
-    sub edx, 150
+    sub edx, 200
     cmp eax, edx
-    jb .sa_hlt
+    jb .sa_h
     mov byte [tcp_syn_retried], 1
     dec dword [tcp_seq]
     mov bl, 0x02
@@ -1101,27 +981,544 @@ net_http_get:
     xor ecx, ecx
     call tcp_send_pkt
     inc dword [tcp_seq]
-.sa_hlt:
+.sa_h:
     hlt
     jmp .wait_sa
+.fail:
+    mov byte [tcp_eof], 1
+    popad
+    clc
+    ret
 
-.chk_recv_time:
-    mov eax, [pit_ticks]
-    cmp eax, [http_idle_dl]
-    jae .parse_http
+; tcp_compact_rx: shifts unread bytes in TCP_RX_BUF to offset 0
+tcp_compact_rx:
+    pushad
+    mov eax, [tcp_rx_pos]
+    test eax, eax
+    jz .done
+    mov ecx, [tcp_rx_len]
+    sub ecx, eax
+    jbe .empty
+    lea esi, [TCP_RX_BUF + eax]
+    mov edi, TCP_RX_BUF
+    push ecx
+    rep movsb
+    pop ecx
+    mov dword [tcp_rx_pos], 0
+    mov [tcp_rx_len], ecx
+    jmp .done
+.empty:
+    mov dword [tcp_rx_pos], 0
+    mov dword [tcp_rx_len], 0
+.done:
+    popad
+    ret
+
+; tcp_poll_rx: drains available NIC frames into TCP_RX_BUF (non-blocking)
+tcp_poll_rx:
+    pushad
+    mov dword [tcp_poll_cnt], 0
+.pl:
+    cmp dword [tcp_poll_cnt], 32
+    jae .done
+    mov edi, NET_RX_BUF
+    call net_rx_frame
+    test ecx, ecx
+    jz .done
+    inc dword [tcp_poll_cnt]
+
+    mov esi, NET_RX_BUF
+    call net_handle_arp_req
+    call net_handle_icmp_req
+    cmp word [esi + 12], 0x0008
+    jne .pl
+    cmp byte [esi + 23], 6              ; TCP
+    jne .pl
+
+    movzx eax, byte [esi + 14]
+    and eax, 0x0F
+    shl eax, 2                          ; ip_hdr_len
+    mov edx, eax
+    movzx ebx, word [esi + 16]          ; ip total len (BE)
+    xchg bl, bh
+    lea eax, [esi + 14 + edx]           ; TCP hdr ptr
+    push eax
+    mov ax, [tcp_src_port]
+    call htons
+    pop edx
+    cmp word [edx + 2], ax              ; dst port matches our src port?
+    jne .pl
+    mov ax, [tcp_dst_port]
+    call htons
+    cmp word [edx + 0], ax              ; src port matches remote port?
+    jne .pl
+
+    movzx ecx, byte [edx + 12]
+    shr ecx, 4
+    shl ecx, 2                          ; tcp_hdr_len
+    push edx
+    movzx edx, byte [esi + 14]
+    and edx, 0x0F
+    shl edx, 2
+    sub ebx, edx
+    pop edx
+    sub ebx, ecx                        ; ebx = payload_len
+    mov esi, edx                        ; esi = TCP hdr ptr
+    mov dl, [esi + 13]                  ; tcp flags
+
+    test ebx, ebx
+    jle .chk_ctrl
+
+    ; Check in-order sequence
+    mov eax, [esi + 4]
+    bswap eax
+    cmp eax, [tcp_ack]
+    jne .reack
+
+    ; Make space in TCP_RX_BUF if needed
+    mov edi, [tcp_rx_len]
+    lea eax, [edi + ebx]
+    cmp eax, TCP_RX_CAP
+    jbe .fit
+    call tcp_compact_rx
+    mov edi, [tcp_rx_len]
+    lea eax, [edi + ebx]
+    cmp eax, TCP_RX_CAP
+    ja .reack                           ; still full: don't ACK so peer retransmits
+.fit:
+    push edx
+    add edi, TCP_RX_BUF
+    lea esi, [esi + ecx]
+    mov ecx, ebx
+    rep movsb
+    add [tcp_rx_len], ebx
+    add [tcp_ack], ebx
+    pop edx
+.reack:
+    push edx
+    mov bl, 0x10                        ; ACK
+    xor esi, esi
+    xor ecx, ecx
+    call tcp_send_pkt
+    pop edx
+
+.chk_ctrl:
+    test dl, 0x01                       ; FIN
+    jz .chk_rst
+    cmp byte [tcp_eof], 1
+    je .pl
+    inc dword [tcp_ack]
+    mov bl, 0x11                        ; FIN|ACK
+    xor esi, esi
+    xor ecx, ecx
+    call tcp_send_pkt
+    mov byte [tcp_eof], 1
+    jmp .pl
+.chk_rst:
+    test dl, 0x04                       ; RST
+    jz .pl
+    mov byte [tcp_eof], 1
+    jmp .pl
+.done:
+    popad
+    ret
+
+; tcp_send: ESI=data, ECX=len -> CF=1 on success (splits into <= TCP_MSS segments)
+tcp_send:
+    pushad
+    mov [tcp_snd_ptr], esi
+    mov [tcp_snd_rem], ecx
+.sl:
+    mov ecx, [tcp_snd_rem]
+    test ecx, ecx
+    jz .ok
+    cmp ecx, TCP_MSS
+    jbe .s1
+    mov ecx, TCP_MSS
+.s1:
+    mov bl, 0x18                        ; PSH|ACK
+    mov esi, [tcp_snd_ptr]
+    call tcp_send_pkt
+    add [tcp_seq], ecx
+    add [tcp_snd_ptr], ecx
+    sub [tcp_snd_rem], ecx
+    call tcp_poll_rx
+    jmp .sl
+.ok:
+    popad
+    stc
+    ret
+
+; tcp_recv_exact: EDI=dst, ECX=len, EDX=timeout_ticks -> CF=1 if all ECX bytes read
+tcp_recv_exact:
+    pushad
+    mov ebp, [pit_ticks]
+    add ebp, edx
+.rl:
+    mov eax, [tcp_rx_len]
+    sub eax, [tcp_rx_pos]
+    cmp eax, ecx
+    jae .copy
+    call tcp_poll_rx
+    mov eax, [tcp_rx_len]
+    sub eax, [tcp_rx_pos]
+    cmp eax, ecx
+    jae .copy
+    cmp byte [tcp_eof], 1
+    je .fail
+    cmp [pit_ticks], ebp
+    jae .fail
     hlt
-    jmp .recv_loop
+    jmp .rl
+.copy:
+    mov esi, TCP_RX_BUF
+    add esi, [tcp_rx_pos]
+    push ecx
+    rep movsb
+    pop ecx
+    add [tcp_rx_pos], ecx
+    mov eax, [tcp_rx_pos]
+    cmp eax, [tcp_rx_len]
+    jne .ok
+    mov dword [tcp_rx_pos], 0
+    mov dword [tcp_rx_len], 0
+.ok:
+    popad
+    stc
+    ret
+.fail:
+    popad
+    clc
+    ret
 
-.parse_http:
+; tcp_recv_some: EDI=dst, ECX=max_len, EDX=timeout_ticks -> EAX=bytes_read (0 on EOF/timeout)
+tcp_recv_some:
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+    push ebp
+    mov ebp, [pit_ticks]
+    add ebp, edx
+.rl:
+    mov eax, [tcp_rx_len]
+    sub eax, [tcp_rx_pos]
+    test eax, eax
+    jnz .have
+    call tcp_poll_rx
+    mov eax, [tcp_rx_len]
+    sub eax, [tcp_rx_pos]
+    test eax, eax
+    jnz .have
+    cmp byte [tcp_eof], 1
+    je .zero
+    cmp [pit_ticks], ebp
+    jae .zero
+    hlt
+    jmp .rl
+.have:
+    cmp eax, ecx
+    jbe .cp
+    mov eax, ecx
+.cp:
+    push eax
+    mov ecx, eax
+    mov esi, TCP_RX_BUF
+    add esi, [tcp_rx_pos]
+    rep movsb
+    pop eax
+    add [tcp_rx_pos], eax
+    mov edx, [tcp_rx_pos]
+    cmp edx, [tcp_rx_len]
+    jne .done
+    mov dword [tcp_rx_pos], 0
+    mov dword [tcp_rx_len], 0
+    jmp .done
+.zero:
+    xor eax, eax
+.done:
+    pop ebp
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    ret
+
+tcp_close:
+    pushad
+    cmp byte [tcp_eof], 1
+    je .done
+    mov bl, 0x11                        ; FIN|ACK
+    xor esi, esi
+    xor ecx, ecx
+    call tcp_send_pkt
+    mov byte [tcp_eof], 1
+.done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; http_decode_chunked: decodes HTTP/1.1 chunked body ESI -> EDI (max ECX)
+; Output: EAX = decoded length (NUL-terminated)
+; ----------------------------------------------------------------------------
+http_decode_chunked:
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+    push ebp
+    mov ebp, edi                        ; start of output
+    lea ebx, [edi + ecx - 1]            ; end limit (reserve 1 for NUL)
+.next_chunk:
+    ; Parse hex chunk size
+    xor edx, edx
+.hex_l:
+    lodsb
+    test al, al
+    jz .done
+    cmp al, 13
+    je .skip_crlf
+    cmp al, 10
+    je .got_sz
+    cmp al, ';'                         ; chunk extension
+    je .skip_ext
+    cmp al, '0'
+    jb .done
+    cmp al, '9'
+    jbe .h_dig
+    cmp al, 'A'
+    jb .done
+    cmp al, 'F'
+    jbe .h_up
+    cmp al, 'a'
+    jb .done
+    cmp al, 'f'
+    jbe .h_lo
+    jmp .done
+.h_dig:
+    sub al, '0'
+    jmp .h_acc
+.h_up:
+    sub al, 'A' - 10
+    jmp .h_acc
+.h_lo:
+    sub al, 'a' - 10
+.h_acc:
+    shl edx, 4
+    movzx eax, al
+    or edx, eax
+    jmp .hex_l
+.skip_ext:
+    lodsb
+    test al, al
+    jz .done
+    cmp al, 13
+    je .skip_crlf
+    cmp al, 10
+    je .got_sz
+    jmp .skip_ext
+.skip_crlf:
+    cmp byte [esi], 10
+    jne .got_sz
+    inc esi
+.got_sz:
+    test edx, edx
+    jz .done
+    ; Copy EDX bytes clamped to EBX
+.cp_c:
+    test edx, edx
+    jz .after_c
+    lodsb
+    cmp edi, ebx
+    jae .no_store
+    mov [edi], al
+    inc edi
+.no_store:
+    dec edx
+    jmp .cp_c
+.after_c:
+    cmp byte [esi], 13
+    jne .chk_lf
+    inc esi
+.chk_lf:
+    cmp byte [esi], 10
+    jne .next_chunk
+    inc esi
+    jmp .next_chunk
+.done:
+    mov byte [edi], 0
+    mov eax, edi
+    sub eax, ebp
+    pop ebp
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    ret
+
+; ----------------------------------------------------------------------------
+; net_http_request: unified HTTP/1.1 & HTTPS (TLS 1.3) GET/POST client
+; Uses globals:
+;   http_req_ip, http_req_port, http_req_use_tls (0/1),
+;   http_req_method (ptr), http_req_host (ptr), http_req_path (ptr),
+;   http_req_hdrs (ptr or 0), http_req_body (ptr or 0), http_req_body_len,
+;   http_req_timeout (ticks, 0 -> default 600)
+; Output: CF=1 on success; populates HTML_BUF_ADDR (raw), HTML_BODY_BUF (decoded),
+;         html_body_ptr, html_body_len, http_status_str, http_status_code
+; ----------------------------------------------------------------------------
+net_http_request:
+    pushad
+    mov dword [html_raw_len], 0
+    mov dword [html_body_len], 0
+    mov dword [html_body_ptr], HTML_BODY_BUF
+    mov byte [HTML_BUF_ADDR], 0
+    mov byte [HTML_BODY_BUF], 0
+    mov byte [http_status_str], 0
+    mov dword [http_status_code], 0
+    mov dword [http_is_chunked], 0
+
+    cmp dword [http_req_timeout], 0
+    jne .to_ok
+    mov dword [http_req_timeout], 600
+.to_ok:
+    call net_has_link
+    jnc .err_no_nic
+
+    ; Connect (TLS 1.3 or plain TCP)
+    mov eax, [http_req_ip]
+    mov bx, [http_req_port]
+    cmp byte [http_req_use_tls], 1
+    jne .conn_plain
+    mov esi, [http_req_host]
+    call tls_connect
+    jnc .err_tls
+    jmp .build_req
+.conn_plain:
+    call tcp_connect
+    jnc .err_conn
+
+.build_req:
+    mov edi, http_req_buf
+    mov esi, [http_req_method]
+    test esi, esi
+    jnz .m_ok
+    mov esi, str_http_m_get
+.m_ok:
+    call copy_z_adv
+    mov byte [edi], ' '
+    inc edi
+    mov esi, [http_req_path]
+    call copy_z_adv
+    mov esi, str_http_11_host
+    call copy_z_adv
+    mov esi, [http_req_host]
+    call copy_z_adv
+    mov esi, str_http_11_ua
+    call copy_z_adv
+    ; Extra headers (if any — must include trailing CRLF each)
+    mov esi, [http_req_hdrs]
+    test esi, esi
+    jz .chk_clen
+    call copy_z_adv
+.chk_clen:
+    cmp dword [http_req_body_len], 0
+    je .end_hdrs
+    mov esi, str_http_clen
+    call copy_z_adv
+    mov eax, [http_req_body_len]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov word [edi], 0x0A0D
+    add edi, 2
+.end_hdrs:
+    mov word [edi], 0x0A0D
+    add edi, 2
+    mov byte [edi], 0
+
+    ; Send HTTP headers
+    mov esi, http_req_buf
+    mov ecx, edi
+    sub ecx, http_req_buf
+    cmp byte [http_req_use_tls], 1
+    jne .tx_h_plain
+    call tls_send
+    jnc .err_tls_tx
+    jmp .tx_body
+.tx_h_plain:
+    call tcp_send
+
+.tx_body:
+    mov ecx, [http_req_body_len]
+    test ecx, ecx
+    jz .recv_hdrs
+    mov esi, [http_req_body]
+    cmp byte [http_req_use_tls], 1
+    jne .tx_b_plain
+    call tls_send
+    jnc .err_tls_tx
+    jmp .recv_hdrs
+.tx_b_plain:
+    call tcp_send
+
+.recv_hdrs:
+    ; Stream full response into HTML_BUF_ADDR (cap 250,000 B)
+    mov dword [html_raw_len], 0
+    mov ebp, [pit_ticks]
+    add ebp, [http_req_timeout]
+.rl:
+    mov edx, [http_req_timeout]
+    mov eax, [html_raw_len]
+    cmp eax, 250000
+    jae .close_conn
+    mov ecx, 250000
+    sub ecx, eax
+    cmp ecx, 16384
+    jbe .rc_sz
+    mov ecx, 16384
+.rc_sz:
+    lea edi, [HTML_BUF_ADDR + eax]
+    cmp byte [http_req_use_tls], 1
+    jne .rx_plain
+    call tls_recv
+    jnc .close_conn
+    test eax, eax
+    jz .close_conn
+    add [html_raw_len], eax
+    jmp .chk_dl
+.rx_plain:
+    call tcp_recv_some
+    test eax, eax
+    jz .close_conn
+    add [html_raw_len], eax
+.chk_dl:
+    cmp [pit_ticks], ebp
+    jae .close_conn
+    jmp .rl
+
+.close_conn:
+    cmp byte [http_req_use_tls], 1
+    jne .cl_p
+    call tls_close
+    jmp .parse_resp
+.cl_p:
+    call tcp_close
+
+.parse_resp:
     mov ecx, [html_raw_len]
     test ecx, ecx
     jz .err_empty
     mov byte [HTML_BUF_ADDR + ecx], 0
 
-    ; Extract HTTP status line (up to CR/LF, max 38 chars)
+    ; Extract status line (max 40 chars) & numeric status code
     mov esi, HTML_BUF_ADDR
     mov edi, http_status_str
-    mov ebx, 38
+    mov ebx, 40
 .st_cp:
     lodsb
     test al, al
@@ -1137,31 +1534,87 @@ net_http_get:
 .st_end:
     mov byte [edi], 0
 
-    ; Locate header/body separator: "\r\n\r\n" or "\n\n"
-    mov esi, HTML_BUF_ADDR
-.find_body:
-    cmp byte [esi], 0
-    je .no_hdr_sep
-    cmp dword [esi], 0x0A0D0A0D         ; "\r\n\r\n"
-    jne .chk_lflf
-    add esi, 4
-    jmp .got_body
-.chk_lflf:
-    cmp word [esi], 0x0A0A              ; "\n\n"
-    jne .fb_next
-    add esi, 2
-    jmp .got_body
-.fb_next:
+    ; Parse 3-digit HTTP status code after "HTTP/1.x "
+    mov esi, http_status_str
+.sc_sp:
+    lodsb
+    test al, al
+    jz .sc_done
+    cmp al, ' '
+    jne .sc_sp
+    xor eax, eax
+    mov ecx, 3
+.sc_d:
+    mov bl, [esi]
+    cmp bl, '0'
+    jb .sc_done
+    cmp bl, '9'
+    ja .sc_done
+    imul eax, 10
+    sub bl, '0'
+    movzx ebx, bl
+    add eax, ebx
     inc esi
-    jmp .find_body
+    loop .sc_d
+    mov [http_status_code], eax
+.sc_done:
 
-.no_hdr_sep:
+    ; Scan headers for end (\r\n\r\n or \n\n) and "Transfer-Encoding: chunked"
     mov esi, HTML_BUF_ADDR
-.got_body:
-    mov [html_body_ptr], esi
-    call str_len
+.find_b:
+    cmp byte [esi], 0
+    je .no_sep
+    cmp dword [esi], 0x0A0D0A0D
+    jne .chk_ll
+    add esi, 4
+    jmp .got_b
+.chk_ll:
+    cmp word [esi], 0x0A0A
+    jne .chk_te
+    add esi, 2
+    jmp .got_b
+.chk_te:
+    mov edi, str_hdr_te_chunk
+    call net_prefix_ci
+    jnc .fb_nx
+    mov dword [http_is_chunked], 1
+.fb_nx:
+    inc esi
+    jmp .find_b
+.no_sep:
+    mov esi, HTML_BUF_ADDR
+.got_b:
+    cmp dword [http_is_chunked], 1
+    jne .copy_plain_body
+    mov edi, HTML_BODY_BUF
+    mov ecx, 260000
+    call http_decode_chunked
     mov [html_body_len], eax
+    mov dword [html_body_ptr], HTML_BODY_BUF
+    jmp .ok_ret
+
+.copy_plain_body:
+    mov eax, [html_raw_len]
+    mov edx, esi
+    sub edx, HTML_BUF_ADDR
+    sub eax, edx
+    jb .empty_b
+    cmp eax, 260000
+    jbe .cp_ok
+    mov eax, 260000
+.cp_ok:
+    mov [html_body_len], eax
+    mov edi, HTML_BODY_BUF
     mov ecx, eax
+    rep movsb
+    mov byte [edi], 0
+    mov dword [html_body_ptr], HTML_BODY_BUF
+    jmp .ok_ret
+.empty_b:
+    mov dword [html_body_len], 0
+    mov byte [HTML_BODY_BUF], 0
+    mov dword [html_body_ptr], HTML_BODY_BUF
+.ok_ret:
     popad
     mov ecx, [html_body_len]
     stc
@@ -1170,11 +1623,15 @@ net_http_get:
 .err_no_nic:
     mov esi, str_err_nonic
     jmp .err_set
-.err_arp:
-    mov esi, str_err_arp
-    jmp .err_set
 .err_conn:
     mov esi, str_err_conn
+    jmp .err_set
+.err_tls:
+    mov esi, str_err_tls_hs
+    jmp .err_set
+.err_tls_tx:
+    call tls_close
+    mov esi, str_err_tls_tx
     jmp .err_set
 .err_empty:
     mov esi, str_err_empty
@@ -1182,6 +1639,77 @@ net_http_get:
     mov edi, http_status_str
     call copy_z_adv
     mov byte [edi], 0
+    popad
+    clc
+    ret
+
+; Case-insensitive prefix match: ESI=haystack, EDI=needle -> CF=1 if match
+net_prefix_ci:
+    push eax
+    push ebx
+    push esi
+    push edi
+.l:
+    mov bl, [edi]
+    test bl, bl
+    jz .yes
+    mov al, [esi]
+    cmp al, 'A'
+    jb .a_ok
+    cmp al, 'Z'
+    ja .a_ok
+    add al, 32
+.a_ok:
+    cmp bl, 'A'
+    jb .b_ok
+    cmp bl, 'Z'
+    ja .b_ok
+    add bl, 32
+.b_ok:
+    cmp al, bl
+    jne .no
+    inc esi
+    inc edi
+    jmp .l
+.yes:
+    pop edi
+    pop esi
+    pop ebx
+    pop eax
+    stc
+    ret
+.no:
+    pop edi
+    pop esi
+    pop ebx
+    pop eax
+    clc
+    ret
+
+; ----------------------------------------------------------------------------
+; net_http_get: thin wrapper for plain HTTP GET (preserves v0.5/v0.6 callers)
+; Input:  EAX = dst_ip (BE), BX = port (HO), ESI = host_str, EDI = path_str
+; Output: CF=1 on success (ECX = body_len, html_body_ptr & http_status_str set)
+; ----------------------------------------------------------------------------
+net_http_get:
+    pushad
+    mov [http_req_ip], eax
+    mov [http_req_port], bx
+    mov byte [http_req_use_tls], 0
+    mov dword [http_req_method], str_http_m_get
+    mov [http_req_host], esi
+    mov [http_req_path], edi
+    mov dword [http_req_hdrs], 0
+    mov dword [http_req_body], 0
+    mov dword [http_req_body_len], 0
+    mov dword [http_req_timeout], 600
+    call net_http_request
+    jnc .fail
+    popad
+    mov ecx, [html_body_len]
+    stc
+    ret
+.fail:
     popad
     clc
     ret
@@ -1909,15 +2437,40 @@ html_raw_len:       dd 0
 html_body_ptr:      dd HTML_BUF_ADDR
 html_body_len:      dd 0
 http_status_str:    times 44 db 0
-http_req_buf:       times 256 db 0
+http_req_buf:       times 2048 db 0
+
+tcp_rx_pos:         dd 0
+tcp_rx_len:         dd 0
+tcp_eof:            db 0
+tcp_poll_cnt:       dd 0
+tcp_snd_ptr:        dd 0
+tcp_snd_rem:        dd 0
+
+http_req_ip:        dd 0
+http_req_port:      dw 80
+http_req_use_tls:   db 0
+http_req_method:    dd 0
+http_req_host:      dd 0
+http_req_path:      dd 0
+http_req_hdrs:      dd 0
+http_req_body:      dd 0
+http_req_body_len:  dd 0
+http_req_timeout:   dd 600
+http_status_code:   dd 0
+http_is_chunked:    dd 0
 
 str_alias_local:    db "localhost", 0
 str_alias_gw:       db "gateway", 0
-str_http_get1:      db "GET ", 0
-str_http_get2:      db " HTTP/1.0", 13, 10, "Host: ", 0
-str_http_get3:      db 13, 10, "User-Agent: HackOS/0.5", 13, 10, "Connection: close", 13, 10, 13, 10, 0
+str_http_m_get:     db "GET", 0
+str_http_m_post:    db "POST", 0
+str_http_11_host:   db " HTTP/1.1", 13, 10, "Host: ", 0
+str_http_11_ua:     db 13, 10, "User-Agent: HackOS/0.7", 13, 10, "Accept-Encoding: identity", 13, 10, "Connection: close", 13, 10, 0
+str_http_clen:      db "Content-Length: ", 0
+str_hdr_te_chunk:   db "transfer-encoding: chunked", 0
 
 str_err_nonic:      db "ERR: No active NIC/WiFi", 0
 str_err_arp:        db "ERR: ARP timeout", 0
 str_err_conn:       db "ERR: Connect failed", 0
+str_err_tls_hs:     db "ERR: TLS 1.3 handshake failed", 0
+str_err_tls_tx:     db "ERR: TLS 1.3 send failed", 0
 str_err_empty:      db "ERR: Empty response", 0

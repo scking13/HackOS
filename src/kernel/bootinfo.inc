@@ -25,7 +25,7 @@
 ;   0x00614000 - 0x00614FFF  (4 KB)   PCI device table (32 x 32-byte entries)
 ;   0x00620000 - 0x0062FFFF  (64 KB)  e1000 RX/TX rings & packet DMA buffers
 ;   0x00630000 - 0x00633FFF  (16 KB)  Terminal scrollback buffer
-;   0x00640000 - 0x0064FFFF  (64 KB)  HTML document / HTTP response buffer
+;   0x00640000 - 0x0064FFFF  (64 KB)  Streaming TCP RX buffer
 ;   0x00660000 - 0x0066FFFF  (64 KB)  iwi2915 CMD + TX0..TX3 descriptor rings
 ;   0x00680000 - 0x0069FFFF  (128 KB) iwi2915 TX data buffers (64 x 2048 B)
 ;   0x006A0000 - 0x006BFFFF  (128 KB) iwi2915 RX data buffers (32 x 4096 B)
@@ -34,6 +34,15 @@
 ;   0x00780000 - 0x00780FFF  (4 KB)   HackFS directory cache (64 x 64 B)
 ;   0x00781000 - 0x00781FFF  (4 KB)   HackFS superblock cache
 ;   0x00782000 - 0x00791FFF  (64 KB)  HackFS file read/write scratch buffer
+;   0x007E0000 - 0x007E7FFF  (32 KB)  TLS 1.3 handshake transcript buffer
+;   0x007E8000 - 0x007EDFFF  (24 KB)  TLS 1.3 raw record buffer
+;   0x007EE000 - 0x007F5FFF  (32 KB)  TLS 1.3 handshake reassembly buffer
+;   0x007F6000 - 0x007FBFFF  (24 KB)  TLS 1.3 decrypted plaintext buffer
+;   0x007FC000 - 0x007FFFFF  (16 KB)  TLS 1.3 encrypted record staging
+;   0x00800000 - 0x0083FFFF  (256 KB) Raw HTTP/HTTPS response buffer
+;   0x00840000 - 0x0087FFFF  (256 KB) Decoded HTML body / edit buffer
+;   0x00880000 - 0x0089FFFF  (128 KB) Gemini AI chat transcript & JSON buffer
+;   0x00900000 - 0x0093FFFF  (256 KB) Pristine kernel snapshot for HDD installer
 ; ============================================================================
 
 FONT_ADDR       equ 0x00005000
@@ -51,7 +60,7 @@ NET_DMA_ADDR    equ 0x00620000
 NET_TX_BUF      equ 0x0062D000
 NET_RX_BUF      equ 0x0062D800
 TERM_BUF_ADDR   equ 0x00630000
-HTML_BUF_ADDR   equ 0x00640000
+TCP_RX_BUF      equ 0x00640000
 
 IWI_CMD_RING    equ 0x00660000
 IWI_TX0_RING    equ 0x00661000
@@ -66,6 +75,17 @@ IWI_FW_STAGE    equ 0x00740000
 FS_DIR_BUF      equ 0x00780000
 FS_SUPER_BUF    equ 0x00781000
 FS_IO_BUF       equ 0x00782000
+
+TLS_TRANSCRIPT  equ 0x007E0000
+TLS_REC_BUF     equ 0x007E8000
+TLS_HS_BUF      equ 0x007EE000
+TLS_DEC_BUF     equ 0x007F6000
+TLS_ENC_BUF     equ 0x007FC000
+
+HTML_BUF_ADDR   equ 0x00800000
+HTML_BODY_BUF   equ 0x00840000
+GEMINI_BUF_ADDR equ 0x00880000
+KERNEL_CLEAN_COPY equ 0x00900000
 
 ; BootInfo field offsets (all dwords, 32-bit)
 BI_FB_ADDR      equ 0x00    ; physical linear framebuffer pointer

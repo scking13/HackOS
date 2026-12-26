@@ -1129,6 +1129,93 @@ cmd_save:
     call term_print
     ret
 
+cmd_tls:
+    push esi
+    cmp byte [tls_selftest_ok], 1
+    jne .t_fail
+    mov esi, str_tls_st_ok
+    mov al, 2
+    call term_print
+    pop esi
+    jmp .t_chk_arg
+.t_fail:
+    mov esi, str_tls_st_no
+    mov al, 4
+    call term_print
+    movzx eax, byte [tls_st_step]
+    mov edi, num_buf
+    call fmt_dec
+    mov esi, num_buf
+    mov al, 3
+    call term_print
+    pop esi
+    ret
+.t_chk_arg:
+    cmp byte [esi], 0
+    jne .t_probe
+    ret
+.t_probe:
+    mov edi, term_tmp_name
+    mov ecx, 31
+.t_cp:
+    lodsb
+    test al, al
+    jz .t_cpd
+    cmp al, '/'
+    je .t_cpd
+    cmp al, ' '
+    je .t_cpd
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .t_cp
+.t_cpd:
+    mov byte [edi], 0
+    mov esi, str_tls_probing
+    mov al, 1
+    call term_print
+    call term_live_flush
+
+    mov esi, term_tmp_name
+    call net_parse_ipv4
+    jc .t_got_ip
+    mov esi, term_tmp_name
+    call net_dns_resolve
+    jnc .t_dnsf
+.t_got_ip:
+    mov [http_req_ip], eax
+    mov word [http_req_port], 443
+    mov byte [http_req_use_tls], 1
+    mov dword [http_req_method], str_http_m_get
+    mov dword [http_req_host], term_tmp_name
+    mov dword [http_req_path], str_tls_root
+    mov dword [http_req_hdrs], 0
+    mov dword [http_req_body], 0
+    mov dword [http_req_body_len], 0
+    mov dword [http_req_timeout], 800
+    call net_http_request
+    jnc .t_hsf
+    mov esi, http_status_str
+    mov al, 2
+    call term_print
+    ret
+.t_dnsf:
+    mov esi, str_ns_fail
+    mov al, 4
+    call term_print
+    ret
+.t_hsf:
+    mov esi, str_tls_hs_err
+    mov al, 4
+    call term_print
+    mov eax, [tls_last_err]
+    mov edi, num_buf
+    call fmt_dec
+    mov esi, num_buf
+    mov al, 3
+    call term_print
+    ret
+
 ; ----------------------------------------------------------------------------
 ; draw_client_term: EAX=cx, EBX=cy, ECX=cw, EDX=ch
 ; ----------------------------------------------------------------------------
@@ -1230,6 +1317,7 @@ term_cmd_table:
     dd str_c_ping,   cmd_ping,      str_h_ping
     dd str_c_ifc,    cmd_ifconfig,  str_h_ifc
     dd str_c_wifi,   cmd_wifi,      str_h_wifi
+    dd str_c_tls,    cmd_tls,       str_h_tls
     dd str_c_dhcp,   cmd_dhcp,      str_h_dhcp
     dd str_c_ns,     cmd_nslookup,  str_h_ns
     dd str_c_arp,    cmd_arp,       str_h_arp
@@ -1258,6 +1346,13 @@ str_c_ifc:      db "ifconfig", 0
 str_h_ifc:      db "show NIC & IP", 0
 str_c_wifi:     db "wifi", 0
 str_h_wifi:     db "[set <ssid> <pass>|scan|connect]", 0
+str_c_tls:      db "tls", 0
+str_h_tls:      db "[host] TLS 1.3 test", 0
+str_tls_st_ok:  db "TLS13: X25519+SHA256+GCM PASS", 0
+str_tls_st_no:  db "TLS13: SELF-TEST FAIL", 0
+str_tls_probing: db "TLS 1.3 handshake -> port 443...", 0
+str_tls_hs_err: db "TLS handshake failed, err code:", 0
+str_tls_root:   db "/", 0
 str_ws_set:     db "set", 0
 str_ws_scan:    db "scan", 0
 str_ws_conn:    db "connect", 0

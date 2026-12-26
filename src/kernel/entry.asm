@@ -19,6 +19,7 @@ kernel_entry:
     call pci_scan
     call wifi_init
     call wpa2_selftest
+    call tls_selftest
     call e1000_init
     call net_init
     call idt_init
@@ -104,6 +105,7 @@ main_loop:
 ; Include kernel modules
 %include "src/kernel/wifi_pmk.inc"
 %include "src/kernel/wpa2.asm"
+%include "src/kernel/tls.asm"
 %include "src/kernel/rtc.asm"
 %include "src/kernel/sound.asm"
 %include "src/kernel/pci.asm"
