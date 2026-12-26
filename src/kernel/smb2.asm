@@ -615,12 +615,20 @@ smb_parse_host_port:
     pushad
     mov word [smb_port], 445
     mov esi, smb_host
+.sk_sp:
+    cmp byte [esi], ' '
+    jne .sp_ok
+    inc esi
+    jmp .sk_sp
+.sp_ok:
     mov edi, smb_host_clean
     xor ecx, ecx
 .l:
     lodsb
     test al, al
     jz .hd
+    cmp al, ' '
+    je .hd
     cmp al, ':'
     je .port
     cmp ecx, 62
@@ -1039,10 +1047,16 @@ smb_open_session_mode:
 
 .t3_user:
     mov esi, smb_user
+    cmp byte [smb_auth_mode], 3
+    je .t3_use_guest
+    cmp byte [smb_auth_mode], 4
+    je .t3_use_guest
     cmp byte [esi], 0
     jne .t3_u_ok
-    mov esi, str_smb_guest              ; Mode 1 fallback with blank user -> "Guest"
+.t3_use_guest:
+    mov esi, str_smb_guest              ; Mode 1 (blank user), 3, 4 -> "Guest"
 .t3_u_ok:
+    mov [smb_u_ptr], esi                ; Save active username for ResponseKeyNT
     mov edi, SMB_WORK_BUF + SMBW_U16_A
     xor bl, bl
     call smb_ascii_to_u16
@@ -1050,9 +1064,15 @@ smb_open_session_mode:
 
     cmp byte [smb_auth_mode], 1
     je .pack_t3                         ; Mode 1: empty LMResp & empty NTResp
+    cmp byte [smb_auth_mode], 3
+    je .pack_t3                         ; Mode 3: Guest empty LMResp & empty NTResp
 
-    ; Mode 0: NT_Hash = MD4(UTF16LE(pass))
+    ; Mode 0 / 4: NT_Hash = MD4(UTF16LE(pass)) (mode 4 forces empty password "")
     mov esi, smb_pass
+    cmp byte [smb_auth_mode], 4
+    jne .t3_pw_ok
+    mov esi, str_smb_empty
+.t3_pw_ok:
     mov edi, SMB_WORK_BUF + SMBW_U16_B
     xor bl, bl
     call smb_ascii_to_u16
@@ -1061,8 +1081,8 @@ smb_open_session_mode:
     mov edi, smb_nt_hash
     call md4_hash
 
-    ; ResponseKeyNT = HMAC_MD5(NT_Hash, UTF16LE(UPPER(user)))
-    mov esi, smb_user
+    ; ResponseKeyNT = HMAC_MD5(NT_Hash, UTF16LE(UPPER(active_user)))
+    mov esi, [smb_u_ptr]
     mov edi, SMB_WORK_BUF + SMBW_U16_B
     mov bl, 1
     call smb_ascii_to_u16
@@ -1204,6 +1224,12 @@ smb_open_session_mode:
     test eax, eax
     jnz .auth_err
 
+    ; Re-capture final SessionId from Round 2 response
+    mov eax, [SMB_RX_BUF + 0x28]
+    mov [smb_session_lo], eax
+    mov eax, [SMB_RX_BUF + 0x2C]
+    mov [smb_session_hi], eax
+
     mov byte [smb_last_stage], 0
     popad
     stc
@@ -1271,6 +1297,18 @@ smb_backfill_host_name:
 ; smb_tree_connect_name: ESI = NUL-terminated share name -> CF=1, sets smb_tree_id
 smb_tree_connect_name:
     pushad
+.skip_sl:
+    mov al, [esi]
+    cmp al, '\'
+    je .sk_inc
+    cmp al, '/'
+    je .sk_inc
+    cmp al, ' '
+    jne .sl_ok
+.sk_inc:
+    inc esi
+    jmp .skip_sl
+.sl_ok:
     push esi
     mov edi, SMB_WORK_BUF + SMBW_UNC_ASC
     mov byte [edi], '\'
@@ -1283,6 +1321,14 @@ smb_tree_connect_name:
     inc edi
     pop esi
     call copy_z_adv
+.tr_sp:
+    cmp edi, SMB_WORK_BUF + SMBW_UNC_ASC
+    jbe .tr_d
+    cmp byte [edi - 1], ' '
+    jne .tr_d
+    dec edi
+    jmp .tr_sp
+.tr_d:
     mov byte [edi], 0
 
     mov esi, SMB_WORK_BUF + SMBW_UNC_ASC
@@ -1345,7 +1391,84 @@ smb_close_session_only:
     ret
 
 ; ----------------------------------------------------------------------------
-; smb_connect_share: open session -> TREE_CONNECT \\host\share -> list root
+; smb_connect_with_tree: ESI = share name -> CF=1 when SESSION + TREE succeed
+;   Retries alternate auth modes on SESSION_SETUP failure (stage 4) OR
+;   TREE_CONNECT failure (stage 5) unless STATUS_BAD_NETWORK_NAME (0xC00000CC).
+; ----------------------------------------------------------------------------
+smb_connect_with_tree:
+    pushad
+    mov [smb_target_sh], esi
+
+    cmp byte [smb_pass], 0
+    je .ep_seq
+    ; Password provided -> single NTLMv2 attempt
+    xor al, al
+    call .try_one
+    jc .ok
+    jmp .fail
+
+.ep_seq:
+    cmp byte [smb_user], 0
+    je .blank_seq
+    ; User + empty password: [1 (user nopass), 0 (user NTLMv2 ""), 3 (Guest), 2 (Anon)]
+    mov esi, smb_seq_user_ep
+    jmp .run_seq
+
+.blank_seq:
+    ; Blank user & pass: [1 (Guest nopass), 2 (Anon), 4 (Guest NTLMv2 "")]
+    mov esi, smb_seq_blank
+
+.run_seq:
+    lodsb
+    cmp al, 0xFF
+    je .fail
+    call .try_one
+    jc .ok
+    cmp byte [smb_last_stage], 4
+    je .run_seq
+    cmp byte [smb_last_stage], 5
+    jne .fail
+    cmp dword [smb_last_nt], 0xC00000CC ; STATUS_BAD_NETWORK_NAME -> don't retry
+    je .fail
+    jmp .run_seq
+
+.ok:
+    popad
+    stc
+    ret
+.fail:
+    popad
+    clc
+    ret
+
+; Helper: AL = auth mode -> CF=1 if both SESSION_SETUP & TREE_CONNECT succeed
+.try_one:
+    push esi
+    call smb_open_session_mode
+    jnc .t1_fail
+    mov esi, [smb_target_sh]
+    call smb_tree_connect_name
+    jc .t1_ok
+    mov byte [smb_last_stage], 5
+    push dword [smb_last_nt]
+    push esi
+    mov esi, str_smb_pfx_tree
+    call smb_set_nt_err
+    pop esi
+    call smb_close_session_only
+    pop dword [smb_last_nt]
+.t1_fail:
+    pop esi
+    clc
+    ret
+.t1_ok:
+    mov byte [smb_last_stage], 0
+    pop esi
+    stc
+    ret
+
+; ----------------------------------------------------------------------------
+; smb_connect_share: open session + TREE_CONNECT \\host\share -> list root
 ; ----------------------------------------------------------------------------
 smb_connect_share:
     pushad
@@ -1359,12 +1482,9 @@ smb_connect_share:
     je .bad_cfg
 
     mov dword [smb_status_ptr], str_smb_st_conn
-    call smb_open_session
-    jnc .fail
-
     mov esi, smb_share
-    call smb_tree_connect_name
-    jnc .tree_err
+    call smb_connect_with_tree
+    jnc .fail
 
     mov byte [smb_connected], 1
     mov byte [smb_cwd], 0
@@ -1378,9 +1498,6 @@ smb_connect_share:
     ret
 
 .bad_cfg:  mov dword [smb_status_ptr], str_smb_st_cfg
-           jmp .fail
-.tree_err: mov dword [smb_status_ptr], str_smb_st_tree
-           call smb_close_session_only
 .fail:     mov byte [smb_connected], 0
            popad
            clc
@@ -2032,12 +2149,9 @@ smb_enum_shares:
     mov dword [smb_share_scroll], 0
     mov dword [smb_status_ptr], str_smb_st_enum
 
-    call smb_open_session
-    jnc .fail
-
     mov esi, str_smb_ipc
-    call smb_tree_connect_name
-    jnc .tree_err
+    call smb_connect_with_tree
+    jnc .fail
 
     ; --- SMB2 CREATE named pipe "srvsvc" ---
     mov esi, str_smb_srvsvc
@@ -2329,7 +2443,8 @@ smb_enum_shares:
 .tree_err: mov dword [smb_status_ptr], str_smb_st_ipc
            call smb_close_session_only
            jmp .fail
-.pipe_err: mov dword [smb_status_ptr], str_smb_st_pipe
+.pipe_err: mov esi, str_smb_pfx_pipe
+           call smb_set_nt_err
            call smb_close_session_only
            jmp .fail
 .rpc_err:  call smb_close_fid
@@ -2820,11 +2935,18 @@ str_smb_st_shok:    db "SMB2: Shares ready! Click one.", 0
 str_smb_ipc:        db "IPC$", 0
 str_smb_srvsvc:     db "srvsvc", 0
 str_smb_guest:      db "Guest", 0
+str_smb_empty:      db 0
 str_smb_pfx_auth:   db "SMB2: Auth err ", 0
 str_smb_pfx_neg:    db "SMB2: Neg err ", 0
+str_smb_pfx_tree:   db "SMB2: Tree err ", 0
+str_smb_pfx_pipe:   db "SMB2: Pipe err ", 0
+smb_seq_blank:      db 1, 2, 4, 0xFF
+smb_seq_user_ep:    db 1, 0, 3, 2, 0xFF
 
 smb_auth_mode:      db 0
 smb_last_stage:     db 0
+smb_u_ptr:          dd 0
+smb_target_sh:      dd 0
 smb_lm_len:         dd 0
 smb_t3_flags:       dd 0
 smb_srv_ts:         dd 0x12345678, 0x01DB5000
