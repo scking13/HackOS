@@ -3545,7 +3545,6 @@ note_tmp_bact:        db 0
 note_tmp_num:         times 16 db 0
 note_tmp_dt:          times 28 db 0
 note_tmp_name:        times 36 db 0
-note_tmp_line:        times 128 db 0
 
 note_filename:        times 36 db 0
 note_win_title:       times 52 db 0

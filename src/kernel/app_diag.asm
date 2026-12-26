@@ -261,10 +261,13 @@ diag_handle_click:
     jmp .done
 
 .clk_pci:
-    ; Prev/Next buttons at y in [318..344)
-    cmp ebx, 318
+    ; Prev/Next buttons docked to bottom: y in [cli_h - 46 .. cli_h - 20)
+    mov ecx, [cli_h]
+    sub ecx, 46
+    cmp ebx, ecx
     jl .done
-    cmp ebx, 344
+    add ecx, 26
+    cmp ebx, ecx
     jge .done
     cmp eax, 14
     jl .done
@@ -365,58 +368,31 @@ draw_client_diag:
     jmp draw_diag_pci
 
 draw_diag_tab:
-    pushad
-    mov ebx, [cli_y]
-    add ebx, 3
-    mov edx, 23
-    push esi
+    push eax
+    push edi
+    push ebp
+    sub eax, [cli_x]
     movzx ebp, byte [diag_tab]
     cmp ebp, edi
-    jne .inactive
-    mov esi, [thm_panel_bg]
-    call gfx_fill_rect
-    mov esi, [thm_accent]
-    call gfx_rect_outline
-    push edx
-    mov edx, 2
-    mov esi, [thm_accent]
-    call gfx_fill_rect
-    pop edx
-    mov edi, [thm_accent]
-    jmp .txt
-.inactive:
-    mov esi, [thm_btn_bg]
-    call gfx_fill_rect
-    push edi
-    xor edi, edi
-    call gfx_bevel_rect
+    mov edi, 0
+    jne .dt_go
+    mov edi, 1
+.dt_go:
+    call ui_draw_tab
+    pop ebp
     pop edi
-    mov edi, [thm_btn_fg]
-.txt:
-    pop esi
-    add eax, 10
-    add ebx, 4
-    call gfx_draw_string
-    popad
+    pop eax
     ret
 
 ; Helper: draw small labeled button at (cli_x + EAX, cli_y + EBX, ECX x 24, ESI=label)
 diag_draw_btn:
-    pushad
-    add eax, [cli_x]
-    add ebx, [cli_y]
+    push edx
+    push edi
     mov edx, 24
-    push esi
-    mov esi, [thm_btn_bg]
-    call gfx_fill_rect
     xor edi, edi
-    call gfx_bevel_rect
-    pop esi
-    add eax, 8
-    add ebx, 4
-    mov edi, [thm_btn_fg]
-    call gfx_draw_string
-    popad
+    call ui_draw_btn
+    pop edi
+    pop edx
     ret
 
 ; ----------------------------------------------------------------------------
@@ -1634,14 +1610,14 @@ draw_diag_pci:
     jmp .row
 
 .rows_done:
+    mov ebx, [cli_h]
+    sub ebx, 46
     mov eax, 14
-    mov ebx, 318
     mov ecx, 70
     mov esi, str_btn_prev
     call diag_draw_btn
 
     mov eax, 94
-    mov ebx, 318
     mov ecx, 70
     mov esi, str_btn_next
     call diag_draw_btn

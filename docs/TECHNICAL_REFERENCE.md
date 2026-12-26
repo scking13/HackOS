@@ -184,10 +184,14 @@ ch:06 au:09 as:0C eap:4 gtk:1 dh:3 ok:04 er:00
 
 ## 9. Known Architectural Limits & Expansion Notes
 
-- **Kernel Size Limit (`98,304` B / 96 KB):** Currently `67,893` B (`30,411` B free). To grow beyond 96 KB later, extend Stage 2's overflow load count (`s2_dap_count` / loop count in `stage2.asm`) and update `build.ps1` offsets so `ipw2200-bss.fw` shifts past the new kernel end LBA (keep `mbr.asm` untouched!).
-- **No TLS / HTTPS:** Plain `HTTP/1.0` only (`app_web.asm`).
-- **No Disk Persistence:** All state (calendar events, notes, Wi-Fi profile, Wacom calibration) lives in RAM and resets on reboot.
+- **Current Binary Sizes (v0.14.0):** `mbr.bin = 512 / 512` B (untouched), `stage2.bin = 1,331 / 8,192` B, `kernel.bin = 304,159 / 311,296` B (`7,137` B free on disk). Kernel `.bss` zero arrays live in high RAM (`[absolute KERNEL_BSS_HIGH]` at `0x01320000+`).
+- **v0.14.0 UI & File Manager Architecture:**
+  - Standardized UI primitives in `src/kernel/gui.asm`: `gui_set_cli_from_win`, `ui_draw_btn`, `ui_draw_tab`, `ui_draw_status_bar`, `ui_draw_panel`. Bottom-right Win95 resize grip renders **after** client dispatch.
+  - `win_min_dims` enforces `WIN_PERFMON` minimum height `420` so the CPU waveform graph (`max(56, cli_h - 292)`) and docked Memory Allocation Map never overlap.
+  - SMB2 nested navigation (`src/kernel/smb2.asm`): `smb_cwd` expanded to `256` B (`SMBW_PATH_REL = 512` B); fixed `smb_cd` to measure `smb_cwd` length rather than subdir length; added `smb_cd_and_list` with automatic rollback on failed descend.
+  - Unified file routing (`files_classify_ext` in `src/kernel/app_files.asm`): `0`=Text→Notepad, `1`=Audio→Media Player 95, `2`=HTML→Cyber Browser, `3`=BMP→Paintbrush (`paint_load_bmp_mem`), `4`=WebImg→Cyber Browser (`about:localimg`), `5`=Video/notice, `6`=Bin/notice.
+  - SMB2 protocol stack supports MS-SMB2 3.1.4.1 HMAC-SHA256 packet signing (`v0.13.9`), `FileIdBothDirectoryInformation` `FileName` offset `104` + UTF-16LE sanitization + dir sort (`v0.13.10`), LAN discovery + DCE/RPC `NetrShareEnum` (`v0.13.6`), and NTLMv2 auth with Guest/Anonymous fallback (`v0.13.7`–`v0.13.8`).
 - **No Paging / Single Address Space:** Flat ring-0 32-bit protected mode; no process isolation or virtual memory.
-- **No Re-fragmentation / Chunked Transfer Encoding:** `net_http_get` caps responses at `60,000` B in `HTML_BUF_ADDR` and uses `HTTP/1.0` with `Connection: close`.
-- **Single-threaded Polling Net:** Blocking loops in `net_ping_once` / `net_http_get` / `net_dhcp_acquire` use `hlt` with PIT tick deadlines (`10 ms` granularity).
+- **No Video Decoding Yet:** MP4/MKV/AVI video files show a safe status-bar notice instead of loading multi-GB files into RAM.
+- **Single-threaded Polling Net:** Blocking loops use `hlt` with PIT tick deadlines (`10 ms` granularity).
 - **QEMU TCG Boot Time:** Boot-time 4096-iter `PBKDF2-HMAC-SHA1` self-test takes ~8–12 s in unaccelerated QEMU TCG (fast on real Pentium M silicon).

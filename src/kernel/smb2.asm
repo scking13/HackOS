@@ -31,8 +31,8 @@ SMBW_U16_B          equ 0x1C00          ; 1 KB UTF-16LE temp B
 SMBW_BLOB           equ 0x2000          ; 2 KB NTLMv2 temp blob
 SMBW_TINFO          equ 0x2800          ; 2 KB Server TargetInfo copy
 SMBW_NTLMSSP        equ 0x3000          ; 4 KB NTLMSSP Type 1/3 staging
-SMBW_PATH_REL       equ 0x4000          ; 256 B ASCII relative path
-SMBW_UNC_ASC        equ 0x4100          ; 256 B ASCII \\host\share
+SMBW_PATH_REL       equ 0x4000          ; 512 B ASCII relative path
+SMBW_UNC_ASC        equ 0x4200          ; 256 B ASCII \\host\share
 SMBW_CANDS          equ 0x5000          ; 64 x 12 B ARP/NBNS scan candidates
 SMBW_NBNS_TX        equ 0x5400          ; 64 B NBNS query packet
 SMBW_RPC_TX         equ 0x5500          ; 512 B DCE/RPC request staging
@@ -3098,7 +3098,7 @@ smb_cd_up:
     popad
     ret
 
-; smb_cd: ESI = subdir name (".." goes up)
+; smb_cd: ESI = subdir name (".." goes up) — safe bounds up to 255 B
 smb_cd:
     pushad
     cmp byte [esi], '.'
@@ -3111,11 +3111,21 @@ smb_cd:
     popad
     ret
 .down:
+    cmp byte [esi], 0
+    je .done
     cmp byte [smb_cwd], 0
     je .root
-    mov edi, smb_cwd
+    ; Measure cwd_len (EBX) and sub_len (EAX)
+    push esi
+    mov esi, smb_cwd
     call str_len
-    add edi, eax
+    mov ebx, eax                        ; cwd_len
+    pop esi
+    call str_len                        ; sub_len
+    lea ecx, [ebx + eax + 2]
+    cmp ecx, 255
+    jae .done
+    lea edi, [smb_cwd + ebx]
     mov byte [edi], '\'
     inc edi
     call copy_z_adv
@@ -3123,10 +3133,48 @@ smb_cd:
     popad
     ret
 .root:
+    call str_len
+    cmp eax, 255
+    jae .done
     mov edi, smb_cwd
     call copy_z_adv
     mov byte [edi], 0
+.done:
     popad
+    ret
+
+; smb_cd_and_list: ESI = subdir name -> CF=1 on success, rolls back on failure
+smb_cd_and_list:
+    pushad
+    cmp byte [esi], '.'
+    jne .descend
+    cmp byte [esi + 1], '.'
+    jne .descend
+    cmp byte [esi + 2], 0
+    jne .descend
+    call smb_cd_up
+    call smb_list_dir
+    jnc .err_up
+    mov dword [smb_status_ptr], str_smb_st_ok
+    popad
+    stc
+    ret
+.descend:
+    call smb_cd
+    call smb_list_dir
+    jc .ok
+    ; Roll back failed descend and restore previous listing
+    call smb_cd_up
+    call smb_list_dir
+.err_up:
+    mov dword [smb_status_ptr], str_smb_st_direrr
+    popad
+    clc
+    ret
+.ok:
+    mov dword [smb_status_ptr], str_smb_st_ok
+    popad
+    stc
     ret
 
 ; ----------------------------------------------------------------------------
@@ -3196,13 +3244,6 @@ smb_cur_fid:        times 16 db 0
 smb_cur_eof_lo:     dd 0
 smb_cur_eof_hi:     dd 0
 
-smb_host:           times 64 db 0
-smb_host_clean:     times 64 db 0
-smb_share:          times 48 db 0
-smb_user:           times 48 db 0
-smb_pass:           times 48 db 0
-smb_cwd:            times 128 db 0
-
 mh_out:             dd 0
 mh_plen:            dd 0
 mh_a:               dd 0
@@ -3219,9 +3260,7 @@ hm5_msg:            dd 0
 hm5_mlen:           dd 0
 hm5_key:            dd 0
 hm5_klen:           dd 0
-hm5_k0:             times 64 db 0
 hm5_inner:          times 16 db 0
-hm5_opad:           times 80 db 0
 
 str_smb_st_idle:    db "SMB2: Disconnected", 0
 str_smb_st_conn:    db "SMB2: Connecting...", 0
@@ -3242,6 +3281,15 @@ str_smb_st_ipc:     db "SMB2: IPC$ connect failed", 0
 str_smb_st_pipe:    db "SMB2: srvsvc pipe failed", 0
 str_smb_st_rpc:     db "SMB2: SRVSVC RPC failed", 0
 str_smb_st_shok:    db "SMB2: Shares ready! Click one.", 0
+str_smb_st_direrr:  db "SMB2: Cannot open directory.", 0
+str_smb_st_ld:      db "SMB2: Reading file...", 0
+str_smb_st_aud:     db "SMB2: Playing in Media Player 95!", 0
+str_smb_st_web:     db "SMB2: Opened in Cyber Browser!", 0
+str_smb_st_bmp:     db "SMB2: Opened BMP in Paintbrush!", 0
+str_smb_st_txt:     db "SMB2: Opened in Notepad!", 0
+str_smb_st_vid:     db "Video format not yet supported (v0.15).", 0
+str_smb_st_bin:     db "Binary file (use ->FS to save).", 0
+str_smb_st_rerr:    db "SMB2: Failed to read file.", 0
 str_smb_ipc:        db "IPC$", 0
 str_smb_srvsvc:     db "srvsvc", 0
 str_smb_guest:      db "Guest", 0
@@ -3259,7 +3307,6 @@ smb_srv_sec_mode:   dw 0
 smb_sess_flags:     dw 0
 smb_cur_mode:       db 0
 smb_diag_pos:       dd 0
-smb_diag_line:      times 64 db 0
 smb_sess_key:       times 16 db 0
 smb_sig_tmp:        times 32 db 0
 smb_h2_out:         dd 0
@@ -3267,9 +3314,7 @@ smb_h2_msg:         dd 0
 smb_h2_mlen:        dd 0
 smb_h2_key:         dd 0
 smb_h2_klen:        dd 0
-smb_h2_k0:          times 64 db 0
 smb_h2_in:          times 32 db 0
-smb_h2_opad:        times 96 db 0
 
 smb_auth_mode:      db 0
 smb_last_stage:     db 0
@@ -3278,7 +3323,6 @@ smb_target_sh:      dd 0
 smb_lm_len:         dd 0
 smb_t3_flags:       dd 0
 smb_srv_ts:         dd 0x12345678, 0x01DB5000
-smb_err_buf:        times 32 db 0
 
 ; 72-byte DCE/RPC Bind PDU for SRVSVC 4b324fc8-1670-01d3-1278-5a47bf6ee188 v3.0
 rpc_bind_srvsvc:
@@ -3322,4 +3366,3 @@ smb_enum_i:         dd 0
 smb_enum_arr:       dd 0
 smb_enum_str:       dd 0
 smb_enum_end:       dd 0
-smb_srv_name:       times 32 db 0

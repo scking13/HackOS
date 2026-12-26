@@ -283,6 +283,7 @@ gui_handle_key:
     add esi, win_table
     cmp byte [esi + WF_STATE], 1
     jne .chk_desk_enter
+    call gui_set_cli_from_win
 
     cmp dl, WIN_CALENDAR
     je .to_cal
@@ -680,6 +681,7 @@ gui_handle_mouse:
     jmp .done
 
 .chk_client:
+    call gui_set_cli_from_win
     sub eax, [esi + WF_X]
     sub eax, WIN_FRAME
     sub ebx, [esi + WF_Y]
@@ -1511,17 +1513,24 @@ draw_window:
     pop ebx
     pop eax
 
-    ; Bottom-right Win95 diagonal 3-line resize grip (if not maximized)
+.dw_client:
+    ; Client area bounds (EXACTLY WIN_CLIENT_DY = 47 below WF_Y!)
+    add eax, WIN_FRAME
+    add ebx, WIN_CLIENT_DY
+    sub ecx, WIN_FRAME * 2
+    sub edx, WIN_CLIENT_DY + WIN_FRAME
+
+    call .dw_dispatch
+
+    ; Draw Win95 bottom-right resize grip ON TOP of client area (if not maximized)
     mov esi, [cur_win_ptr]
     cmp byte [esi + WF_MAXED], 1
-    je .dw_client
-    push eax
-    push ebx
-    push ecx
-    push edx
-    add eax, ecx
+    je .dw_done
+    mov eax, [esi + WF_X]
+    add eax, [esi + WF_W]
     sub eax, 13
-    add ebx, edx
+    mov ebx, [esi + WF_Y]
+    add ebx, [esi + WF_H]
     sub ebx, 4
     mov ecx, eax
     add ecx, 10
@@ -1535,18 +1544,12 @@ draw_window:
     add eax, 4
     add edx, 4
     call gfx_draw_line
-    pop edx
-    pop ecx
-    pop ebx
-    pop eax
+.dw_done:
+    popad
+    ret
 
-.dw_client:
-    ; Client area bounds (EXACTLY WIN_CLIENT_DY = 47 below WF_Y!)
-    add eax, WIN_FRAME
-    add ebx, WIN_CLIENT_DY
-    sub ecx, WIN_FRAME * 2
-    sub edx, WIN_CLIENT_DY + WIN_FRAME
-
+.dw_dispatch:
+    pushad
     mov edi, [cur_win_id]
     cmp edi, WIN_PROGMGR
     je draw_client_progmgr
@@ -1572,6 +1575,216 @@ draw_window:
     je draw_client_perf
     cmp edi, WIN_MEDIA
     je draw_client_media
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; gui_set_cli_from_win: ESI = win_table entry -> updates cli_x/cli_y/cli_w/cli_h
+; ----------------------------------------------------------------------------
+gui_set_cli_from_win:
+    push eax
+    mov eax, [esi + WF_X]
+    add eax, WIN_FRAME
+    mov [cli_x], eax
+    mov eax, [esi + WF_Y]
+    add eax, WIN_CLIENT_DY
+    mov [cli_y], eax
+    mov eax, [esi + WF_W]
+    sub eax, WIN_FRAME * 2
+    mov [cli_w], eax
+    mov eax, [esi + WF_H]
+    sub eax, WIN_CLIENT_DY + WIN_FRAME
+    mov [cli_h], eax
+    pop eax
+    ret
+
+; ----------------------------------------------------------------------------
+; Standardized Responsive UI Kit Primitives (v0.14.0)
+; ----------------------------------------------------------------------------
+; ui_draw_btn: EAX=cx, EBX=cy, ECX=w, EDX=h (0->24), ESI=label, EDI=flags
+;   flags: bit0 = active/accent, bit1 = danger
+ui_draw_btn:
+    pushad
+    test edx, edx
+    jnz .h_ok
+    mov edx, 24
+.h_ok:
+    add eax, [cli_x]
+    add ebx, [cli_y]
+    push edi
+    push esi
+    mov esi, [thm_btn_bg]
+    call gfx_fill_rect
+    test edi, 1
+    jz .bev_std
+    mov esi, [thm_accent]
+    call gfx_rect_outline
+    jmp .txt
+.bev_std:
+    test edi, 2
+    jz .bev_norm
+    mov esi, 0x00FF5050
+    call gfx_rect_outline
+    jmp .txt
+.bev_norm:
+    xor edi, edi
+    call gfx_bevel_95
+.txt:
+    pop esi
+    pop edi
+    push eax
+    push ebx
+    push edx
+    call str_len                        ; EAX = label chars
+    shl eax, 3                          ; pixel width
+    mov ebp, ecx
+    sub ebp, eax
+    cmp ebp, 8
+    jge .cx_ok
+    mov ebp, 8
+.cx_ok:
+    shr ebp, 1
+    pop edx
+    pop ebx
+    pop eax
+    add eax, ebp
+    push edx
+    sub edx, 16
+    cmp edx, 0
+    jge .cy_ok
+    xor edx, edx
+.cy_ok:
+    shr edx, 1
+    add ebx, edx
+    pop edx
+    test edi, 1
+    jz .fg_chk_d
+    mov edi, [thm_accent]
+    jmp .fg_go
+.fg_chk_d:
+    test edi, 2
+    jz .fg_norm
+    mov edi, 0x00FF7070
+    jmp .fg_go
+.fg_norm:
+    mov edi, [thm_btn_fg]
+.fg_go:
+    call gfx_draw_string
+    popad
+    ret
+
+; ui_draw_tab: EAX=cx, ECX=w, ESI=label, EDI=is_active (0|1)
+ui_draw_tab:
+    pushad
+    add eax, [cli_x]
+    mov ebx, [cli_y]
+    add ebx, 3
+    mov edx, 23
+    push esi
+    test edi, edi
+    jz .inactive
+    mov esi, [thm_panel_bg]
+    call gfx_fill_rect
+    mov esi, [thm_accent]
+    call gfx_rect_outline
+    push edx
+    mov edx, 2
+    call gfx_fill_rect
+    pop edx
+    mov edi, [thm_accent]
+    jmp .txt
+.inactive:
+    mov esi, [thm_btn_bg]
+    call gfx_fill_rect
+    xor edi, edi
+    call gfx_bevel_95
+    mov edi, [thm_btn_fg]
+.txt:
+    pop esi
+    push eax
+    call str_len
+    shl eax, 3
+    mov ebp, ecx
+    sub ebp, eax
+    cmp ebp, 8
+    jge .tx_ok
+    mov ebp, 8
+.tx_ok:
+    shr ebp, 1
+    pop eax
+    add eax, ebp
+    add ebx, 4
+    call gfx_draw_string
+    popad
+    ret
+
+; ui_draw_status_bar: ESI=left_text, EDI=right_text (or 0)
+ui_draw_status_bar:
+    pushad
+    push edi
+    push esi
+    mov eax, [cli_x]
+    mov ebx, [cli_y]
+    add ebx, [cli_h]
+    sub ebx, 22
+    mov ecx, [cli_w]
+    mov edx, 22
+    mov esi, [thm_frame]
+    call gfx_fill_rect
+    mov edi, 2
+    call gfx_bevel_95
+    pop esi
+    pop edi
+    push edi
+    ; Compute max chars for left text: (cli_w - 30) / 8 (less if right_text set)
+    mov ecx, [cli_w]
+    sub ecx, 30
+    test edi, edi
+    jz .max_ok
+    push esi
+    mov esi, edi
+    push eax
+    call str_len
+    shl eax, 3
+    add eax, 16
+    sub ecx, eax
+    pop eax
+    pop esi
+.max_ok:
+    cmp ecx, 16
+    jge .mc_d
+    mov ecx, 16
+.mc_d:
+    shr ecx, 3
+    add eax, 8
+    add ebx, 3
+    mov edi, [thm_btn_fg]
+    call gfx_draw_string_trunc
+    pop esi                             ; right_text
+    test esi, esi
+    jz .done
+    call str_len
+    shl eax, 3
+    mov edx, [cli_x]
+    add edx, [cli_w]
+    sub edx, 20                         ; clear resize grip
+    sub edx, eax
+    mov eax, edx
+    mov edi, [thm_accent]
+    call gfx_draw_string
+.done:
+    popad
+    ret
+
+; ui_draw_panel: EAX=cx, EBX=cy, ECX=w, EDX=h
+ui_draw_panel:
+    pushad
+    add eax, [cli_x]
+    add ebx, [cli_y]
+    mov esi, 0x0007121A
+    call gfx_fill_rect
+    mov esi, [thm_grid_line]
+    call gfx_rect_outline
     popad
     ret
 
@@ -1623,6 +1836,7 @@ gui_handle_wheel:
     jne .done
 
 .dispatch:
+    call gui_set_cli_from_win
     mov eax, ebp                        ; EAX = signed wheel delta
     cmp dl, WIN_WEB
     je .w_web
@@ -1675,24 +1889,7 @@ gui_handle_wheel:
     jmp .done
 
 .w_files:
-    cmp byte [files_mode], 1
-    jne .wf_loc
-    add eax, [smb_dir_scroll]
-    cmp eax, 0
-    jge .ws_ok
-    xor eax, eax
-.ws_ok:
-    mov [smb_dir_scroll], eax
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.wf_loc:
-    add eax, [files_scroll]
-    cmp eax, 0
-    jge .wf_ok
-    xor eax, eax
-.wf_ok:
-    mov [files_scroll], eax
-    mov byte [gui_full_dirty], 1
+    call files_handle_wheel
     jmp .done
 
 .w_gem:
@@ -2145,7 +2342,7 @@ win_min_dims:
     dd 510, 390     ; WIN_FILES
     dd 580, 300     ; WIN_GEMINI
     dd 804, 668     ; WIN_GREENHOUSE
-    dd 520, 380     ; WIN_PERFMON
+    dd 520, 420     ; WIN_PERFMON
     dd 540, 380     ; WIN_MEDIA
 
 win_saved_rects:

@@ -1,8 +1,8 @@
-# Booting & Installing HackOS 95 (v0.13.6 — Intelligent SMB2 LAN Discovery & Share Enumeration + AC'97 Audio) on an IBM ThinkPad X41 Tablet
+# Booting & Installing HackOS 95 (v0.14.0 — Responsive UI Kit + File Manager Nested SMB2 & App Routing) on an IBM ThinkPad X41 Tablet
 
 HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% standalone on the **IBM ThinkPad X41 Tablet**:
 - Dual-theme **Cyber 3.11 / Classic 3.11** desktop (9 apps + featured Gemini AI bar in Program Manager)
-- **256 KB Kernel** headroom (proven X41 `src/boot/mbr.asm` untouched!)
+- **304 KB Kernel** headroom (proven X41 `src/boot/mbr.asm` untouched!)
 - **Pure-Assembly TLS 1.3** (`X25519` + `SHA-256` + `HKDF-SHA256` + `AES-128-GCM`, RFC 8446 — NO proxy needed!)
 - **Rich Cyber Browser** (`620×450`, native `https://` + `http://` + `file://`, 4-hop redirects, clickable `<a href>` links, tables, blockquotes, inline search forms, extended entities, scrollbar, Back/Forward history, persistent HackFS `bookmarks.txt`)
 - **Cyberpunk Gemini AI Neural Link** (`POST https://generativelanguage.googleapis.com/v1/interactions`, default `gemini-helium`, switcher for `gemini-4-neon`, `gemini-4-carbon`, `gemini-3.5-flash-lite`, multi-turn `previous_interaction_id`, HackFS `gemini.key` & `gemini.log`)
@@ -14,7 +14,22 @@ HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% stan
 
 ---
 
-## 1. What's New in v0.13.6 (Intelligent SMB2 LAN Discovery & Share Enumeration)
+## 1. What's New in v0.14.0 (Standardized Responsive UI Kit + File Manager Nested SMB2 & App Routing)
+
+- **Standardized Responsive UI Kit (`src/kernel/gui.asm`):** Added `gui_set_cli_from_win` (live client bounds synced on key/mouse/wheel events), 4 shared Win95/Cyber primitives (`ui_draw_btn`, `ui_draw_tab`, `ui_draw_status_bar`, `ui_draw_panel`), and moved the bottom-right diagonal resize grip **on top** of client rendering.
+- **Responsive Window Resizing (`app_files.asm`, `app_perf.asm`, `app_media.asm`, `app_diag.asm`):** File Manager (50/50 split SMB inputs, right-aligned pills/scroll/columns, dynamic row count, wheel scrolling across all 3 SMB views + Local), Performance Monitor (dynamic CPU waveform height, proportional magenta threshold, docked Memory Map, unified status bar across all 3 tabs, min height raised to `420`), Media Player 95 (dynamic spectrum bars & rows), and System Diagnostics (docked PCI controls).
+- **Fixed Nested SMB2 Directory Navigation (`src/kernel/smb2.asm`):** Fixed `smb_cd` (which was measuring subdir length instead of `smb_cwd`), expanded `smb_cwd` to `256` B (`SMBW_PATH_REL` to `512` B), and added `smb_cd_and_list` with automatic rollback on failed descend. Works cleanly all the way down and back up (`..`) in both File Manager GUI and Terminal `smb cd`.
+- **Full File-Type App Routing (`src/kernel/app_files.asm`, `src/kernel/app_paint.asm`):** `files_classify_ext` routes both Local and SMB2 files automatically:
+  - Text/code/configs → **Notepad** (`64 KB`)
+  - Audio (`.mp3`/`.wav`/`.qoa`/`.mod`/`.adp`) → **Media Player 95** (over AC'97)
+  - HTML (`.htm`/`.html`) → **Cyber Browser**
+  - BMP (`.bmp`) → **Paintbrush** (via `paint_load_bmp_mem`)
+  - Web images (`.gif`/`.png`/`.jpg`/`.jpeg`) → **Cyber Browser** image viewer (`about:localimg`)
+  - Video/binary → safe status-bar notice without hanging on multi-GB reads
+- **High-RAM `.bss` Reclaim (`src/kernel/entry.asm`):** Relocated ~3.5 KB of zero-initialized arrays into high-RAM `[absolute KERNEL_BSS_HIGH]`.
+- `kernel.bin` = **`304,159 / 311,296` B** (`7,137` B free on disk; `mbr.asm` untouched!).
+
+## 2. Previous Milestone: v0.13.6 – v0.13.10 (SMB2 Discovery, Auth, HMAC-SHA256 Signing & Dir Fix)
 
 - **Fast LAN SMB Server Scanner (`smb_scan_lan` in `src/kernel/smb2.asm`):** Broadcasts a NetBIOS-NS (`UDP 137`) wildcard query and runs a paced `/24` ARP sweep (~1.6 s) followed by fast non-blocking TCP `SYN` probes on port `445` (or custom port) with unicast NBNS Node Status name lookup and NTLMSSP `MsvAvNbComputerName` extraction.
 - **Automatic Share Enumeration (`smb_enum_shares` in `src/kernel/smb2.asm`):** Connects to `\\<host>\IPC$`, opens named pipe **`srvsvc`**, performs a DCE/RPC **`Bind`** (SRVSVC UUID `4b324fc8-1670-01d3-1278-5a47bf6ee188` v3.0) + **`NetrShareEnum` (Opnum 15, Level 1)** over `SMB2 IOCTL` (`FSCTL_PIPE_TRANSCEIVE = 0x0011C017`), parses NDR `SHARE_INFO_1` entries into high-RAM `SMB_SHARE_TABLE`, and floats browsable `[DISK]` shares ahead of `[IPC]`/`[PRN]`/`[HID]`.

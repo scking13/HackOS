@@ -371,6 +371,22 @@ media_handle_key:
     popad
     ret
 
+media_get_vis_rows:
+    push edx
+    mov eax, [cli_h]
+    sub eax, 246
+    cmp eax, 60
+    jge .ok
+    mov eax, 60
+.ok:
+    xor edx, edx
+    push ecx
+    mov ecx, 20
+    div ecx
+    pop ecx
+    pop edx
+    ret
+
 media_handle_click:
     pushad
     mov byte [media_url_focus], 0
@@ -509,10 +525,12 @@ media_handle_click:
     jmp .done
 
 .chk_fs_rows:
-    ; HackFS playlist rows: y in [220..340) (6 rows x 20px)
+    ; Dynamic HackFS playlist rows: y in [220 .. cli_h - 26)
     cmp ebx, 220
     jl .done
-    cmp ebx, 340
+    mov ecx, [cli_h]
+    sub ecx, 26
+    cmp ebx, ecx
     jge .done
     sub ebx, 220
     mov eax, ebx
@@ -612,7 +630,20 @@ draw_client_media:
     mov ebx, [md_vy]
     add ebx, 71
     sub ebx, [md_bh]
-    mov ecx, 24
+    ; Dynamic bar width: max(12, ((md_vw - 16) / 16) - 4)
+    push eax
+    push edx
+    mov eax, [md_vw]
+    sub eax, 16
+    shr eax, 4
+    sub eax, 4
+    cmp eax, 12
+    jge .vb_w_ok
+    mov eax, 12
+.vb_w_ok:
+    mov ecx, eax
+    pop edx
+    pop eax
     mov edx, [md_bh]
     mov esi, 0x0000A8C8
     cmp edx, 48
@@ -850,10 +881,12 @@ draw_client_media:
     mov esi, str_md_b_smb
     call gem_draw_sbtn
 
-    ; 6 visible HackFS rows (y=220..340)
+    ; Dynamic HackFS rows (y=220 .. cli_h - 26)
+    call media_get_vis_rows
+    mov [md_vis_rows], eax
     xor ecx, ecx
 .fl:
-    cmp ecx, MEDIA_VIS_ROWS
+    cmp ecx, [md_vis_rows]
     jae .st_bar
     mov edx, ecx
     add edx, [media_scroll]
@@ -917,22 +950,17 @@ draw_client_media:
 
     ; --- Bottom Status Bar & 5-Codec Self-Test Badge ---
 .st_bar:
-    mov eax, [cli_x]
-    add eax, 10
-    mov ebx, [cli_y]
-    add ebx, [cli_h]
-    sub ebx, 22
     mov esi, [media_status_ptr]
-    mov edi, [thm_accent]
-    call gfx_draw_string
+    xor edi, edi
+    call ui_draw_status_bar
 
-    ; Right-side self-test badge
+    ; Right-side self-test badge (cleared from resize grip)
     mov eax, [cli_x]
     add eax, [cli_w]
-    sub eax, 210
+    sub eax, 214
     mov ebx, [cli_y]
     add ebx, [cli_h]
-    sub ebx, 22
+    sub ebx, 19
     mov esi, str_md_st_hdr
     mov edi, 0x0080A0B8
     call gfx_draw_string
@@ -969,22 +997,16 @@ draw_client_media:
     ret
 
 media_draw_btn:
-    pushad
-    add eax, [cli_x]
-    add ebx, [cli_y]
+    push edx
+    push edi
     mov edx, 24
-    push esi
-    mov esi, [thm_btn_bg]
-    call gfx_fill_rect
     xor edi, edi
-    call gfx_bevel_rect
-    pop esi
-    add eax, 6
-    add ebx, 4
-    mov edi, [thm_btn_fg]
-    call gfx_draw_string
-    popad
+    call ui_draw_btn
+    pop edi
+    pop edx
     ret
+
+md_vis_rows:        dd 6
 
 ; ----------------------------------------------------------------------------
 ; State & Strings
@@ -993,7 +1015,6 @@ media_state:        db MEDIA_STOPPED
 media_vis_mode:     db 0
 media_url_focus:    db 0
 media_url_len:      dd 0
-media_url_buf:      times 124 db 0
 media_sel_idx:      dd 0
 media_scroll:       dd 0
 media_track_ptr:    dd str_md_none
@@ -1005,8 +1026,6 @@ md_vw:              dd 0
 md_vh:              dd 0
 md_bh:              dd 0
 md_ry:              dd 0
-md_host_buf:        times 64 db 0
-md_path_buf:        times 128 db 0
 
 media_codec_names:
     dd str_cn_none, str_cn_wav, str_cn_adp, str_cn_qoa, str_cn_mod, str_cn_mp3

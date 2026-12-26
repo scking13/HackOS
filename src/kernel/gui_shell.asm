@@ -3774,7 +3774,7 @@ menu_edit_items:
     dd 0, 0, 0
 
 ; Shell strings
-str_hud_line1:      db "HackOS 95 // CYBER ED. v0.13", 0
+str_hud_line1:      db "HackOS 95 // CYBER ED. v0.14", 0
 str_hud_line2:      db "IBM X41T // 32-BIT x86 ASM", 0
 str_hud_classic:    db "HackOS 95 // X41 Tablet", 0
 str_tb_start:       db "Start", 0

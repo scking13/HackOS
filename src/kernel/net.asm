@@ -2972,7 +2972,6 @@ dhcp_off_mask:      dd 0
 dhcp_off_gw:        dd 0
 dhcp_off_dns:       dd 0
 dhcp_srv_mac:       times 6 db 0
-arp_reply_buf:      times 128 db 0
 bcast_mac:          db 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
 udp_dst_ip:         dd 0
 udp_src_p:          dw 0

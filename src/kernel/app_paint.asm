@@ -1425,6 +1425,38 @@ paint_load_named:
     popad
     ret
 
+; paint_load_bmp_mem: EAX = len of BMP in PAINT_BMP_BUF, ESI = optional filename ptr (or 0)
+paint_load_bmp_mem:
+    pushad
+    push esi
+    push eax
+    call paint_commit_text
+    pop eax
+    pop esi
+    test esi, esi
+    jz .plm_chk
+    push eax
+    mov edi, paint_fn_buf
+    xor ecx, ecx
+.plm_cp:
+    lodsb
+    test al, al
+    jz .plm_cpd
+    cmp ecx, PAINT_FN_MAX
+    jae .plm_cpd
+    mov [edi], al
+    inc edi
+    inc ecx
+    jmp .plm_cp
+.plm_cpd:
+    mov byte [edi], 0
+    mov [paint_fn_len], ecx
+    pop eax
+.plm_chk:
+    cmp eax, 54
+    jb paint_load_file.bad
+    jmp paint_load_file.have_bmp
+
 paint_load_file:
     pushad
     call paint_commit_text
@@ -1440,6 +1472,7 @@ paint_load_file:
     jnc .notfound
     cmp eax, 54
     jb .bad
+.have_bmp:
     mov [pt_ld_len], eax
 
     ; Validate BMP header
@@ -3261,7 +3294,6 @@ pt_ld_td:           db 0
 
 paint_fn_buf:       times (PAINT_FN_MAX + 4) db 0
 paint_text_buf:     times (PAINT_TXT_MAX + 4) db 0
-paint_bmp_lut:      times 256 db 0
 pt_num_buf:         times 16 db 0
 pt_tel_buf:         times 48 db 0
 

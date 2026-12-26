@@ -359,10 +359,13 @@ perf_handle_click:
     jmp .done
 
 .proc_btns:
-    ; Buttons row y in [314..340)
-    cmp ebx, 314
+    ; Buttons row docked to bottom: y in [cli_h - 56 .. cli_h - 30)
+    mov ecx, [cli_h]
+    sub ecx, 56
+    cmp ebx, ecx
     jl .done
-    cmp ebx, 340
+    add ecx, 26
+    cmp ebx, ecx
     jge .done
     mov edi, [perf_sel_proc]
     imul esi, edi, WIN_STRUCT_SZ
@@ -464,6 +467,11 @@ draw_client_perf:
     mov ecx, [cli_w]
     mov esi, [thm_accent]
     call gfx_hline
+
+    ; Standardized bottom status bar across all 3 tabs
+    mov esi, str_pf_sc_hint
+    xor edi, edi
+    call ui_draw_status_bar
 
     cmp byte [perf_tab], 0
     je .draw_cpu_ram
@@ -619,7 +627,12 @@ draw_client_perf:
     add ebx, 128
     mov ecx, [cli_w]
     sub ecx, 24
-    mov edx, 112
+    mov edx, [cli_h]
+    sub edx, 292
+    cmp edx, 56
+    jge .pf_gh_ok
+    mov edx, 56
+.pf_gh_ok:
     mov [pf_gx], eax
     mov [pf_gy], ebx
     mov [pf_gw], ecx
@@ -635,15 +648,17 @@ draw_client_perf:
     mov ecx, [pf_gw]
     sub ecx, 2
     mov esi, 0x00103044
+    mov ebp, [pf_gh]
+    shr ebp, 2
     mov ebx, [pf_gy]
-    add ebx, 28
+    add ebx, ebp
     call gfx_hline
-    add ebx, 28
+    add ebx, ebp
     call gfx_hline
-    add ebx, 28
+    add ebx, ebp
     call gfx_hline
 
-    ; Draw 60 vertical neon bars scaled to graph height (108px)
+    ; Draw 60 vertical neon bars scaled to dynamic graph height
     xor ebp, ebp
 .g_loop:
     cmp ebp, PERF_HIST_LEN
@@ -653,8 +668,10 @@ draw_client_perf:
     jbe .g_clamp
     mov edx, 100
 .g_clamp:
-    ; bar_h = edx * 106 / 100
-    imul eax, edx, 106
+    ; bar_h = edx * (pf_gh - 6) / 100
+    mov eax, [pf_gh]
+    sub eax, 6
+    imul eax, edx
     push edx
     xor edx, edx
     mov ecx, 100
@@ -683,7 +700,11 @@ draw_client_perf:
     mov ecx, 6
     mov edx, [pf_bh]
     mov esi, 0x0000A8C8
-    cmp edx, 75
+    push eax
+    mov eax, [pf_gh]
+    shr eax, 1
+    cmp [pf_bh], eax
+    pop eax
     jb .g_col
     mov esi, 0x00FF2090
 .g_col:
@@ -696,11 +717,12 @@ draw_client_perf:
     jmp .g_loop
 .g_done:
 
-    ; Memory Breakdown Box (y=252..374)
+    ; Memory Breakdown Box docked cleanly above status bar
     mov eax, [cli_x]
     add eax, 12
     mov ebx, [cli_y]
-    add ebx, 252
+    add ebx, [cli_h]
+    sub ebx, 150
     mov esi, str_pf_mem_hdr
     mov edi, [thm_accent]
     call gfx_draw_string
@@ -708,7 +730,8 @@ draw_client_perf:
     mov eax, [cli_x]
     add eax, 12
     mov ebx, [cli_y]
-    add ebx, 270
+    add ebx, [cli_h]
+    sub ebx, 132
     mov ecx, [cli_w]
     sub ecx, 24
     mov edx, 106
@@ -898,44 +921,24 @@ draw_client_perf:
     jmp .pl
 
 .p_btns:
+    mov ebx, [cli_h]
+    sub ebx, 56
     mov eax, 14
-    mov ebx, 314
     mov ecx, 102
     mov esi, str_pf_b_sw
     call perf_draw_btn
     mov eax, 126
-    mov ebx, 314
     mov ecx, 92
     mov esi, str_pf_b_min
     call perf_draw_btn
     mov eax, 228
-    mov ebx, 314
     mov ecx, 92
     mov esi, str_pf_b_end
     call perf_draw_btn
     mov eax, 330
-    mov ebx, 314
     mov ecx, 82
     mov esi, str_pf_b_ln
     call perf_draw_btn
-
-    ; Summary footer
-    mov eax, [cli_x]
-    add eax, 14
-    mov ebx, [cli_y]
-    add ebx, 352
-    mov esi, str_pf_open_lbl
-    mov edi, [thm_accent]
-    call gfx_draw_string
-    add eax, 112
-    push eax
-    mov eax, [perf_open_cnt]
-    mov edi, num_buf
-    call fmt_dec
-    pop eax
-    mov esi, num_buf
-    mov edi, 0x0040F090
-    call gfx_draw_string
 
     popad
     ret
@@ -1118,11 +1121,6 @@ draw_client_perf:
     mov edi, 0x00A0C0D4
     call gfx_draw_string
 
-    add ebx, 26
-    mov esi, str_pf_sc_hint
-    mov edi, 0x00FFB800
-    call gfx_draw_string
-
     popad
     ret
 
@@ -1130,56 +1128,30 @@ draw_client_perf:
 ; Drawing Helpers
 ; ----------------------------------------------------------------------------
 perf_draw_tab:
-    pushad
-    mov ebx, [cli_y]
-    add ebx, 3
-    mov edx, 23
-    push esi
+    push eax
+    push edi
+    push ebp
+    sub eax, [cli_x]
     movzx ebp, byte [perf_tab]
     cmp ebp, edi
-    jne .ina
-    mov esi, [thm_panel_bg]
-    call gfx_fill_rect
-    mov esi, [thm_accent]
-    call gfx_rect_outline
-    push edx
-    mov edx, 2
-    call gfx_fill_rect
-    pop edx
-    mov edi, [thm_accent]
-    jmp .txt
-.ina:
-    mov esi, [thm_btn_bg]
-    call gfx_fill_rect
-    push edi
-    xor edi, edi
-    call gfx_bevel_rect
+    mov edi, 0
+    jne .pt_go
+    mov edi, 1
+.pt_go:
+    call ui_draw_tab
+    pop ebp
     pop edi
-    mov edi, [thm_btn_fg]
-.txt:
-    pop esi
-    add eax, 10
-    add ebx, 4
-    call gfx_draw_string
-    popad
+    pop eax
     ret
 
 perf_draw_btn:
-    pushad
-    add eax, [cli_x]
-    add ebx, [cli_y]
+    push edx
+    push edi
     mov edx, 24
-    push esi
-    mov esi, [thm_btn_bg]
-    call gfx_fill_rect
     xor edi, edi
-    call gfx_bevel_rect
-    pop esi
-    add eax, 10
-    add ebx, 4
-    mov edi, [thm_btn_fg]
-    call gfx_draw_string
-    popad
+    call ui_draw_btn
+    pop edi
+    pop edx
     ret
 
 ; EAX=x, EBX=y, ECX=w, EDX=h, ESI=pct(0..100), EDI=fill_color

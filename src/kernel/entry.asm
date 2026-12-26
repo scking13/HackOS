@@ -299,6 +299,39 @@ s256_w:             resd 64
 hm2_inner:          resb 256
 ssh_vs_buf:         resb 260
 scp_cmd_buf:        resb 256
+
+; Reclaimed v0.14.0 high-RAM .bss buffers (~3.5 KB saved from kernel.bin)
+smb_host:           resb 64
+smb_host_clean:     resb 64
+smb_share:          resb 48
+smb_user:           resb 48
+smb_pass:           resb 48
+smb_cwd:            resb 256
+smb_diag_line:      resb 64
+smb_err_buf:        resb 32
+smb_srv_name:       resb 32
+hm5_k0:             resb 64
+hm5_opad:           resb 80
+smb_h2_k0:          resb 64
+smb_h2_opad:        resb 96
+media_vis_pcm:      resw 128
+media_url_buf:      resb 124
+md_host_buf:        resb 64
+md_path_buf:        resb 128
+media_ext_track:    resb 96
+paint_bmp_lut:      resb 256
+arp_reply_buf:      resb 128
+fs_cfg_buf:         resb 128
+note_tmp_line:      resb 128
+term_in_buf:        resb 128
+term_cmd_work:      resb 128
+term_last_cmd:      resb 128
+term_cur_line:      resb 128
+term_tmp_line:      resb 128
+term_draw_line:     resb 128
+ssh_p_tok2:         resb 128
+ssh_p_arg1:         resb 128
+ssh_p_arg2:         resb 128
 bss_end:
 
 %if (text_end - kernel_entry) > 311296

@@ -4452,13 +4452,7 @@ ssh_p_port:         dw 22
 ping_target:        dd 0
 ping_recv_cnt:      dd 0
 
-term_in_buf:        times 128 db 0
-term_cmd_work:      times 128 db 0
-term_last_cmd:      times 128 db 0
-term_cur_line:      times 128 db 0
 term_csi_buf:       times 32 db 0
-term_tmp_line:      times 128 db 0
-term_draw_line:     times 128 db 0
 term_tmp_name:      times 68 db 0
 term_redir_file:    times 36 db 0
 term_pw_buf:        times 68 db 0
@@ -4467,9 +4461,6 @@ ssh_p_raw:          times 100 db 0
 ssh_p_user:         times 36 db 0
 ssh_p_host:         times 68 db 0
 ssh_p_tok1:         times 100 db 0
-ssh_p_tok2:         times 128 db 0
-ssh_p_arg1:         times 128 db 0
-ssh_p_arg2:         times 128 db 0
 scp_a1:             times 100 db 0
 scp_a2:             times 100 db 0
 scp_a3:             times 100 db 0
@@ -4918,8 +4909,7 @@ cmd_smb:
     cmp byte [smb_cli_tok], 0
     je .list_show
     mov esi, smb_cli_tok
-    call smb_cd
-    call smb_list_dir
+    call smb_cd_and_list
     jmp .list_show
 
 .list:

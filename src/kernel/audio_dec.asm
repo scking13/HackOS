@@ -1387,5 +1387,3 @@ mod_c_samp:          times 4 dd 0
 mod_c_pos:           times 4 dd 0
 mod_c_inc:           times 4 dd 0
 mod_c_vol:           times 4 dd 0
-
-media_vis_pcm:       times 128 dw 0
