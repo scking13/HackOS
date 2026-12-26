@@ -2623,12 +2623,9 @@ eap_anonce:         times 32 db 0
 eap_snonce:         times 32 db 0
 eap_seed:           times 16 db 0
 eap_hash_tmp:       times 20 db 0
-eap_tx_buf:         times 144 db 0
-eap_kd_plain:       times 176 db 0
 wpa_gtk:            times 16 db 0
 wpa_gtk_id:         db 0
 
-iwi_tmp_buf:        times 128 db 0
 iwi_tx_hdr:         times 32 db 0
 iwi_rsn_ie_active:  times 22 db 0
 

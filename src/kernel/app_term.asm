@@ -4453,17 +4453,9 @@ ping_target:        dd 0
 ping_recv_cnt:      dd 0
 
 term_csi_buf:       times 32 db 0
-term_tmp_name:      times 68 db 0
 term_redir_file:    times 36 db 0
-term_pw_buf:        times 68 db 0
 term_pw_stars:      times 52 db 0
-ssh_p_raw:          times 100 db 0
 ssh_p_user:         times 36 db 0
-ssh_p_host:         times 68 db 0
-ssh_p_tok1:         times 100 db 0
-scp_a1:             times 100 db 0
-scp_a2:             times 100 db 0
-scp_a3:             times 100 db 0
 
 ; 8-color ANSI SGR -> HackOS palette map (blk,red,grn,yel,blu,mag,cyn,wht)
 term_ansi_map:      db 7, 4, 2, 3, 6, 5, 1, 0
@@ -5041,7 +5033,6 @@ cmd_smb:
     ret
 
 smb_cli_arg:    dd 0
-smb_cli_tok:    times 96 db 0
 str_smbc_stat:  db "status", 0
 str_smbc_scan:  db "scan", 0
 str_smbc_shares: db "shares", 0

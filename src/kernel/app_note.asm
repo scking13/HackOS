@@ -3548,10 +3548,7 @@ note_tmp_name:        times 36 db 0
 
 note_filename:        times 36 db 0
 note_win_title:       times 52 db 0
-note_status_buf:      times 80 db 0
 note_in_buf:          times 36 db 0
-note_find_buf:        times 64 db 0
-note_repl_buf:        times 64 db 0
 
 str_nt_def_file:      db "notes.txt", 0
 str_nt_title_pfx:     db "Notepad - ", 0

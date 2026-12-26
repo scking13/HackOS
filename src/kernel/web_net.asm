@@ -3097,8 +3097,6 @@ web_img_redir_cnt:  dd 0
 web_ck_tmp_sec:     db 0
 web_ck_tmp_del:     db 0
 web_ck_tmp_name:    times 48 db 0
-web_ck_tmp_val:     times 92 db 0
-web_ck_tmp_dom:     times 64 db 0
 web_ck_tmp_path:    times 48 db 0
 
 str_web_sch_js:     db "javascript:", 0

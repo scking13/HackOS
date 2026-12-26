@@ -1506,7 +1506,6 @@ wpa2_selftest:
 ; Crypto Tables & State
 ; ----------------------------------------------------------------------------
 wpa2_selftest_ok: db 0
-wpa_ptk:          times 64 db 0         ; KCK[16] || KEK[16] || TK[16]
 
 str_pke:          db "Pairwise key expansion", 0
 
@@ -1518,13 +1517,10 @@ sha_b:      dd 0
 sha_c:      dd 0
 sha_d:      dd 0
 sha_e:      dd 0
-sha_pad:    times 128 db 0
 
 hm_out:     dd 0
 hm_msg:     dd 0
 hm_mlen:    dd 0
-hm_key:     times 64 db 0
-hm_outer:   times 96 db 0
 
 pb_pass_ptr: dd 0
 pb_pass_len: dd 0
@@ -1535,27 +1531,22 @@ pb_out_ptr:  dd 0
 pb_blk_idx:  dd 0
 pb_ipad_h:   times 5 dd 0
 pb_opad_h:   times 5 dd 0
-pb_in_blk:   times 64 db 0
-pb_out_blk:  times 64 db 0
 pb_salt_msg: times 40 db 0
 pb_u:        times 20 db 0
 pb_t:        times 20 db 0
 
 ptk_anonce: dd 0
 ptk_snonce: dd 0
-ptk_buf:    times 128 db 0
 
 aes_out:    dd 0
 aes_tmp:    db 0
 aes_t2:     times 4 db 0
 aes_st:     times 16 db 0
-aes_rk:     times 176 db 0
 
 kw_out:     dd 0
 kw_n:       dd 0
 kw_a:       times 8 db 0
 kw_b:       times 16 db 0
-kw_r:       times 168 db 0
 
 cc_hdr:     dd 0
 cc_pn:      dd 0

@@ -418,7 +418,6 @@ str_p_ebp:       db "EBP=", 0
 str_p_esp:       db "  ESP=", 0
 str_p_flg:       db "  FLG=", 0
 str_panic_halt:  db "System halted. Press power/reset to reboot.", 0
-panic_line:      times 64 db 0
 
 idt_desc:
     dw (256 * 8) - 1

@@ -3379,7 +3379,6 @@ cal_list_vis:       dd 5
 
 ; Selection, Editor & Reminders
 cal_day_ev_cnt:     dd 0
-cal_day_ev_idx:     times 32 dd 0
 cal_list_scroll:    dd 0
 cal_sel_ev_idx:     dd -1
 cal_edit_mode:      db 0
@@ -3388,7 +3387,6 @@ cal_setup_focus:    db 0
 cal_in_allday:      db 0
 cal_in_color:       db 0
 cal_in_title_len:   dd 0
-cal_in_title:       times 64 db 0
 cal_in_loc_len:     dd 0
 cal_in_loc:         times 48 db 0
 cal_in_start_len:   dd 5
@@ -3405,7 +3403,6 @@ cal_date_buf:       times 16 db 0
 cal_tmp_date:       times 16 db 0
 cal_tmp_hhmm:       times 8 db 0
 cal_tz_buf:         times 12 db 0
-cal_pill_buf:       times 72 db 0
 
 cal_ev_colors:
     dd 0x0000D8F0                       ; 0: Cyan

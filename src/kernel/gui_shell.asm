@@ -3637,7 +3637,6 @@ dlg_orig_shad:      db 1
 dlg_orig_scan:      db 0
 
 run_in_len:         dd 0
-run_in_buf:         times 68 db 0
 
 wp_work_h:          dd 738
 wp_y_hor:           dd 456

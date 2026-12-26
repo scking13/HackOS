@@ -1235,7 +1235,6 @@ web_info_forms:     dd 0
 web_info_ancs:      dd 0
 web_page_title:     times 44 db 0
 web_saved_status:   times 44 db 0
-web_hover_buf:      times 80 db 0
 web_num_tmp:        times 16 db 0
 
 ; ----------------------------------------------------------------------------

@@ -2213,22 +2213,18 @@ s256_h:             times 8 dd 0
 s256_a:             times 8 dd 0
 s256_t1:            dd 0
 s256_t2:            dd 0
-s256_blk:           times 64 db 0
 
 hm2_out:            dd 0
 hm2_msg:            dd 0
 hm2_mlen:           dd 0
 hm2_key:            dd 0
 hm2_klen:           dd 0
-hm2_k0:             times 64 db 0
-hm2_outer:          times 96 db 0
 
 hke_sec:            dd 0
 hke_out:            dd 0
 hke_olen:           dd 0
 hke_ctx:            dd 0
 hke_clen:           dd 0
-hke_info:           times 128 db 0
 hke_tmp:            times 32 db 0
 
 gm_x_ptr:           dd 0
@@ -2292,6 +2288,4 @@ tp_ctr:             dd 1
 tp_seed:            times 32 db 0
 
 st_out:             times 32 db 0
-st_gcm_ct_out:      times 64 db 0
 st_gcm_tag_out:     times 16 db 0
-st_gcm_pt_dec:      times 64 db 0

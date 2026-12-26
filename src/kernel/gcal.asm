@@ -2978,7 +2978,6 @@ gcal_synced_cnt:    dd 0
 gcal_last_ok:       db 0
 gcal_selftest_ok:   db 0
 gcal_last_sync:     times 12 db 0
-gcal_status_buf:    times 72 db 0
 
 gcal_req_method:    dd 0
 gcal_req_url:       dd 0
@@ -3019,8 +3018,6 @@ gcal_js_end:        dd 0
 gcal_js_dst:        dd 0
 gcal_js_max:        dd 0
 
-gcal_host_buf:      times 128 db 0
-gcal_field_tmp:     times 64 db 0
 
 hex_digits:         db "0123456789ABCDEF", 0
 str_gc_primary:     db "primary", 0

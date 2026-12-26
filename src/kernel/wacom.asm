@@ -734,7 +734,6 @@ wacom_buf:          times WACOM_MAX_RAW db 0
 wacom_last_raw:     times 9 db 0
 wacom_rx_head:      dd 0
 wacom_rx_tail:      dd 0
-wacom_rx_ring:      times 64 db 0
 
 wacom_irq_count:    dd 0
 wacom_pkt_count:    dd 0

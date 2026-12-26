@@ -4258,7 +4258,6 @@ gh_link_rssi:       dd 0
 gh_link_lat:        dd 0
 gh_link_age:        dd 0
 gh_alarm_cnt:       dd 0
-gh_alarm_str:       times 64 db 0
 
 ; Sensors & setpoints (fixed-point x100)
 gh_has_trh:         db 0
@@ -4335,7 +4334,6 @@ gh_prev_valid:      dd 0
 gh_tx:              dd 0
 gh_ty:              dd 0
 
-gh_line_buf:        times 96 db 0
 gh_tmp_str:         times 40 db 0
 
 ; Strings

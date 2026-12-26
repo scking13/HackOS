@@ -1,4 +1,4 @@
-# Booting & Installing HackOS 95 (v0.14.1 — Smart Codec Selection + Responsive UI & Nested SMB2) on an IBM ThinkPad X41 Tablet
+# Booting & Installing HackOS 95 (v0.15.0 — Full ISO/IEC 11172-3 MP3 Decoder + Smart Codec & wget/curl) on an IBM ThinkPad X41 Tablet
 
 HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% standalone on the **IBM ThinkPad X41 Tablet**:
 - Dual-theme **Cyber 3.11 / Classic 3.11** desktop (9 apps + featured Gemini AI bar in Program Manager)
@@ -10,11 +10,26 @@ HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% stan
 - **Interactive HDD Installer** (writes MBR + Stage 2 + pristine kernel + 2915ABG firmware + HackFS to internal X41 PATA HDD with read-back verification)
 - **Wacom `WACF004`** serial stylus driver + 2-point `Calib` wizard
 - **Intel PRO/Wireless 2915ABG (`8086:4224`)** WPA2-PSK (AES-128-CCMP) + embedded `ipw2200-bss.fw` v3.0
-- **Smart Cyber Calendar** + **4-tab System Diagnostics** + **Terminal** + **Notepad** + **Paintbrush**
+- **Smart Cyber Calendar** + **4-tab System Diagnostics** + **Terminal** (`wget`/`curl`/`smb`/`ssh`) + **Notepad** + **Paintbrush**
 
 ---
 
-## 1. What's New in v0.14.1 (Intelligent Multi-Layer Codec Selection & Media Player 95 Upgrade)
+## 1. What's New in v0.15.0 (Full ISO/IEC 11172-3 + MPEG-2/2.5 Layer III MP3 Decoder)
+
+- **Why real MP3s failed before:** The old `mp3.asm` was a compact stub that only parsed Huffman table 1 (ignoring tables 2–31, `linbits`, and `count1`), skipped `scfsi`/scalefactor application, ignored `MP3_POW43_TAB`, lacked short/start/stop/mixed blocks + reordering + alias reduction, used a generic Hann window instead of the ISO 512-tap synthesis window, and left mono right channels silent.
+- **Full ISO-Compliant Pure-Assembly MP3 Decoder (`src/kernel/mp3.asm`, `src/kernel/mp3_tables.inc`):**
+  - Supports **MPEG-1, MPEG-2, and MPEG-2.5 Layer III** (`8–48 kHz`, `32–320 kbps`), mono, stereo, and joint stereo (**M/S + Intensity Stereo**).
+  - Exact **bit reservoir** (`main_data_begin` back-pointers), stacked ID3v2/v2.4 footers, MPEG-1 `scfsi` & MPEG-2 scalefactors, `preflag`, and `subblock_gain`.
+  - All **34 ISO Huffman codebooks** (tables 0–31 + `linbits` + `count1` 32/33) with `MP3_POW43_TAB[0..8207]`.
+  - Long, Start, Short (`3×12`-pt IMDCT + reorder), Stop, and Mixed blocks, 8-tap alias reduction butterfly, and verified **ISO/IEC 11172-3 Annex B.3** 512-tap polyphase synthesis window (`std = 0.000013` flatness!).
+  - Verified against official ISO conformance vectors in QEMU:
+    - `l3-compl.bit` (MPEG-1 48 kHz): **`corr = +0.999945`**, **`SNR = 39.57 dB`**
+    - `M2L3_compl24.bit` (MPEG-2 24 kHz): **`corr = +0.999753`**, **`SNR = 33.06 dB`**
+    - `l3-he_44khz.bit` (MPEG-1 44.1 kHz): **`corr = +0.968657`**
+- **High-RAM `.bss` Reclaim & Compact Demo:** Relocated `5,488` B of zero arrays into `KERNEL_BSS_HIGH` across 16 modules and replaced `mp3_demo.inc` with 5 real frames from `l3-he_48khz.bit` (`480` B).
+- `kernel.bin` = **`309,156 / 311,296` B** (`2,140` B free on disk; `mbr.asm` untouched!).
+
+## 2. Previous Milestones: v0.14.1 – v0.14.2 (Smart Codec Probe & Terminal `wget`/`curl`)
 
 - **Content-First Codec Probe (`audio_probe_mem` in `src/kernel/audio_dec.asm`):** Never trusts file extensions — checks unsupported container signatures first (`fLaC`, `OggS`, `ftyp`/M4A, WMA/ASF), then `RIFF....WAVE` (unwrapping `0xFFFE` `WAVE_FORMAT_EXTENSIBLE` for tags `1`/`3`/`0x0011`/`0x0055`), `FORM....AIFF`/`AIFC`, `qoaf`, ProTracker MOD (`M.K.`/`M!K!`/`4CHN`/`FLT4`), and `ID3`/strict 2-frame MP3 sync (rejecting random `0xFF 0xFB` false positives and distinguishing MPEG-2/L2 audio).
 - **Hardened MP3 Sync & ID3v2.4 Footer Skipping (`src/kernel/mp3.asm`):** Handles stacked `ID3` tags and ID3v2.4 footer flag (`0x10`), caps strict probes to 16 KB, and requires consecutive 2-frame header validation during probing.

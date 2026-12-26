@@ -3920,7 +3920,6 @@ shs_cnt_lo:         dd 0
 shs_cnt_hi:         dd 0
 shs_buf_len:        dd 0
 shs_len_tmp:        dd 0
-shs_buf:            times 64 db 0
 
 hm_b_out:           dd 0
 hm_b_msg:           dd 0
@@ -3928,9 +3927,6 @@ hm_b_mlen:          dd 0
 hm_b_key:           dd 0
 hm_b_klen:          dd 0
 hm_seq_be:          dd 0
-hm_b_k0:            times 64 db 0
-hm_b_ipad:          times 64 db 0
-hm_b_opad:          times 64 db 0
 hm_b_inner:         times 32 db 0
 
 ctr_iv_ptr:         dd 0
@@ -3954,15 +3950,8 @@ ssh_raw_ss:         times 32 db 0
 ssh_exch_h:         times 32 db 0
 ssh_sess_id:        times 32 db 0
 ssh_hk_fp:          times 32 db 0
-ssh_hk_hex:         times 68 db 0
-ssh_kh_key:         times 80 db 0
-ssh_host_buf:       times 68 db 0
 ssh_user_buf:       times 36 db 0
-ssh_pass_buf:       times 68 db 0
 ssh_port_str:       times 8 db 0
-sf_handle:          times 68 db 0
 ssh_hb_alias:       times 24 db 0
-ssh_hb_target:      times 72 db 0
 
 ssh_st_tmp:         times 48 db 0
-ssh_st_out:         times 80 db 0

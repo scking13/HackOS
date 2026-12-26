@@ -193,18 +193,21 @@ audio_decode_mp3_buf:
     mov edi, MEDIA_PCM_BUF
     xor ebp, ebp
 .fl:
-    cmp ebp, (MEDIA_PCM_MAX / 4) - 1152
+    mov edx, [mp3_frame_samples]
+    mov eax, MEDIA_PCM_MAX / 4
+    sub eax, edx
+    cmp ebp, eax
     jae .done
     call mp3_decode_frame
     jnc .done
     push esi
     push ecx
     mov esi, MP3_PCM_OUT
-    mov ecx, 1152
+    mov ecx, [mp3_frame_samples]
     rep movsd
     pop ecx
     pop esi
-    add ebp, 1152
+    add ebp, [mp3_frame_samples]
     jmp .fl
 .done:
     test ebp, ebp
@@ -2190,7 +2193,7 @@ str_ae_flac:         db "FLAC detected (codec not installed)", 0
 str_ae_ogg:          db "Ogg/Opus detected (codec not installed)", 0
 str_ae_m4a:          db "M4A/AAC detected (codec not installed)", 0
 str_ae_wma:          db "WMA/ASF detected (codec not installed)", 0
-str_ae_mpeg2:        db "MPEG-2/L2 audio (MPEG-1 L3 only)", 0
+str_ae_mpeg2:        db "Layer I/II audio (Layer III only)", 0
 str_ae_wavfmt:       db "Unsupported WAV codec tag", 0
 str_ae_aiff:         db "Unsupported AIFF compression", 0
 str_ae_unk:          db "Unsupported or invalid audio format", 0
@@ -2234,11 +2237,6 @@ mod_ord:             dd 0
 mod_row:             dd 0
 mod_speed:           dd 6
 mod_bpm:             dd 125
-mod_s_len:           times 31 dd 0
-mod_s_vol:           times 31 dd 0
-mod_s_rep:           times 31 dd 0
-mod_s_rlen:          times 31 dd 0
-mod_s_ptr:           times 31 dd 0
 mod_c_samp:          times 4 dd 0
 mod_c_pos:           times 4 dd 0
 mod_c_inc:           times 4 dd 0

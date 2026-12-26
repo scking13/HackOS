@@ -184,7 +184,10 @@ ch:06 au:09 as:0C eap:4 gtk:1 dh:3 ok:04 er:00
 
 ## 9. Known Architectural Limits & Expansion Notes
 
-- **Current Binary Sizes (v0.14.1):** `mbr.bin = 512 / 512` B (untouched), `stage2.bin = 1,331 / 8,192` B, `kernel.bin = 308,122 / 311,296` B (`3,174` B free on disk). Kernel `.bss` zero arrays live in high RAM (`[absolute KERNEL_BSS_HIGH]` at `0x01320000+`).
+- **Current Binary Sizes (v0.15.0):** `mbr.bin = 512 / 512` B (untouched), `stage2.bin = 1,331 / 8,192` B, `kernel.bin = 309,156 / 311,296` B (`2,140` B free on disk). Kernel `.bss` zero arrays live in high RAM (`[absolute KERNEL_BSS_HIGH]` at `0x01320000+`, +5,488 B reclaimed in `v0.15.0`).
+- **v0.15.0 Full ISO/IEC 11172-3 + MPEG-2/2.5 Layer III MP3 Decoder (`src/kernel/mp3.asm`, `src/kernel/mp3_tables.inc`):**
+  - Supports MPEG-1/2/2.5 Layer III (`8–48 kHz`, `32–320 kbps`), mono/stereo/M-S/intensity stereo, exact bit reservoir, stacked ID3v2.4 footers, all 34 ISO Huffman codebooks (with `linbits` & `count1`), long/start/short/stop/mixed blocks, reordering, 8-tap alias reduction, and verified ISO 512-tap synthesis window (`mp3_iso_d512`).
+  - Official ISO conformance verified in QEMU: `l3-compl.bit` (`corr=+0.999945`, `SNR=39.57 dB`), `M2L3_compl24.bit` (`corr=+0.999753`, `SNR=33.06 dB`), `l3-he_44khz.bit` (`corr=+0.968657`).
 - **v0.14.1 Smart Codec Selection & Audio Architecture:**
   - `MEDIA_FILE_BUF = 0x01800000` (8 MB), `MEDIA_PCM_BUF = 0x02000000` (24 MB).
   - `audio_probe_mem` (`src/kernel/audio_dec.asm`): content-first magic/container probe checking unsupported containers (`fLaC`, `OggS`, `ftyp`, WMA/ASF) before `RIFF....WAVE` (`0xFFFE` unwrap, tags `1`/`3`/`0x11`/`0x55`), `FORM....AIFF`/`AIFC`, `qoaf`, MOD (`M.K.`/`M!K!`/`4CHN`/`FLT4`), and `ID3`/2-frame strict MP3 sync (`mp3_check_hdr_at`, `mp3_strict_sync`).
