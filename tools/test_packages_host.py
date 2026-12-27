@@ -543,6 +543,16 @@ def main():
             assert "0A12:0001" in joined, f"missing USB ID in draw: {m.strings}"
             assert "BT 4.0" in joined and "SSP:Y" in joined and "EDR:Y" in joined, f"missing HCI info: {m.strings}"
 
+            # Press 'w' (Watch New) -> switches to USB Watch & detects hotplugged BT dongle on P1
+            vt.on_key(0, ord("w"), 0)
+            m.ticks += 300
+            vt.on_poll(0, m.ticks)
+            m.strings.clear()
+            vt.on_draw(0, 0, 0, 620, 460)
+            joined = "\n".join(m.strings)
+            assert "EHCI 8086:265C" in joined and "U0 8086:2658" in joined, f"missing EHCI/UHCI rows: {m.strings}"
+            assert "*NEW*" in joined and "fr=" in joined, f"missing hotplug *NEW*/fr=: {m.strings}"
+
             # Start BT scan via Space key, pump on_poll for Inquiry + EIR + RNR
             vt.on_key(0, ord(" "), 0)
             for _ in range(12):
@@ -558,12 +568,12 @@ def main():
             vt.on_key(0, ord("s"), 0)
             assert "btprobe.log" in m.vfs, "btprobe.log not written to VFS"
             log_txt = bytes(m.vfs["btprobe.log"]).decode("latin1", "replace")
-            for needle in ("0A12:0001", "8086:2658", "LMP=6", "00:1A:7D:DA:71:13", "JBL Flip 6", "Sony WH-1000XM5"):
+            for needle in ("EHCI 8086:265C", "U0 8086:2658", "0A12:0001", "LMP=6", "00:1A:7D:DA:71:13", "JBL Flip 6", "Sony WH-1000XM5"):
                 assert needle in log_txt, f"missing {needle!r} in btprobe.log"
 
         run_gui("btprobe.dll", m, 620, 460, after_init=scan_and_save)
         assert len(m.allocs) == 0, f"leaked {len(m.allocs)} alloc(s)"
-        return f"probe + scan + EIR/RNR + log OK ({len(m.vfs['btprobe.log'])} B, leaked=0)"
+        return f"probe + hotplug watch + scan + EIR/RNR + log OK ({len(m.vfs['btprobe.log'])} B, leaked=0)"
 
     print(f"Testing HackOS host DLLs in {DLL_DIR}...")
     for name, fn in [

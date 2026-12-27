@@ -1,11 +1,12 @@
 /*
- * HackOS 95 - BT Probe 95 (Milestone 1: UHCI USB & Bluetooth Classic HCI Probe)
+ * HackOS 95 - BT Probe 95 v0.2.0 (UHCI Live Hotplug Watcher & BT HCI Scanner)
  *
  * Standalone Ring-0 C hpkg GUI application (zero kernel changes required).
- * - Hands off EHCI companion routing (CONFIGFLAG=0) and scans UHCI BAR4 ports
- * - Identifies USB Bluetooth HCI dongles (e.g. 0A12:0001 rev 8891 & BMDC-3)
- * - Initializes Bluetooth Classic HCI and scans for nearby speakers (EIR + RNR)
- * - Saves a full diagnostic report to HackFS `btprobe.log`
+ * - Hands off EHCI companion routing (CONFIGFLAG=0 + PORT_OWNER|PORT_POWER)
+ * - Runs up to 4 UHCI BAR4 controllers simultaneously with live FRNUM/PORTSC
+ * - Auto-detects hotplugged USB dongles every 250ms (*NEW* badge + auto HCI)
+ * - Scans for Bluetooth Classic speakers (EIR + Remote Name Request)
+ * - Saves a full EHCI/UHCI/HCI/Device diagnostic report to `btprobe.log`
  */
 #include "hacklibc.h"
 #include "uhci.h"
@@ -13,7 +14,8 @@
 
 #define LOG_MAX_LINES   128
 #define LOG_LINE_LEN    96
-#define ROW_H           18
+#define ROW_H           17
+#define COL_NEW_GREEN   0x004ADE80u
 
 typedef struct {
     UhciState uhci;
@@ -23,12 +25,14 @@ typedef struct {
     int       log_count;
     int       log_scroll;
     int       dev_scroll;
-    int       tab;              /* 0 = Devices, 1 = USB & Log */
+    int       usb_scroll;
+    int       tab;              /* 0 = USB Watch, 1 = BT Devs, 2 = Log */
     int       last_w;
     int       last_h;
     int       last_dev_count;
     int       last_scanning;
     uint32_t  last_poll_redraw;
+    uint32_t  last_hp_poll;
     char      status[96];
 } BtProbeApp;
 
@@ -57,29 +61,37 @@ static void app_run_probe(BtProbeApp *a) {
     a->log_count = 0;
     a->log_scroll = 0;
     a->dev_scroll = 0;
+    a->usb_scroll = 0;
 
-    app_log(a, "=== BT Probe 95 v0.1.0 ===");
+    app_log(a, "=== BT Probe 95 v0.2.0 ===");
     int rc = uhci_probe_and_attach(&a->uhci, app_log, a);
     if (rc != 0) {
-        snprintf(a->status, sizeof(a->status), "No BT HCI dongle found (see USB & Log)");
-        a->tab = 1;
+        snprintf(a->status, sizeof(a->status), "No BT HCI yet - plug dongle in (live watch)");
+        a->tab = 0; /* USB Watch tab */
         return;
     }
 
     rc = hci_init_radio(&a->hci, &a->uhci, app_log, a);
     if (rc != 0) {
-        snprintf(a->status, sizeof(a->status), "USB OK, HCI init failed (see USB & Log)");
-        a->tab = 1;
+        snprintf(a->status, sizeof(a->status), "USB OK, HCI init failed (see Log)");
+        a->tab = 2;
         return;
     }
 
-    snprintf(a->status, sizeof(a->status), "Ready - click Scan BT (or press Space)");
+    snprintf(a->status, sizeof(a->status), "Ready - click Scan BT (or W=Watch New)");
+    a->tab = 1; /* BT Devs tab */
+}
+
+static void app_watch_new(BtProbeApp *a) {
+    uhci_watch_snapshot(&a->uhci);
     a->tab = 0;
+    a->usb_scroll = 0;
+    snprintf(a->status, sizeof(a->status), "Watching USB ports - plug dongle in now...");
 }
 
 static void app_toggle_scan(BtProbeApp *a) {
     if (!a->hci.ready) {
-        snprintf(a->status, sizeof(a->status), "Radio not ready - click Re-Probe");
+        snprintf(a->status, sizeof(a->status), "Radio not ready - plug dongle or Re-Probe");
         return;
     }
     if (a->hci.scanning) {
@@ -87,6 +99,7 @@ static void app_toggle_scan(BtProbeApp *a) {
         snprintf(a->status, sizeof(a->status), "Scan stopped (%d found)", a->hci.dev_count);
     } else {
         a->dev_scroll = 0;
+        a->tab = 1;
         if (hci_start_scan(&a->hci) == 0) {
             snprintf(a->status, sizeof(a->status), "Scanning BT... (0 found)");
         } else {
@@ -110,18 +123,39 @@ static void app_save_log(BtProbeApp *a) {
     size_t pos = 0;
     size_t cap = 16384;
 
-    /* Hardware summary header */
     pos += (size_t)snprintf(buf + pos, cap - pos,
-        "BT Probe 95 Diagnostic Log\n"
-        "Controllers: %d, USB Devices: %d, BT Dev Idx: %d\n",
-        a->uhci.ctrl_count, a->uhci.dev_count, a->uhci.bt_dev_idx);
+        "BT Probe 95 v0.2.0 Diagnostic Log\n"
+        "Controllers: %d, USB Devices: %d, BT Dev Idx: %d, LastTD: 0x%08X\n",
+        a->uhci.ctrl_count, a->uhci.dev_count, a->uhci.bt_dev_idx,
+        (unsigned)a->uhci.last_td_ctrl);
+
+    for (int i = 0; i < a->uhci.ctrl_count && pos + 200 < cap; i++) {
+        const UhciController *c = &a->uhci.ctrls[i];
+        if (c->is_ehci) {
+            pos += (size_t)snprintf(buf + pos, cap - pos,
+                "EHCI %04X:%04X @ %u:%u.%u BAR0=%08X CF=%u PPC=%u NP=%u:",
+                c->vid, c->pid, c->bus, c->slot, c->func,
+                (unsigned)c->ehci_bar0, (unsigned)(c->ehci_cf & 1u),
+                c->ehci_ppc, c->ehci_n_ports);
+            for (uint8_t p = 0; p < c->ehci_n_ports && p < 8u; p++) {
+                pos += (size_t)snprintf(buf + pos, cap - pos, " P%u=%04X",
+                                        p, (unsigned)(c->ehci_portsc[p] & 0xFFFFu));
+            }
+            pos += (size_t)snprintf(buf + pos, cap - pos, "\n");
+        } else {
+            pos += (size_t)snprintf(buf + pos, cap - pos,
+                "U%d %04X:%04X @ %u:%u.%u io=%04X run=%u FR=%04X STS=%04X P0=%04X P1=%04X\n",
+                (int)c->uhci_slot, c->vid, c->pid, c->bus, c->slot, c->func,
+                c->io_base, c->running, c->frnum, c->usbsts, c->portsc[0], c->portsc[1]);
+        }
+    }
 
     if (a->uhci.bt_dev_idx >= 0 && a->uhci.bt_dev_idx < a->uhci.dev_count) {
         const UhciUsbDev *bt = &a->uhci.devs[a->uhci.bt_dev_idx];
         pos += (size_t)snprintf(buf + pos, cap - pos,
-            "Active USB BT: %04X:%04X rev %04X cls=%02X:%02X:%02X P%d %s\n",
+            "Active USB BT: %04X:%04X rev %04X cls=%02X:%02X:%02X P%d %s%s\n",
             bt->vid, bt->pid, bt->bcd_dev, bt->dev_class, bt->dev_sub, bt->dev_proto,
-            bt->port, bt->low_speed ? "LS" : "FS");
+            bt->port, bt->low_speed ? "LS" : "FS", bt->is_new ? " *NEW*" : "");
     }
     if (a->hci.ready) {
         char mac[20];
@@ -160,6 +194,84 @@ static void app_save_log(BtProbeApp *a) {
     }
 }
 
+static void draw_usb_watch(BtProbeApp *a, int cx, int cy, int cw, int py, int ph, int max_chars) {
+    uint32_t fg     = g_os->theme_color(THM_PANEL_FG);
+    uint32_t accent = g_os->theme_color(THM_ACCENT);
+    uint32_t dim    = 0x008A99AAu;
+
+    int y = cy + py + 6;
+    int max_y = cy + py + ph - 22;
+
+    /* EHCI summary line */
+    for (int i = 0; i < a->uhci.ctrl_count && y < max_y; i++) {
+        const UhciController *c = &a->uhci.ctrls[i];
+        if (!c->is_ehci) continue;
+        char ebuf[128];
+        size_t ep = (size_t)snprintf(ebuf, sizeof(ebuf),
+            "EHCI %04X:%04X CF=%u PPC=%u |",
+            c->vid, c->pid, (unsigned)(c->ehci_cf & 1u), c->ehci_ppc);
+        for (uint8_t p = 0; p < c->ehci_n_ports && p < 6u && ep + 10 < sizeof(ebuf); p++) {
+            ep += (size_t)snprintf(ebuf + ep, sizeof(ebuf) - ep, " P%u:%04X",
+                                   p, (unsigned)(c->ehci_portsc[p] & 0xFFFFu));
+        }
+        g_os->gfx_draw_string_trunc(cx + 14, y, ebuf, dim, max_chars);
+        y += ROW_H;
+    }
+
+    /* UHCI controllers + root ports */
+    int skip = a->usb_scroll;
+    for (int i = 0; i < a->uhci.ctrl_count && y < max_y; i++) {
+        const UhciController *c = &a->uhci.ctrls[i];
+        if (c->is_ehci) continue;
+
+        if (skip > 0) {
+            skip--;
+        } else {
+            char cbuf[128];
+            snprintf(cbuf, sizeof(cbuf), "U%d %04X:%04X io=%04X fr=%04X sts=%04X%s",
+                     (int)c->uhci_slot, c->vid, c->pid, c->io_base,
+                     c->frnum, c->usbsts, c->running ? "" : " [STOP]");
+            g_os->gfx_draw_string_trunc(cx + 14, y, cbuf, accent, max_chars);
+            y += ROW_H;
+        }
+
+        for (int p = 0; p < 2 && y < max_y; p++) {
+            if (skip > 0) {
+                skip--;
+                continue;
+            }
+            char pbuf[128];
+            uint32_t col = dim;
+            int didx = (int)c->port_dev_idx[p];
+            if (didx >= 0 && didx < a->uhci.dev_count) {
+                const UhciUsbDev *d = &a->uhci.devs[didx];
+                const char *tag = d->is_bt_hci
+                    ? ((d->vid == 0x0A5Cu && d->pid == 0x201Eu) ? " [BMDC-3]" : " [BT HCI]")
+                    : (d->dev_class == 0x09u ? " [HUB]" : "");
+                snprintf(pbuf, sizeof(pbuf),
+                         "  P%d [%04X] %s %04X:%04X rev %04X %02X:%02X:%02X%s%s",
+                         p, c->portsc[p], d->low_speed ? "LS" : "FS",
+                         d->vid, d->pid, d->bcd_dev,
+                         d->dev_class, d->dev_sub, d->dev_proto,
+                         tag, d->is_new ? " *NEW*" : "");
+                col = d->is_new ? COL_NEW_GREEN : (d->is_bt_hci ? accent : fg);
+            } else if (c->portsc[p] & 0x0001u) {
+                snprintf(pbuf, sizeof(pbuf), "  P%d [%04X] connected (enum fail TD=%08X)",
+                         p, c->portsc[p], (unsigned)a->uhci.last_td_ctrl);
+                col = 0x00F59E0Bu;
+            } else {
+                snprintf(pbuf, sizeof(pbuf), "  P%d [%04X] empty", p, c->portsc[p]);
+            }
+            g_os->gfx_draw_string_trunc(cx + 14, y, pbuf, col, max_chars);
+            y += ROW_H;
+        }
+    }
+
+    g_os->gfx_draw_string_trunc(cx + 14, cy + py + ph - 18,
+        "Plug USB dongle in anytime - ports auto-detect every 250ms (W=Watch New)",
+        dim, max_chars);
+}
+
 static void app_draw(uint32_t ctx, int cx, int cy, int cw, int ch) {
     (void)ctx;
     BtProbeApp *a = g_app;
@@ -175,28 +287,32 @@ static void app_draw(uint32_t ctx, int cx, int cy, int cw, int ch) {
     g_os->gfx_fill_rect(cx, cy, cw, ch, bg);
 
     /* Toolbar buttons */
-    g_os->ui_draw_btn(8,   6, 76, 24, "Re-Probe", 0);
-    g_os->ui_draw_btn(90,  6, 76, 24, a->hci.scanning ? "Stop" : "Scan BT", a->hci.scanning ? 1 : 0);
-    g_os->ui_draw_btn(172, 6, 76, 24, "Save Log", 0);
+    g_os->ui_draw_btn(8,   6, 68, 24, "Re-Probe", 0);
+    g_os->ui_draw_btn(82,  6, 78, 24, "Watch New", a->uhci.watching ? 1 : 0);
+    g_os->ui_draw_btn(166, 6, 66, 24, a->hci.scanning ? "Stop" : "Scan BT", a->hci.scanning ? 1 : 0);
+    g_os->ui_draw_btn(238, 6, 68, 24, "Save Log", 0);
 
-    int tab2_x = cw - 92;
-    int tab1_x = tab2_x - 82;
-    g_os->ui_draw_btn(tab1_x, 6, 76, 24, "Devices", a->tab == 0 ? 1 : 0);
-    g_os->ui_draw_btn(tab2_x, 6, 84, 24, "USB & Log", a->tab == 1 ? 1 : 0);
+    int tab3_x = cw - 52;
+    int tab2_x = tab3_x - 74;
+    int tab1_x = tab2_x - 84;
+    g_os->ui_draw_btn(tab1_x, 6, 78, 24, "USB Watch", a->tab == 0 ? 1 : 0);
+    g_os->ui_draw_btn(tab2_x, 6, 68, 24, "BT Devs",   a->tab == 1 ? 1 : 0);
+    g_os->ui_draw_btn(tab3_x, 6, 44, 24, "Log",       a->tab == 2 ? 1 : 0);
 
     /* Hardware Info Card */
     g_os->ui_draw_panel(8, 36, cw - 16, 46);
-    char line1[96], line2[96];
+    char line1[112], line2[112];
     if (a->uhci.bt_dev_idx >= 0 && a->uhci.bt_dev_idx < a->uhci.dev_count) {
         const UhciUsbDev *bt = &a->uhci.devs[a->uhci.bt_dev_idx];
         const UhciController *c = &a->uhci.ctrls[bt->ctrl_idx];
-        snprintf(line1, sizeof(line1), "UHCI %04X:%04X P%d | %04X:%04X rev %04X | %s %02X:%02X:%02X%s",
+        snprintf(line1, sizeof(line1), "UHCI %04X:%04X P%d | %04X:%04X rev %04X | %s %02X:%02X:%02X%s%s",
                  c->vid, c->pid, bt->port, bt->vid, bt->pid, bt->bcd_dev,
                  bt->low_speed ? "1.5Mbps" : "12Mbps",
                  bt->dev_class, bt->dev_sub, bt->dev_proto,
+                 bt->is_new ? " *NEW*" : "",
                  a->uhci.sim_mode ? " [SIM]" : "");
     } else {
-        snprintf(line1, sizeof(line1), "No USB BT HCI dongle found (see USB & Log)");
+        snprintf(line1, sizeof(line1), "No USB BT HCI dongle yet - plug in or check USB Watch");
     }
 
     if (a->hci.ready) {
@@ -227,7 +343,8 @@ static void app_draw(uint32_t ctx, int cx, int cy, int cw, int ch) {
     if (max_chars < 20) max_chars = 20;
 
     if (a->tab == 0) {
-        /* Devices table */
+        draw_usb_watch(a, cx, cy, cw, py, ph, max_chars);
+    } else if (a->tab == 1) {
         g_os->gfx_draw_string_trunc(cx + 16, cy + py + 6,
             "MAC Address        RSSI  Type         Name", dim, max_chars);
         g_os->gfx_hline(cx + 12, cy + py + 22, cw - 24, 0x00243040u);
@@ -268,7 +385,6 @@ static void app_draw(uint32_t ctx, int cx, int cy, int cw, int ch) {
             }
         }
     } else {
-        /* USB & Log view */
         int rows = (ph - 12) / ROW_H;
         if (rows < 1) rows = 1;
         int max_scroll = a->log_count - rows;
@@ -284,7 +400,7 @@ static void app_draw(uint32_t ctx, int cx, int cy, int cw, int ch) {
         }
     }
 
-    g_os->ui_draw_status_bar(a->status, "UHCI + HCI v0.1");
+    g_os->ui_draw_status_bar(a->status, "UHCI + HCI v0.2");
 }
 
 static void app_key(uint32_t ctx, uint32_t ch, uint32_t mods) {
@@ -297,15 +413,19 @@ static void app_key(uint32_t ctx, uint32_t ch, uint32_t mods) {
         app_toggle_scan(a);
     } else if (ch == 'r' || ch == 'R') {
         app_run_probe(a);
+    } else if (ch == 'w' || ch == 'W') {
+        app_watch_new(a);
     } else if (ch == 's' || ch == 'S') {
         app_save_log(a);
     } else if (ch == '\t') {
-        a->tab ^= 1;
+        a->tab = (a->tab + 1) % 3;
     } else if (ch == KEY_UP) {
-        if (a->tab == 0 && a->dev_scroll > 0) a->dev_scroll--;
-        else if (a->tab == 1 && a->log_scroll > 0) a->log_scroll--;
+        if (a->tab == 0 && a->usb_scroll > 0) a->usb_scroll--;
+        else if (a->tab == 1 && a->dev_scroll > 0) a->dev_scroll--;
+        else if (a->tab == 2 && a->log_scroll > 0) a->log_scroll--;
     } else if (ch == KEY_DOWN) {
-        if (a->tab == 0) a->dev_scroll++;
+        if (a->tab == 0) a->usb_scroll++;
+        else if (a->tab == 1) a->dev_scroll++;
         else a->log_scroll++;
     } else {
         return;
@@ -320,18 +440,23 @@ static void app_click(uint32_t ctx, int rx, int ry, uint32_t buttons) {
     if (!a) return;
 
     if (ry >= 6 && ry <= 30) {
-        int tab2_x = a->last_w - 92;
-        int tab1_x = tab2_x - 82;
-        if (rx >= 8 && rx <= 84) {
+        int tab3_x = a->last_w - 52;
+        int tab2_x = tab3_x - 74;
+        int tab1_x = tab2_x - 84;
+        if (rx >= 8 && rx <= 76) {
             app_run_probe(a);
-        } else if (rx >= 90 && rx <= 166) {
+        } else if (rx >= 82 && rx <= 160) {
+            app_watch_new(a);
+        } else if (rx >= 166 && rx <= 232) {
             app_toggle_scan(a);
-        } else if (rx >= 172 && rx <= 248) {
+        } else if (rx >= 238 && rx <= 306) {
             app_save_log(a);
-        } else if (rx >= tab1_x && rx <= tab1_x + 76) {
+        } else if (rx >= tab1_x && rx <= tab1_x + 78) {
             a->tab = 0;
-        } else if (rx >= tab2_x && rx <= tab2_x + 84) {
+        } else if (rx >= tab2_x && rx <= tab2_x + 68) {
             a->tab = 1;
+        } else if (rx >= tab3_x && rx <= tab3_x + 44) {
+            a->tab = 2;
         } else {
             return;
         }
@@ -344,6 +469,9 @@ static void app_wheel(uint32_t ctx, int delta) {
     BtProbeApp *a = g_app;
     if (!a) return;
     if (a->tab == 0) {
+        a->usb_scroll -= delta;
+        if (a->usb_scroll < 0) a->usb_scroll = 0;
+    } else if (a->tab == 1) {
         a->dev_scroll -= delta;
         if (a->dev_scroll < 0) a->dev_scroll = 0;
     } else {
@@ -386,6 +514,31 @@ static void app_poll(uint32_t ctx, uint32_t ticks_ms) {
         }
     }
 
+    /* Live USB hotplug & FRNUM polling every 250ms when not mid-BT-inquiry */
+    if (!a->hci.scanning && !a->hci.rnr_active && (ticks_ms - a->last_hp_poll) >= 250u) {
+        a->last_hp_poll = ticks_ms;
+        int hp = uhci_poll_hotplug(&a->uhci);
+        if (hp == 2) {
+            memset(&a->hci, 0, sizeof(a->hci));
+            if (hci_init_radio(&a->hci, &a->uhci, app_log, a) == 0) {
+                snprintf(a->status, sizeof(a->status), "Hotplug BT HCI ready! Click Scan BT");
+            } else {
+                snprintf(a->status, sizeof(a->status), "Hotplug BT seen, HCI init failed");
+            }
+            dirty = 1;
+        } else if (hp == 1) {
+            if (a->uhci.bt_dev_idx < 0) {
+                memset(&a->hci, 0, sizeof(a->hci));
+                snprintf(a->status, sizeof(a->status), "USB changed - no BT HCI attached");
+            } else {
+                snprintf(a->status, sizeof(a->status), "New USB device detected!");
+            }
+            dirty = 1;
+        } else if (a->tab == 0) {
+            dirty = 1; /* keep FRNUM ticking live on USB Watch tab */
+        }
+    }
+
     if (dirty || (a->hci.scanning && (ticks_ms - a->last_poll_redraw) >= 250u)) {
         a->last_poll_redraw = ticks_ms;
         g_os->request_redraw();
@@ -411,6 +564,7 @@ int app_init(const HackABI *os, HackAppVTable *vt, uint32_t slot_id) {
 
     g_app->last_w = 620;
     g_app->last_h = 460;
+    g_app->last_hp_poll = os->ticks_ms();
     app_run_probe(g_app);
 
     vt->on_draw  = app_draw;
