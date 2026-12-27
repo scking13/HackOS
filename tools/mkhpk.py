@@ -372,7 +372,32 @@ def link_elf32_pie(obj_list, entry_name: str) -> bytes:
             raise ValueError(f"{objs[oi]['label']}: Symbol '{sym['name']}' in unallocated section {sym['shndx']}")
         return sec_vaddr[(oi, sym["shndx"])] + sym["value"]
 
-    # Apply relocations across all objects
+    # Apply relocations across all objects (collect all undefined symbols first)
+    undefined_syms = set()
+    for oi, obj in enumerate(objs):
+        raw = obj["bytes"]
+        for rs in obj["sections"]:
+            if rs["type"] != SHT_REL or (oi, rs["info"]) not in sec_vaddr:
+                continue
+            n_rel = rs["size"] // 8
+            for i in range(n_rel):
+                r_off, r_info = struct.unpack_from("<II", raw, rs["offset"] + i * 8)
+                r_sym = r_info >> 8
+                r_type = r_info & 0xFF
+                if r_type == R_386_NONE:
+                    continue
+                sym = obj["syms"][r_sym]
+                if sym["shndx"] == SHN_ABS:
+                    continue
+                if sym["shndx"] in (SHN_UNDEF, SHN_COMMON):
+                    if sym["name"] not in global_syms:
+                        undefined_syms.add(sym["name"])
+                elif (oi, sym["shndx"]) not in sec_vaddr and sym["name"] not in global_syms:
+                    undefined_syms.add(sym["name"])
+    if undefined_syms:
+        names = ", ".join(sorted(undefined_syms))
+        raise ValueError(f"Undefined symbol(s) ({len(undefined_syms)}): {names}")
+
     dyn_rel_entries = []
     for oi, obj in enumerate(objs):
         raw = obj["bytes"]

@@ -1637,7 +1637,7 @@ double pow(double x, double y) {
 float powf(float x, float y) { return (float)pow((double)x, (double)y); }
 
 /* --- 32-bit libgcc helpers (freestanding i386) --- */
-#if !defined(__x86_64__) && !defined(_WIN64)
+#if (!defined(__x86_64__) && !defined(_WIN64)) || defined(HACKLIBC_CHECK_LIBGCC32)
 uint64_t __udivmoddi4(uint64_t num, uint64_t den, uint64_t *rem_p) {
     uint64_t quot = 0, qbit = 1;
     if (den == 0) { if (rem_p) *rem_p = 0; return 0; }
@@ -1649,22 +1649,20 @@ uint64_t __udivmoddi4(uint64_t num, uint64_t den, uint64_t *rem_p) {
     if (rem_p) *rem_p = num;
     return quot;
 }
+int64_t __divmoddi4(int64_t a, int64_t b, int64_t *rem_p) {
+    int neg_q = (a < 0) ^ (b < 0);
+    int neg_r = (a < 0);
+    uint64_t ua = (a < 0) ? (0ULL - (uint64_t)a) : (uint64_t)a;
+    uint64_t ub = (b < 0) ? (0ULL - (uint64_t)b) : (uint64_t)b;
+    uint64_t r = 0;
+    uint64_t q = __udivmoddi4(ua, ub, &r);
+    if (rem_p) *rem_p = neg_r ? (int64_t)(0ULL - r) : (int64_t)r;
+    return neg_q ? (int64_t)(0ULL - q) : (int64_t)q;
+}
 uint64_t __udivdi3(uint64_t a, uint64_t b) { return __udivmoddi4(a, b, NULL); }
 uint64_t __umoddi3(uint64_t a, uint64_t b) { uint64_t r = 0; __udivmoddi4(a, b, &r); return r; }
-int64_t __divdi3(int64_t a, int64_t b) {
-    int neg = 0;
-    uint64_t ua = (a < 0) ? (neg = !neg, (uint64_t)(-a)) : (uint64_t)a;
-    uint64_t ub = (b < 0) ? (neg = !neg, (uint64_t)(-b)) : (uint64_t)b;
-    uint64_t q = __udivmoddi4(ua, ub, NULL);
-    return neg ? -(int64_t)q : (int64_t)q;
-}
-int64_t __moddi3(int64_t a, int64_t b) {
-    int neg = (a < 0);
-    uint64_t ua = neg ? (uint64_t)(-a) : (uint64_t)a;
-    uint64_t ub = (b < 0) ? (uint64_t)(-b) : (uint64_t)b;
-    uint64_t r = 0; __udivmoddi4(ua, ub, &r);
-    return neg ? -(int64_t)r : (int64_t)r;
-}
+int64_t __divdi3(int64_t a, int64_t b) { return __divmoddi4(a, b, NULL); }
+int64_t __moddi3(int64_t a, int64_t b) { int64_t r = 0; __divmoddi4(a, b, &r); return r; }
 uint64_t __ashldi3(uint64_t a, int b) {
     if (b >= 64) return 0;
     if (b <= 0) return a;
@@ -1696,5 +1694,67 @@ int __popcountsi2(unsigned int x) {
     int c = 0;
     while (x) { x &= (x - 1); c++; }
     return c;
+}
+int __popcountdi2(uint64_t x) {
+    return __popcountsi2((unsigned int)x) + __popcountsi2((unsigned int)(x >> 32));
+}
+int __clzsi2(unsigned int x) {
+    int n = 0;
+    if (x == 0) return 32;
+    while ((x & 0x80000000u) == 0) { x <<= 1; n++; }
+    return n;
+}
+int __clzdi2(uint64_t x) {
+    unsigned int hi = (unsigned int)(x >> 32);
+    return hi ? __clzsi2(hi) : (32 + __clzsi2((unsigned int)x));
+}
+int __ctzsi2(unsigned int x) {
+    int n = 0;
+    if (x == 0) return 32;
+    while ((x & 1u) == 0) { x >>= 1; n++; }
+    return n;
+}
+int __ctzdi2(uint64_t x) {
+    unsigned int lo = (unsigned int)x;
+    return lo ? __ctzsi2(lo) : (32 + __ctzsi2((unsigned int)(x >> 32)));
+}
+int __ffssi2(int x) { return x ? (__ctzsi2((unsigned int)x) + 1) : 0; }
+int __ffsdi2(int64_t x) { return x ? (__ctzdi2((uint64_t)x) + 1) : 0; }
+int __paritysi2(unsigned int x) { return __popcountsi2(x) & 1; }
+int __paritydi2(uint64_t x) { return __popcountdi2(x) & 1; }
+uint32_t __bswapsi2(uint32_t x) {
+    return ((x & 0x000000FFu) << 24) |
+           ((x & 0x0000FF00u) << 8)  |
+           ((x & 0x00FF0000u) >> 8)  |
+           ((x & 0xFF000000u) >> 24);
+}
+uint64_t __bswapdi2(uint64_t x) {
+    return ((uint64_t)__bswapsi2((uint32_t)x) << 32) |
+           (uint64_t)__bswapsi2((uint32_t)(x >> 32));
+}
+uint64_t __fixunsdfdi(double a) {
+    if (a <= 0.0) return 0;
+    if (a >= 9223372036854775808.0) {
+        return (uint64_t)(int64_t)(a - 9223372036854775808.0) | 0x8000000000000000ULL;
+    }
+    return (uint64_t)(int64_t)a;
+}
+uint64_t __fixunssfdi(float a) {
+    return __fixunsdfdi((double)a);
+}
+uint64_t __fixunsxfdi(long double a) {
+    if (a <= 0.0L) return 0;
+    if (a >= 9223372036854775808.0L) {
+        return (uint64_t)(int64_t)(a - 9223372036854775808.0L) | 0x8000000000000000ULL;
+    }
+    return (uint64_t)(int64_t)a;
+}
+double __floatundidf(uint64_t a) {
+    int64_t s = (int64_t)a;
+    double d = (double)s;
+    return (s < 0) ? (d + 18446744073709551616.0) : d;
+}
+float __floatundisf(uint64_t a) {
+    return (float)__floatundidf(a);
 }
 #endif
