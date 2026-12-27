@@ -470,9 +470,58 @@ def main():
 
     def t_doom():
         m = MockOS()
-        run_gui("doom.dll", m, 644, 446)
-        assert any("DOOM" in s for s in m.strings), f"strings={m.strings}"
-        return f"WAD picker init/draw/close OK (leaked={len(m.allocs)})"
+        m.vfs["doom1.wad"] = bytearray(b"BAD!")
+        lib = ctypes.CDLL(os.path.join(DLL_DIR, "doom.dll"))
+        fn = lib.app_init
+        fn.argtypes = [ctypes.POINTER(HackABI), ctypes.POINTER(HackAppVTable), ctypes.c_uint32]
+        fn.restype = ctypes.c_int
+        vt = HackAppVTable()
+        rc = fn(ctypes.byref(m.abi), ctypes.byref(vt), 0)
+        assert rc == 0, f"app_init returned {rc}"
+        assert vt.on_poll and vt.on_wheel, "expected on_poll and on_wheel wired"
+        vt.on_draw(0, 0, 0, 648, 454)
+        for lbl in ("MENU", "SAVE", "LOAD", "RUN", "GAM", "PAUSE"):
+            assert lbl in m.strings, f"missing toolbar btn {lbl}: {m.strings}"
+
+        # 1) Verify HackOS KEY_ENTER (0x0A) launches WAD from browser
+        vt.on_key(0, 0x0A, 0)
+        vt.on_draw(0, 0, 0, 648, 454)
+        assert any("Loading doom1.wad" in s for s in m.strings), f"Enter failed to launch WAD: {m.strings[-5:]}"
+
+        # 2) Verify setjmp guard catches bad-WAD exit() cleanly without crashing
+        vt.on_poll(0, m.ticks + 100)
+        vt.on_draw(0, 0, 0, 648, 454)
+        assert any("DOOM error" in s for s in m.strings), f"expected guarded error msg: {m.strings[-5:]}"
+
+        # 3) Verify in-game KEY_ENTER (0x0A) -> DOOM KEY_ENTER (13) with timed key hold & release
+        lib.map_key.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+        lib.map_key.restype = ctypes.c_ubyte
+        lib.press_doom_key.argtypes = [ctypes.c_ubyte, ctypes.c_uint32]
+        lib.press_doom_key.restype = None
+        lib.DG_GetKey.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ubyte)]
+        lib.DG_GetKey.restype = ctypes.c_int
+
+        hold = ctypes.c_uint32(0)
+        dk = lib.map_key(0x0A, ctypes.byref(hold))
+        assert dk == 13 and hold.value == 70, f"expected KEY_ENTER(13, 70ms), got ({dk}, {hold.value})"
+        dk_cr = lib.map_key(0x0D, ctypes.byref(hold))
+        assert dk_cr == 13, f"expected CR->13, got {dk_cr}"
+
+        lib.press_doom_key(dk, hold.value)
+        pressed = ctypes.c_int(-1)
+        out_k = ctypes.c_ubyte(0)
+        assert lib.DG_GetKey(ctypes.byref(pressed), ctypes.byref(out_k)) == 1
+        assert pressed.value == 1 and out_k.value == 13, f"expected down(13), got ({pressed.value}, {out_k.value})"
+
+        # At +40 ms key must still be held; at +100 ms key must be released
+        vt.on_poll(0, m.ticks + 40)
+        assert lib.DG_GetKey(ctypes.byref(pressed), ctypes.byref(out_k)) == 0, "key released too early!"
+        vt.on_poll(0, m.ticks + 100)
+        assert lib.DG_GetKey(ctypes.byref(pressed), ctypes.byref(out_k)) == 1
+        assert pressed.value == 0 and out_k.value == 13, f"expected up(13), got ({pressed.value}, {out_k.value})"
+
+        vt.on_close(0)
+        return f"v1.1.0 Enter(0x0A->13), hold/release, bad-WAD guard, toolbar OK (leaked={len(m.allocs)})"
 
     def t_life95():
         m = MockOS()

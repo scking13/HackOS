@@ -125,7 +125,7 @@ static inline int fbh_browser_key(FbhState *st, uint32_t ch, char *out_selected,
         if (st->sel_idx >= st->scroll + 8) st->scroll = st->sel_idx - 7;
         return 1;
     }
-    if (ch == KEY_ENTER && st->file_count > 0) {
+    if ((ch == KEY_ENTER || ch == '\r') && st->file_count > 0) {
         strncpy(out_selected, st->files[st->sel_idx].name, max_len - 1);
         out_selected[max_len - 1] = '\0';
         return 2;
