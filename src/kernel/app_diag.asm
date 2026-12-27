@@ -67,8 +67,7 @@ diag_handle_click:
     jl .done
     cmp eax, 126
     jge .chk_reboot
-    mov esi, melody_boot
-    call sound_play_melody
+    call sound_play_boot_ambient
     jmp .done
 .chk_reboot:
     cmp eax, 140
@@ -947,110 +946,31 @@ diag_handle_key:
     jne .done
     cmp byte [diag_wf_focus], 0
     je .done
-
-    ; OS-wide Clipboard: Ctrl+C (0x03), Ctrl+X (0x18), Ctrl+V (0x16)
-    cmp al, 0x03
-    je .clip_copy
-    cmp al, 0x18
-    je .clip_cut
-    cmp al, 0x16
-    je .clip_paste
-
+    cmp al, 27                          ; Esc unfocuses Wi-Fi fields
+    je .esc
     cmp al, 9                           ; Tab toggles SSID <-> Pass
     je .toggle_focus
     cmp al, 10                          ; Enter: SSID->Pass, Pass->Save & Connect
     je .enter
-    cmp al, 8                           ; Backspace
-    je .bs
-    cmp al, 32
-    jb .done
-    cmp al, 126
-    ja .done
-    jmp .diag_ins_char
-
-.clip_copy:
-    mov esi, wifi_ssid
     cmp byte [diag_wf_focus], 2
-    jne .cc_go
-    mov esi, wifi_pass
-.cc_go:
-    call sys_clip_copy_z
-    jmp .done
-
-.clip_cut:
-    cmp byte [diag_wf_focus], 2
-    je .cx_pw
-    mov esi, wifi_ssid
-    call sys_clip_copy_z
-    mov byte [wifi_ssid], 0
-    mov dword [wifi_ssid_len], 0
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.cx_pw:
-    mov esi, wifi_pass
-    call sys_clip_copy_z
-    mov byte [wifi_pass], 0
-    mov dword [wifi_pass_len], 0
-    mov byte [gui_full_dirty], 1
-    jmp .done
-
-.clip_paste:
-    cmp byte [diag_wf_focus], 2
-    je .cp_pw
+    je .key_pw
     mov edi, wifi_ssid
     mov ebx, wifi_ssid_len
+    xor edx, edx
     mov ecx, 32
-    call sys_clip_paste_line
+    xor esi, esi
+    call ui_line_key
     jmp .done
-.cp_pw:
+.key_pw:
     mov edi, wifi_pass
     mov ebx, wifi_pass_len
+    xor edx, edx
     mov ecx, 63
-    call sys_clip_paste_line
+    xor esi, esi
+    call ui_line_key
     jmp .done
-
-.diag_ins_char:
-
-    cmp byte [diag_wf_focus], 1
-    jne .app_pw
-    mov ecx, [wifi_ssid_len]
-    cmp ecx, 32
-    jae .done
-    mov [wifi_ssid + ecx], al
-    inc ecx
-    mov byte [wifi_ssid + ecx], 0
-    mov [wifi_ssid_len], ecx
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.app_pw:
-    mov ecx, [wifi_pass_len]
-    cmp ecx, 63
-    jae .done
-    mov [wifi_pass + ecx], al
-    inc ecx
-    mov byte [wifi_pass + ecx], 0
-    mov [wifi_pass_len], ecx
-    mov byte [gui_full_dirty], 1
-    jmp .done
-
-.bs:
-    cmp byte [diag_wf_focus], 1
-    jne .bs_pw
-    mov ecx, [wifi_ssid_len]
-    test ecx, ecx
-    jz .done
-    dec ecx
-    mov byte [wifi_ssid + ecx], 0
-    mov [wifi_ssid_len], ecx
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.bs_pw:
-    mov ecx, [wifi_pass_len]
-    test ecx, ecx
-    jz .done
-    dec ecx
-    mov byte [wifi_pass + ecx], 0
-    mov [wifi_pass_len], ecx
+.esc:
+    mov byte [diag_wf_focus], 0
     mov byte [gui_full_dirty], 1
     jmp .done
 
@@ -1073,6 +993,20 @@ diag_handle_key:
     mov byte [gui_full_dirty], 1
 .done:
     popad
+    ret
+
+diag_clear_input:
+    cmp byte [diag_wf_focus], 1
+    jne .dci_pw
+    mov byte [wifi_ssid], 0
+    mov dword [wifi_ssid_len], 0
+    ret
+.dci_pw:
+    cmp byte [diag_wf_focus], 2
+    jne .dci_d
+    mov byte [wifi_pass], 0
+    mov dword [wifi_pass_len], 0
+.dci_d:
     ret
 
 ; ----------------------------------------------------------------------------
@@ -1177,66 +1111,17 @@ draw_diag_wifi:
     add ebx, 80
     mov ecx, 260
     mov edx, 22
-    mov esi, COL_WHITE
-    call gfx_fill_rect
-    mov esi, COL_DKGRAY
-    cmp byte [diag_wf_focus], 2
-    jne .pw_out
-    mov esi, [thm_accent]
-.pw_out:
-    call gfx_rect_outline
-    cmp byte [diag_wf_focus], 2
-    jne .pw_txt
-    push eax
-    push ebx
-    push ecx
-    push edx
-    inc eax
-    inc ebx
-    sub ecx, 2
-    sub edx, 2
-    mov esi, [thm_accent]
-    call gfx_rect_outline
-    pop edx
-    pop ecx
-    pop ebx
-    pop eax
-.pw_txt:
-    push eax
-    push ebx
-    add eax, 4
-    add ebx, 3
-    cmp byte [diag_wf_show_pw], 1
-    je .pw_plain
-    mov edi, diag_pw_mask_buf
-    call wifi_format_masked_pass
-    mov esi, diag_pw_mask_buf
-    jmp .pw_draw
-.pw_plain:
     mov esi, wifi_pass
-.pw_draw:
-    mov edi, COL_BLACK
-    call gfx_draw_string
-    ; Caret
+    mov edi, UI_LD_LIGHT
+    cmp byte [diag_wf_show_pw], 1
+    je .pw_no_mask
+    or edi, UI_LD_PASSWORD
+.pw_no_mask:
     cmp byte [diag_wf_focus], 2
-    jne .pw_noc
-    cmp dword [cur_win_active], 1
-    jne .pw_noc
-    cmp byte [cursor_blink], 1
-    jne .pw_noc
-    mov edx, [wifi_pass_len]
-    cmp edx, 30
-    jbe .pw_cl
-    mov edx, 30
-.pw_cl:
-    lea eax, [eax + edx*8]
-    mov ecx, 2
-    mov edx, 16
-    mov esi, COL_BLACK
-    call gfx_fill_rect
-.pw_noc:
-    pop ebx
-    pop eax
+    jne .pw_draw_go
+    or edi, UI_LD_FOCUSED
+.pw_draw_go:
+    call ui_line_draw
 
     mov eax, 352
     mov ebx, 79
@@ -1724,7 +1609,7 @@ str_df_eth_none: db "No Ethernet controller found", 0
 
 str_dp_hdr:     db "B:S    VEND   DEV    DEVICE", 0
 
-str_btn_chime:  db "Test Chime", 0
+str_btn_chime:  db "Boot Sound", 0
 str_btn_reboot: db "Reboot", 0
 str_btn_reprobe: db "ReProbe", 0
 str_btn_calib:   db "Calib", 0

@@ -132,15 +132,28 @@ isr_default:
 
 isr_pic1_spurious:
     push eax
+    mov al, 0x0B                        ; OCW3: read ISR
+    out PIC1_CMD, al
+    in al, PIC1_CMD
+    test al, 0x80                       ; IRQ7 actually in-service?
+    jz .done
     mov al, 0x20
     out PIC1_CMD, al
+.done:
     pop eax
     iretd
 
 isr_pic2_spurious:
     push eax
+    mov al, 0x0B                        ; OCW3: read Slave ISR
+    out PIC2_CMD, al
+    in al, PIC2_CMD
+    test al, 0x80                       ; IRQ15 actually in-service?
+    jz .eoi_m
     mov al, 0x20
     out PIC2_CMD, al
+.eoi_m:
+    mov al, 0x20                        ; Always EOI Master IRQ2 cascade
     out PIC1_CMD, al
     pop eax
     iretd
@@ -242,6 +255,12 @@ isr_exception_common:
     cld
     pushad
     mov ebp, esp
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    call gfx_reset_clip
 
     ; Draw panic panel directly into backbuffer and flush
     mov eax, 80

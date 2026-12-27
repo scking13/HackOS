@@ -1022,6 +1022,7 @@ web_render_html:
     mov byte [wb_in_style], 0
     mov byte [wb_in_script], 0
     mov byte [wb_in_select], 0
+    mov dword [wb_cur_select_ctrl], -1
     mov byte [wb_in_textarea], 0
     mov byte [wb_center], 0
     mov byte [wb_line_centered], 0
@@ -1058,6 +1059,8 @@ web_render_html:
     call gfx_fill_rect
 
 .start_parse:
+    mov byte [wb_in_noscript], 0
+    mov dword [js_hitbox_cnt], 0
     mov esi, [html_body_ptr]
     test esi, esi
     jz .done
@@ -1068,6 +1071,24 @@ web_render_html:
     jz .done
 
     ; Skip HTML comment <!-- ... -->
+    cmp byte [wb_in_script], 1
+    jne .chk_html_cmt
+    ; Inside <script>: ONLY look for </script (so '<' in JS code never breaks HTML!)
+    cmp al, '<'
+    jne .next_ch
+    cmp byte [esi + 1], '/'
+    jne .next_ch
+    push esi
+    add esi, 2
+    mov edi, str_wb_tg_script
+    call web_tag_match_ci
+    pop esi
+    jnc .next_ch
+    mov byte [wb_in_script], 0
+    add esi, 2
+    jmp .skip_end
+
+.chk_html_cmt:
     cmp al, '<'
     jne .not_tag
     cmp byte [esi + 1], '!'
@@ -1115,6 +1136,8 @@ web_render_html:
     cmp byte [wb_in_style], 0
     jne .next_ch
     cmp byte [wb_in_script], 0
+    jne .next_ch
+    cmp byte [wb_in_noscript], 0
     jne .next_ch
     cmp byte [wb_in_select], 0
     jne .next_ch
@@ -1378,6 +1401,19 @@ web_render_html:
     mov edi, str_wb_tg_script
     call web_tag_match_ci
     jc .t_script
+    mov edi, str_wb_tg_noscript
+    call web_tag_match_ci
+    jc .t_noscript
+    ; Skip raw modern tags whose inner markup would dump XML/garbage as text
+    mov edi, str_wb_tg_svg
+    call web_tag_match_ci
+    jc .t_noscript_always
+    mov edi, str_wb_tg_template
+    call web_tag_match_ci
+    jc .t_noscript_always
+    mov edi, str_wb_tg_canvas
+    call web_tag_match_ci
+    jc .t_noscript_always
     cmp byte [wb_in_head], 0
     jne .skip_end
     cmp byte [wb_in_style], 0
@@ -1446,6 +1482,7 @@ web_render_html:
     jnc .chk_dn
     call web_record_anchor
 .chk_dn:
+    xor dl, dl                          ; web_get_attr(id=) clobbered DL!
     call web_check_display_none
     jnc .dispatch
     mov dword [wb_hide_depth], 1
@@ -1624,6 +1661,15 @@ web_render_html:
     test dl, dl
     jz .skip_end
     mov byte [wb_in_script], 0
+    jmp .skip_end
+.t_noscript:
+    cmp byte [web_js_enabled], 1
+    jne .skip_end
+.t_noscript_always:
+    mov byte [wb_in_noscript], 1
+    test dl, dl
+    jz .skip_end
+    mov byte [wb_in_noscript], 0
     jmp .skip_end
 
 .t_body:
@@ -2273,7 +2319,27 @@ web_render_html:
     test dl, dl
     jnz .skip_end
     call web_handle_button_tag
+    ; Skip inner text up to </button> so button label isn't rendered twice!
+    call web_skip_tag_end
+.sk_btn_end:
+    mov al, [esi]
+    test al, al
+    jz .loop
+    cmp al, '<'
+    jne .sk_bnx
+    cmp byte [esi + 1], '/'
+    jne .sk_bnx
+    push esi
+    add esi, 2
+    mov edi, str_wb_tg_button
+    call web_tag_match_ci
+    pop esi
+    jnc .sk_bnx
+    add esi, 2
     jmp .skip_end
+.sk_bnx:
+    inc esi
+    jmp .sk_btn_end
 
 .t_select:
     test dl, dl
@@ -2482,6 +2548,9 @@ web_handle_input_tag:
     mov edi, str_wb_v_rst
     call web_str_prefix_ci
     jc .k_rst
+    mov edi, str_wb_v_btn
+    call web_str_prefix_ci
+    jc .k_btn
     pop esi
     jmp .got_kind
 .k_hid:
@@ -2545,8 +2614,21 @@ web_handle_input_tag:
     jmp .got_kind
 .k_rst: pop esi
     mov ebx, WFC_RESET
+    jmp .got_kind
+.k_btn: pop esi
+    mov ebx, WFC_BUTTON
 
 .got_kind:
+    ; Clear WFC_VAL on first parse pass for <input> so stale labels never leak
+    cmp byte [web_form_parsed], 1
+    je .gi_draw
+    mov eax, [wb_ctrl_cur_idx]
+    cmp eax, WEB_MAX_CTRLS
+    jae .gi_draw
+    imul edi, eax, WEB_CTRL_SZ
+    add edi, web_form_ctrls
+    mov byte [edi + WFC_VAL], 0
+.gi_draw:
     call web_alloc_and_draw_ctrl
 .done:
     popad
@@ -2641,7 +2723,63 @@ web_handle_option_tag:
 web_handle_button_tag:
     pushad
     mov ebx, WFC_SUBMIT
+    push esi
+    mov edi, str_wb_at_type
+    call web_get_attr
+    jnc .bt_def
+    mov esi, edx
+    mov edi, str_wb_v_btn
+    call web_str_prefix_ci
+    jc .bt_btn
+    mov edi, str_wb_v_rst
+    call web_str_prefix_ci
+    jc .bt_rst
+    jmp .bt_def
+.bt_btn:
+    mov ebx, WFC_BUTTON
+    jmp .bt_def
+.bt_rst:
+    mov ebx, WFC_RESET
+.bt_def:
+    pop esi
+    ; Extract inner text up to </button> into WFC_VAL before drawing!
+    mov eax, [wb_ctrl_cur_idx]
+    cmp eax, WEB_MAX_CTRLS
+    jae .bt_done
+    push eax
+    push esi
+    call web_skip_tag_end
+    imul edi, eax, WEB_CTRL_SZ
+    add edi, web_form_ctrls + WFC_VAL
+    cmp byte [web_form_parsed], 1
+    je .bt_sk_lbl
+    mov ecx, 60
+.bt_lc:
+    mov al, [esi]
+    test al, al
+    jz .bt_ld
+    cmp al, '<'
+    je .bt_ld
+    cmp al, 10
+    je .bt_lx
+    cmp al, 13
+    je .bt_lx
+    test ecx, ecx
+    jz .bt_lx
+    mov [edi], al
+    inc edi
+    dec ecx
+.bt_lx:
+    inc esi
+    jmp .bt_lc
+.bt_ld:
+    mov byte [edi], 0
+.bt_sk_lbl:
+    pop esi
+    pop eax
+    ; Allocate & draw (preserve pre-extracted label if value= absent!)
     call web_alloc_and_draw_ctrl
+.bt_done:
     popad
     ret
 
@@ -2679,7 +2817,14 @@ web_alloc_and_draw_ctrl:
     mov dword [edi + WFC_SEL], 0
     mov dword [edi + WFC_DEF_SEL], 0
     mov byte [edi + WFC_NAME], 0
+    cmp bl, WFC_BUTTON
+    je .skip_val_clr
+    cmp bl, WFC_SUBMIT
+    je .skip_val_clr
+    cmp bl, WFC_RESET
+    je .skip_val_clr
     mov byte [edi + WFC_VAL], 0
+.skip_val_clr:
     mov byte [edi + WFC_DEF_VAL], 0
     mov byte [edi + WFC_LABEL], 0
     ; name=
@@ -3321,6 +3466,28 @@ web_pt_nl:
     mov [wb_cx], eax
     add dword [wb_cy], 16
     ret
+
+web_render_modern:
+    pushad
+    cmp dword [web_mod_w], 0
+    jle .done
+    cmp dword [web_mod_h], 0
+    jle .done
+    mov esi, WEB_MODERN_FRAME
+    mov eax, [web_vp_x]
+    add eax, 2
+    mov ebx, [web_vp_y]
+    add ebx, 2
+    mov ecx, [web_mod_w]
+    mov edx, [web_mod_h]
+    call gfx_blit_argb_clipped
+.done:
+    popad
+    ret
+
+str_wb_tg_svg:      db "svg", 0
+str_wb_tg_template: db "template", 0
+str_wb_tg_canvas:   db "canvas", 0
 
 web_render_direct_image:
     pushad
@@ -4220,6 +4387,7 @@ wb_link_vis:        db 0
 wb_in_head:         db 0
 wb_in_style:        db 0
 wb_in_script:       db 0
+wb_in_noscript:     db 0
 wb_in_select:       db 0
 wb_in_textarea:     db 0
 wb_center:          db 0
@@ -4234,6 +4402,7 @@ str_wb_tg_base:     db "base", 0
 str_wb_tg_head:     db "head", 0
 str_wb_tg_style:    db "style", 0
 str_wb_tg_script:   db "script", 0
+str_wb_tg_noscript: db "noscript", 0
 str_wb_tg_body:     db "body", 0
 str_wb_tg_h1:       db "h1", 0
 str_wb_tg_h2:       db "h2", 0
@@ -4312,6 +4481,7 @@ str_wb_v_chk:       db "checkbox", 0
 str_wb_v_rad:       db "radio", 0
 str_wb_v_sub:       db "submit", 0
 str_wb_v_rst:       db "reset", 0
+str_wb_v_btn:       db "button", 0
 
 str_wb_css_disp:    db "display", 0
 str_wb_css_none:    db "none", 0

@@ -25,6 +25,8 @@ gfx_init:
     mov eax, [screen_w]
     shl eax, 2
     mov [bb_pitch], eax
+    call gfx_reset_clip
+    mov dword [gfx_clip_sp], 0
     ret
 
 ; ----------------------------------------------------------------------------
@@ -34,21 +36,21 @@ gfx_fill_rect:
     pushad
     add ecx, eax
     add edx, ebx
-    test eax, eax
+    cmp eax, [gfx_clip_x1]
     jge .cy1
-    xor eax, eax
+    mov eax, [gfx_clip_x1]
 .cy1:
-    test ebx, ebx
+    cmp ebx, [gfx_clip_y1]
     jge .cx2
-    xor ebx, ebx
+    mov ebx, [gfx_clip_y1]
 .cx2:
-    cmp ecx, [screen_w]
+    cmp ecx, [gfx_clip_x2]
     jle .cy2
-    mov ecx, [screen_w]
+    mov ecx, [gfx_clip_x2]
 .cy2:
-    cmp edx, [screen_h]
+    cmp edx, [gfx_clip_y2]
     jle .ok
-    mov edx, [screen_h]
+    mov edx, [gfx_clip_y2]
 .ok:
     sub ecx, eax
     jle .done
@@ -270,7 +272,7 @@ gfx_hgradient_rect:
     add ebp, edx                        ; y2
     mov [gr_y2], ebp
 
-    xor eax, eax
+    mov eax, [gfx_clip_x1]
     cmp [gr_x], eax
     jge .hg_cx1_ok
     mov [gr_cx1], eax
@@ -279,7 +281,7 @@ gfx_hgradient_rect:
     mov eax, [gr_x]
     mov [gr_cx1], eax
 .hg_cy1:
-    xor eax, eax
+    mov eax, [gfx_clip_y1]
     cmp [gr_y], eax
     jge .hg_cy1_ok
     mov [gr_cy1], eax
@@ -288,7 +290,7 @@ gfx_hgradient_rect:
     mov eax, [gr_y]
     mov [gr_cy1], eax
 .hg_cx2:
-    mov eax, [screen_w]
+    mov eax, [gfx_clip_x2]
     cmp [gr_x2], eax
     jle .hg_cx2_ok
     mov [gr_cx2], eax
@@ -297,7 +299,7 @@ gfx_hgradient_rect:
     mov eax, [gr_x2]
     mov [gr_cx2], eax
 .hg_cy2:
-    mov eax, [screen_h]
+    mov eax, [gfx_clip_y2]
     cmp [gr_y2], eax
     jle .hg_cy2_ok
     mov [gr_cy2], eax
@@ -458,7 +460,7 @@ gfx_vgradient_rect:
     add ebp, edx
     mov [gr_y2], ebp
 
-    xor eax, eax
+    mov eax, [gfx_clip_x1]
     cmp [gr_x], eax
     jge .vg_cx1_ok
     mov [gr_cx1], eax
@@ -467,7 +469,7 @@ gfx_vgradient_rect:
     mov eax, [gr_x]
     mov [gr_cx1], eax
 .vg_cy1:
-    xor eax, eax
+    mov eax, [gfx_clip_y1]
     cmp [gr_y], eax
     jge .vg_cy1_ok
     mov [gr_cy1], eax
@@ -476,7 +478,7 @@ gfx_vgradient_rect:
     mov eax, [gr_y]
     mov [gr_cy1], eax
 .vg_cx2:
-    mov eax, [screen_w]
+    mov eax, [gfx_clip_x2]
     cmp [gr_x2], eax
     jle .vg_cx2_ok
     mov [gr_cx2], eax
@@ -485,7 +487,7 @@ gfx_vgradient_rect:
     mov eax, [gr_x2]
     mov [gr_cx2], eax
 .vg_cy2:
-    mov eax, [screen_h]
+    mov eax, [gfx_clip_y2]
     cmp [gr_y2], eax
     jle .vg_cy2_ok
     mov [gr_cy2], eax
@@ -648,6 +650,36 @@ gfx_shadow_rect:
     dec edx
     jnz .sh_row
 .sh_done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; gfx_draw_window_shadow: fast L-strip drop shadow around opaque rect
+;   Input: EAX=x, EBX=y, ECX=w, EDX=h (darkens ONLY exposed 4px right/bottom)
+; ----------------------------------------------------------------------------
+gfx_draw_window_shadow:
+    pushad
+    ; Right strip: (x+w, y+4, 4, h-4)
+    push eax
+    push ebx
+    push ecx
+    push edx
+    add eax, ecx
+    add ebx, 4
+    mov ecx, 4
+    sub edx, 4
+    jle .ws_bot
+    call gfx_shadow_rect
+.ws_bot:
+    pop edx
+    pop ecx
+    pop ebx
+    pop eax
+    ; Bottom strip: (x+4, y+h, w, 4)
+    add eax, 4
+    add ebx, edx
+    mov edx, 4
+    call gfx_shadow_rect
     popad
     ret
 
@@ -916,70 +948,77 @@ gfx_draw_line:
     ret
 
 ; ----------------------------------------------------------------------------
-; gfx_draw_char: EAX=x, EBX=y, CL=char, ESI=fg_color
+; gfx_draw_char: EAX=x, EBX=y, CL=char, ESI=fg_color (fast clip-aware path)
 ; ----------------------------------------------------------------------------
 gfx_draw_char:
     pushad
-    cmp eax, [screen_w]
+    cmp eax, [gfx_clip_x2]
     jge .done
-    cmp ebx, [screen_h]
+    cmp ebx, [gfx_clip_y2]
     jge .done
     lea edx, [eax + 8]
-    test edx, edx
+    cmp edx, [gfx_clip_x1]
     jle .done
     lea edx, [ebx + 16]
-    test edx, edx
+    cmp edx, [gfx_clip_y1]
     jle .done
 
     movzx edx, cl
     shl edx, 4
     add edx, [font_addr]
     mov [char_x], eax
-    mov [char_y], ebx
     mov [char_fg], esi
     mov [char_glyph], edx
 
-    xor ecx, ecx
-.row_loop:
-    mov eax, [char_y]
-    add eax, ecx
-    test eax, eax
-    jl .next_row
-    cmp eax, [screen_h]
+    ; Pre-clip row range [start_row .. end_row)
+    xor ecx, ecx                        ; start_row = 0
+    mov eax, [gfx_clip_y1]
+    sub eax, ebx
+    jle .sr_ok
+    mov ecx, eax
+.sr_ok:
+    mov edx, 16                         ; end_row = 16
+    mov eax, [gfx_clip_y2]
+    sub eax, ebx
+    cmp eax, edx
+    jge .er_ok
+    mov edx, eax
+.er_ok:
+    cmp ecx, edx
     jge .done
 
-    mov edi, eax
-    imul edi, [bb_pitch]
-    add edi, BACKBUF_ADDR
-
+    ; Compute initial backbuffer row pointer ONCE, step by bb_pitch each row
+    lea eax, [ebx + ecx]
+    imul eax, [bb_pitch]
+    lea edi, [eax + BACKBUF_ADDR]
+    mov ebp, [char_fg]
+    push edx                            ; [esp] = end_row
+.row_loop:
     mov esi, [char_glyph]
     mov al, [esi + ecx]
     test al, al
     jz .next_row
-
-    xor ebx, ebx
-.col_loop:
     mov edx, [char_x]
-    add edx, ebx
-    test edx, edx
-    jl .next_col
-    cmp edx, [screen_w]
-    jge .next_row
+    mov bl, 8
+.col_loop:
     test al, 0x80
     jz .next_col
-    push eax
-    mov eax, [char_fg]
-    mov [edi + edx*4], eax
-    pop eax
+    cmp edx, [gfx_clip_x1]
+    jl .next_col
+    cmp edx, [gfx_clip_x2]
+    jge .next_row
+    mov [edi + edx*4], ebp
 .next_col:
     shl al, 1
-    inc ebx
-    cmp ebx, 8
-    jb .col_loop
+    inc edx
+    dec bl
+    jnz .col_loop
 .next_row:
+    add edi, [bb_pitch]
     inc ecx
-    cmp ecx, 16
+    cmp ecx, [esp]
     jb .row_loop
+    pop edx
 .done:
     popad
     ret
@@ -1073,12 +1112,125 @@ GFX_ST_ITALIC   equ 2
 GFX_ST_2X       equ 4
 GFX_ST_CLIP     equ 8
 
-; gfx_set_clip: EAX=x1, EBX=y1, ECX=x2, EDX=y2
+; gfx_reset_clip: resets active clip rect to full screen
+gfx_reset_clip:
+    mov dword [gfx_clip_x1], 0
+    mov dword [gfx_clip_y1], 0
+    push eax
+    mov eax, [screen_w]
+    mov [gfx_clip_x2], eax
+    mov eax, [screen_h]
+    mov [gfx_clip_y2], eax
+    pop eax
+    ret
+
+; gfx_set_clip: EAX=x1, EBX=y1, ECX=x2, EDX=y2 (clamped to screen bounds)
 gfx_set_clip:
+    push eax
+    push ebx
+    push ecx
+    push edx
+    test eax, eax
+    jge .x1_ok
+    xor eax, eax
+.x1_ok:
+    test ebx, ebx
+    jge .y1_ok
+    xor ebx, ebx
+.y1_ok:
+    cmp ecx, [screen_w]
+    jle .x2_ok
+    mov ecx, [screen_w]
+.x2_ok:
+    cmp edx, [screen_h]
+    jle .y2_ok
+    mov edx, [screen_h]
+.y2_ok:
     mov [gfx_clip_x1], eax
     mov [gfx_clip_y1], ebx
     mov [gfx_clip_x2], ecx
     mov [gfx_clip_y2], edx
+    pop edx
+    pop ecx
+    pop ebx
+    pop eax
+    ret
+
+; gfx_push_clip: saves current clip rect and intersects with (EAX,EBX,ECX,EDX)
+gfx_push_clip:
+    push eax
+    push ebx
+    push ecx
+    push edx
+    push esi
+    mov esi, [gfx_clip_sp]
+    cmp esi, 4
+    jae .pc_skip_save
+    shl esi, 4
+    push eax
+    mov eax, [gfx_clip_x1]
+    mov [gfx_clip_stack + esi + 0], eax
+    mov eax, [gfx_clip_y1]
+    mov [gfx_clip_stack + esi + 4], eax
+    mov eax, [gfx_clip_x2]
+    mov [gfx_clip_stack + esi + 8], eax
+    mov eax, [gfx_clip_y2]
+    mov [gfx_clip_stack + esi + 12], eax
+    pop eax
+    inc dword [gfx_clip_sp]
+.pc_skip_save:
+    cmp eax, [gfx_clip_x1]
+    jge .ix1
+    mov eax, [gfx_clip_x1]
+.ix1:
+    cmp ebx, [gfx_clip_y1]
+    jge .iy1
+    mov ebx, [gfx_clip_y1]
+.iy1:
+    cmp ecx, [gfx_clip_x2]
+    jle .ix2
+    mov ecx, [gfx_clip_x2]
+.ix2:
+    cmp edx, [gfx_clip_y2]
+    jle .iy2
+    mov edx, [gfx_clip_y2]
+.iy2:
+    mov [gfx_clip_x1], eax
+    mov [gfx_clip_y1], ebx
+    mov [gfx_clip_x2], ecx
+    mov [gfx_clip_y2], edx
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    pop eax
+    ret
+
+; gfx_pop_clip: restores previous clip rect from clip stack
+gfx_pop_clip:
+    push eax
+    push esi
+    mov esi, [gfx_clip_sp]
+    test esi, esi
+    jz .pp_reset
+    dec esi
+    mov [gfx_clip_sp], esi
+    shl esi, 4
+    mov eax, [gfx_clip_stack + esi + 0]
+    mov [gfx_clip_x1], eax
+    mov eax, [gfx_clip_stack + esi + 4]
+    mov [gfx_clip_y1], eax
+    mov eax, [gfx_clip_stack + esi + 8]
+    mov [gfx_clip_x2], eax
+    mov eax, [gfx_clip_stack + esi + 12]
+    mov [gfx_clip_y2], eax
+    pop esi
+    pop eax
+    ret
+.pp_reset:
+    call gfx_reset_clip
+    pop esi
+    pop eax
     ret
 
 ; gfx_draw_char_styled: EAX=x, EBX=y, CL=char, ESI=fg, EDX=style_flags
@@ -1151,6 +1303,44 @@ gfx_draw_char_styled:
     mov [st_shear], eax
 
     xor ecx, ecx                        ; glyph col 0..7
+    cmp dword [st_scale], 1
+    jne .col_l
+    ; Fast inline 1x path (eliminates pushad/imul/rep stosd per glyph pixel)
+    mov ebx, [st_cy]
+    add ebx, ebp
+    cmp ebx, [st_c_y1]
+    jl .next_r
+    cmp ebx, [st_c_y2]
+    jge .next_r
+    imul ebx, [bb_pitch]
+    lea edi, [ebx + BACKBUF_ADDR]
+    mov edx, [st_cx]
+    add edx, [st_shear]
+    mov esi, [st_fg]
+    mov bl, 8
+.col_1x:
+    test byte [st_bits], 0x80
+    jz .nx_1x
+    cmp edx, [st_c_x1]
+    jl .nx_1x_b
+    cmp edx, [st_c_x2]
+    jge .nx_1x_b
+    mov [edi + edx*4], esi
+.nx_1x_b:
+    test dword [st_flags], GFX_ST_BOLD
+    jz .nx_1x
+    lea eax, [edx + 1]
+    cmp eax, [st_c_x1]
+    jl .nx_1x
+    cmp eax, [st_c_x2]
+    jge .nx_1x
+    mov [edi + eax*4], esi
+.nx_1x:
+    shl byte [st_bits], 1
+    inc edx
+    dec bl
+    jnz .col_1x
+    jmp .next_r
 .col_l:
     test byte [st_bits], 0x80
     jz .next_c
@@ -1791,10 +1981,12 @@ pr_stride:  dd 0
 pr_w:       dd 0
 pr_h:       dd 0
 
-gfx_clip_x1: dd 0
-gfx_clip_y1: dd 0
-gfx_clip_x2: dd 1024
-gfx_clip_y2: dd 768
+gfx_clip_x1:    dd 0
+gfx_clip_y1:    dd 0
+gfx_clip_x2:    dd 1024
+gfx_clip_y2:    dd 768
+gfx_clip_sp:    dd 0
+gfx_clip_stack: times 16 dd 0
 st_cx:       dd 0
 st_cy:       dd 0
 st_fg:       dd 0
@@ -1891,9 +2083,9 @@ gfx_blit_argb_scaled:
     jae .done
     mov ebx, [gfx_bs_dy]
     add ebx, ebp
-    test ebx, ebx
+    cmp ebx, [gfx_clip_y1]
     jl .next_row
-    cmp ebx, [screen_h]
+    cmp ebx, [gfx_clip_y2]
     jge .done
 
     ; Compute src row pointer
@@ -1921,10 +2113,10 @@ gfx_blit_argb_scaled:
     cmp eax, [gfx_bs_dw]
     jne .scale_row
     mov eax, [gfx_bs_dx]
-    test eax, eax
+    cmp eax, [gfx_clip_x1]
     jl .scale_row
     add eax, [gfx_bs_dw]
-    cmp eax, [screen_w]
+    cmp eax, [gfx_clip_x2]
     jg .scale_row
     mov esi, [gfx_bs_sr]
     mov ecx, [gfx_bs_dw]
@@ -1940,9 +2132,9 @@ gfx_blit_argb_scaled:
     jae .next_row
     mov eax, [gfx_bs_dx]
     add eax, ecx
-    test eax, eax
+    cmp eax, [gfx_clip_x1]
     jl .c_nx
-    cmp eax, [screen_w]
+    cmp eax, [gfx_clip_x2]
     jge .next_row
     mov eax, edx
     shr eax, 16

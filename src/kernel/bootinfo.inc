@@ -35,6 +35,7 @@
 ;   0x00780000 - 0x00780FFF  (4 KB)   HackFS directory cache (64 x 64 B)
 ;   0x00781000 - 0x00781FFF  (4 KB)   HackFS superblock cache
 ;   0x00782000 - 0x00791FFF  (64 KB)  HackFS file read/write scratch buffer
+;   0x007D8000 - 0x007DFFFF  (32 KB)  TLS 1.3 TX plaintext staging buffer
 ;   0x007E0000 - 0x007E7FFF  (32 KB)  TLS 1.3 handshake transcript buffer
 ;   0x007E8000 - 0x007EDFFF  (24 KB)  TLS 1.3 raw record buffer
 ;   0x007EE000 - 0x007F5FFF  (32 KB)  TLS 1.3 handshake reassembly buffer
@@ -70,11 +71,16 @@
 ;   0x01310000 - 0x0131FFFF  (64 KB)  Hardware Button bindings & raw event ring
 ;   0x01320000 - 0x0132FFFF  (64 KB)  Relocated kernel .bss (KERNEL_BSS_HIGH)
 ;   0x01400000 - 0x0144FFFF  (320 KB) AC'97 BDL + 32x8KB PCM DMA ring buffers
+;   0x01500000 - 0x016FFFFF  (2 MB)   Navigator 95 JavaScript engine arena (JS_RAM_BASE)
 ;   0x01740000 - 0x0177FFFF  (256 KB) MP3 math tables, bit reservoir & filterbank
 ;   0x01780000 - 0x017FFFFF  (512 KB) SMB2 TX/RX buffers, dir table & NTLMv2 work
 ;   0x01800000 - 0x027FFFFF  (16 MB)  Media file / large download buffer (MEDIA_FILE_BUF)
 ;   0x02800000 - 0x037FFFFF  (16 MB)  Decoded 16-bit stereo PCM circular ring (MEDIA_PCM_BUF)
 ;   0x03800000 - 0x03FFFFFF  (8 MB)   H.264 Baseline decoder & MP4 sample arena (H264_RAM_BASE)
+;   0x05000000 - 0x051FFFFF  (2 MB)   hpkg DB, repo index, HTTP staging & menu buffers (PKG_RAM_BASE)
+;   0x05200000 - 0x059FFFFF  (8 MB)   4 dynamic GUI package slots x 2 MB (APP_SLOTS_BASE)
+;   0x05A00000 - 0x05BFFFFF  (2 MB)   Synchronous CLI package execution slot (PKG_CLI_SLOT)
+;   0x06000000 - RAM_END              General-purpose free-list heap (SYS_HEAP_BASE)
 ; ============================================================================
 
 FONT_ADDR       equ 0x00005000
@@ -109,15 +115,20 @@ FS_DIR_BUF      equ 0x00780000
 FS_SUPER_BUF    equ 0x00781000
 FS_IO_BUF       equ 0x00782000
 
+TLS_TX_BUF      equ 0x007D8000
 TLS_TRANSCRIPT  equ 0x007E0000
 TLS_REC_BUF     equ 0x007E8000
 TLS_HS_BUF      equ 0x007EE000
 TLS_DEC_BUF     equ 0x007F6000
 TLS_ENC_BUF     equ 0x007FC000
 
-HTML_BUF_ADDR   equ 0x00800000
-HTML_BODY_BUF   equ 0x00840000
-GEMINI_BUF_ADDR equ 0x00880000
+HTML_BUF_ADDR       equ 0x04400000   ; 1 MB raw HTTP/HTTPS response buffer
+HTML_BODY_BUF       equ 0x04500000   ; 1 MB decoded/gunzipped HTML body
+WEB_MODERN_IMG_RAW  equ 0x04600000   ; 1 MB gzip staging / [Modern] HKWB buffer
+WEB_CSS_EXT_BUF     equ 0x04700000   ; 256 KB external <link rel=stylesheet> buffer
+WEB_MODERN_FRAME    equ 0x04800000   ; 2 MB [Modern] 32-bit ARGB viewport frame
+DOOM_RAM_BASE       equ 0x04000000   ; 4 MB HackDOOM arena (FB/ZBUF/TRIG/TEX/SPR/MAP)
+GEMINI_BUF_ADDR     equ 0x00880000
 NOTE_BUF_ADDR   equ 0x008A0000
 NOTE_CLIP_ADDR  equ 0x008B0000
 NOTE_UNDO_ADDR  equ 0x008C0000
@@ -127,7 +138,7 @@ KERNEL_CLEAN_COPY equ 0x00900000
 IMG_RAW_BUF     equ 0x00980000
 IMG_BODY_BUF    equ 0x009C0000
 IMG_WORK_BUF    equ 0x00A00000
-IMG_CACHE_PIXELS equ 0x00A40000
+IMG_CACHE_PIXELS equ 0x04A00000      ; 4 MB (16 slots x 256 KB)
 
 SSH_TX_BUF      equ 0x00E40000
 SSH_RX_BUF      equ 0x00E50000
@@ -147,6 +158,8 @@ PERF_RAM_BASE      equ 0x01300000
 BTN_RAM_BASE       equ 0x01310000
 KERNEL_BSS_HIGH    equ 0x01320000
 AC97_DMA_BASE      equ 0x01400000
+JS_RAM_BASE        equ 0x01500000
+JS_RAM_END         equ 0x01700000
 MEDIA_FILE_BUF     equ 0x01800000
 MEDIA_FILE_MAX     equ 16777216
 MEDIA_PCM_BUF      equ 0x02800000
@@ -168,6 +181,24 @@ SMB_DIR_TABLE      equ (SMB_RAM_BASE + 0x20000)
 SMB_WORK_BUF       equ (SMB_RAM_BASE + 0x28000)
 SMB_HOST_TABLE     equ (SMB_RAM_BASE + 0x38000)
 SMB_SHARE_TABLE    equ (SMB_RAM_BASE + 0x3A000)
+
+; Package Manager (hpkg), Dynamic App Slots & Tier 2 Free-List Heap
+PKG_RAM_BASE       equ 0x05000000
+PKG_DB_BUF         equ (PKG_RAM_BASE + 0x000000) ; 4 KB (32 x 128 B installed DB)
+PKG_REPO_BUF       equ (PKG_RAM_BASE + 0x001000) ; 16 KB (64 x 256 B repo index)
+PKG_WORK_BUF       equ (PKG_RAM_BASE + 0x005000) ; 4 KB URL/host/path/argv scratch
+PKG_MENU_BUF       equ (PKG_RAM_BASE + 0x006000) ; 4 KB dynamic menu + slot state + titles
+PKG_REPO_RAW       equ (PKG_RAM_BASE + 0x010000) ; 64 KB raw repo.txt buffer
+PKG_DL_RAW         equ (PKG_RAM_BASE + 0x020000) ; 896 KB raw HTTP response staging
+PKG_DL_BODY        equ (PKG_RAM_BASE + 0x100000) ; 1 MB de-chunked HTTP / .hpk staging
+PKG_DL_RAW_MAX     equ 0x0E0000
+PKG_DL_BODY_MAX    equ 0x100000
+
+APP_SLOTS_BASE     equ 0x05200000
+APP_SLOT_SZ        equ 0x00200000                ; 2 MB per dynamic GUI slot
+APP_SLOT_CNT       equ 4                         ; WIN_PKG_0..WIN_PKG_3
+PKG_CLI_SLOT       equ 0x05A00000                ; 2 MB dedicated CLI execution slot
+SYS_HEAP_BASE      equ 0x06000000                ; General-purpose free-list heap start
 
 ; BootInfo field offsets (all dwords, 32-bit)
 BI_FB_ADDR      equ 0x00    ; physical linear framebuffer pointer

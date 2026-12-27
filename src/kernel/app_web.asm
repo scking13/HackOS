@@ -185,6 +185,7 @@ WEB_VIEW_HTML       equ 0
 WEB_VIEW_SOURCE     equ 1
 WEB_VIEW_TEXT       equ 2
 WEB_VIEW_IMAGE      equ 3
+WEB_VIEW_MODERN     equ 4
 
 ; ----------------------------------------------------------------------------
 ; web_init: called at boot BEFORE fs_init (never touches ATA/HackFS here!)
@@ -217,6 +218,13 @@ web_init:
     mov byte [web_find_focus], 0
     mov byte [web_save_dlg_open], 0
     mov byte [web_addr_dd_open], 0
+    mov byte [web_js_enabled], 1
+    mov byte [web_js_console_open], 0
+    mov byte [web_js_console_focus], 0
+    mov byte [web_js_alert_open], 0
+    mov dword [web_js_repl_len], 0
+    mov dword [web_js_console_scroll], 0
+    mov dword [web_orig_body_len], 0
     mov byte [web_active_menu], WEB_MENU_NONE
     mov dword [web_sel_dd_ctrl], -1
     mov dword [web_menu_hover], -1
@@ -277,6 +285,9 @@ web_init:
 ; ----------------------------------------------------------------------------
 web_begin_about:
     ; Sets URL, resets view/form/css state, returns EDI=HTML_BODY_BUF, EBP=end
+    call js_clear_all_timers
+    mov byte [web_js_alert_open], 0
+    mov dword [web_orig_body_len], 0
     mov edi, web_url_buf
     mov ecx, WEB_URL_MAX
     call web_copy_bounded
@@ -1008,6 +1019,46 @@ web_load_help_page:
     popad
     ret
 
+web_load_jsdemo:
+    pushad
+    mov esi, str_web_jsdemo_url
+    call web_begin_about
+    mov esi, str_web_html_jsdemo
+    call web_append_bounded
+    mov esi, str_web_jsdemo_st
+    call web_finish_about
+    call img_cache_clear
+    mov dword [web_img_loaded_cnt], 0
+    popad
+    ret
+
+web_load_console_page:
+    pushad
+    mov esi, str_web_console_url
+    call web_begin_about
+    mov esi, str_web_con_hdr
+    call web_append_bounded
+    xor ecx, ecx
+.cl:
+    cmp ecx, [js_con_line_cnt]
+    jae .cd
+    mov eax, [JS_CONSOLE_IDX + ecx*8 + 0]
+    lea esi, [JS_CONSOLE_BUF + eax]
+    call web_append_bounded
+    cmp edi, ebp
+    jae .cd
+    mov byte [edi], 10
+    inc edi
+    inc ecx
+    jmp .cl
+.cd:
+    mov esi, str_web_con_ftr
+    call web_append_bounded
+    mov esi, str_web_con_st
+    call web_finish_about
+    popad
+    ret
+
 ; Save current document / raw buffer to HackFS using [web_save_fn]
 web_save_page_to_hackfs:
     pushad
@@ -1179,6 +1230,13 @@ web_active_menu:    db 0
 web_form_parsed:    db 0
 web_is_download:    db 0
 web_pending_anchor: db 0
+web_js_enabled:     db 1
+web_js_console_open: db 0
+web_js_console_focus: db 0
+web_js_alert_open:  db 0
+web_js_repl_len:    dd 0
+web_js_console_scroll: dd 0
+web_orig_body_len:  dd 0
 web_dl_raw_len:     dd 0
 web_img_use_tls:    db 0
 web_img_port:       dw 80
@@ -1248,6 +1306,10 @@ str_web_files_url:  db "about:files", 0
 str_web_cache_url:  db "about:cache", 0
 str_web_info_url:   db "about:info", 0
 str_web_help_url:   db "about:help", 0
+str_web_jsdemo_url: db "about:jsdemo", 0
+str_web_console_url: db "about:console", 0
+str_web_jsdemo_st:  db "JS PLAYGROUND", 0
+str_web_con_st:     db "JS CONSOLE", 0
 str_web_about_url:  db "about:about", 0
 str_web_about_pfx:  db "about:", 0
 str_web_file_pfx:   db "file://", 0
@@ -1280,6 +1342,7 @@ str_web_bkm_default:
     db "https://example.com|Example Domain (TLS 1.3)", 10
     db "file://index.htm|HackFS Local Home", 10
     db "about:files|Local Files Directory", 10
+    db "about:jsdemo|JavaScript Playground", 10
     db "about:cache|Cache, Cookies & DNS", 10, 0
 
 str_web_html_home:
@@ -1295,6 +1358,7 @@ str_web_html_home:
     db '<tr><td><a href="https://example.com">example.com</a></td><td>TLS 1.3</td><td>Encrypted HTTPS 200</td></tr>'
     db '<tr><td><a href="about:bookmarks">Favorites</a></td><td>Local</td><td>Add/Delete bookmarks</td></tr>'
     db '<tr><td><a href="about:history">History</a> | <a href="about:files">Files</a></td><td>Local</td><td>Session &amp; HackFS</td></tr>'
+    db '<tr><td><a href="about:jsdemo">JS Demo</a> | <a href="about:console">Console</a></td><td>JS</td><td>Live DOM &amp; Timers</td></tr>'
     db '<tr><td><a href="about:cache">Cache</a> | <a href="about:help">Help</a></td><td>Local</td><td>RAM/Cookies/DNS/Keys</td></tr>'
     db "</table>"
     db "<blockquote><b>Tips:</b> <code>Ctrl+L</code> Address &bull; <code>Ctrl+F</code> Find &bull; <code>Ctrl+U</code> Source &bull; <code>Ctrl+S</code> Save &bull; <code>Alt+Left/Right</code> Back/Fwd</blockquote>"
@@ -1374,7 +1438,38 @@ str_web_html_help:
     db "<li><code>about:history</code> - Session history</li>"
     db "<li><code>about:files</code> - Browse HackFS</li>"
     db "<li><code>about:cache</code> - RAM/Cookie/Img/DNS inspector</li>"
+    db "<li><code>about:jsdemo</code> - Interactive JS Playground</li>"
+    db "<li><code>about:console</code> - JS Console log viewer</li>"
     db "<li><code>about:info</code> - Current page headers &amp; stats</li></ul>"
+    db "</body></html>", 0
+
+str_web_con_hdr:
+    db "<html><head><title>JS Console</title></head><body><h1>JavaScript Console Log</h1><hr><pre>", 0
+str_web_con_ftr:
+    db '</pre><p><a href="about:jsdemo">[JS Demo]</a></p></body></html>', 0
+
+str_web_html_jsdemo:
+    db "<html><head><title>JS Playground</title></head><body>"
+    db '<h1><font color="#00F0FF">HackOS</font> JavaScript Playground</h1><hr>'
+    db "<script>document.write('<p><b>document.write:</b> HackOS JS Engine is LIVE!</p>');</script>"
+    db '<p>Live Clock: <b id="clk">--:--:--</b></p>'
+    db '<p>Click Counter: <b id="cnt">0</b> '
+    db '<button type="button" onclick="c++;document.getElementById(', "'cnt'", ').innerHTML=c;">Increment</button> '
+    db '<button type="button" onclick="c=0;document.getElementById(', "'cnt'", ').innerHTML=0;">Reset</button> '
+    db '<button type="button" onclick="alert(', "'Hello from HackOS JS!'", ');">Alert!</button></p>'
+    db '<p>Calculator: <input id="expr" type="text" value="6*7"> '
+    db '<button type="button" onclick="document.getElementById(', "'res'", ').innerHTML=eval(document.getElementById(', "'expr'", ').value);">Eval</button> '
+    db 'Result: <b id="res">?</b></p>'
+    db '<p>DOM Box: <b id="box">Visible text</b> '
+    db '<button type="button" onclick="vis=!vis;document.getElementById(', "'box'", ').style.display=vis?', "'inline'", ':', "'none'", ';">Toggle</button></p>'
+    db '<div id="items"><b>Items:</b></div>'
+    db '<p><button type="button" onclick="n++;var el=document.createElement(', "'div'", ');el.textContent=', "'Item #'", '+n;document.getElementById(', "'items'", ').appendChild(el);">Add Item</button></p>'
+    db "<script>"
+    db "var c=0,n=0,vis=true;"
+    db "function tick(){var d=new Date();document.getElementById('clk').innerHTML=d.toString();}"
+    db "tick();setInterval(tick,1000);"
+    db "</script>"
+    db '<hr><p><small>Tip: Press <code>Ctrl+J</code> to open the interactive JS Console drawer.</small></p>'
     db "</body></html>", 0
 
 ; Legacy compatibility alias for other modules (e.g. gcal.asm)
@@ -1385,3 +1480,5 @@ str_prefix_ci:
 %include "src/kernel/web_net.asm"
 %include "src/kernel/web_render.asm"
 %include "src/kernel/web_ui.asm"
+%include "src/kernel/web_js.asm"
+%include "src/kernel/web_js_dom.asm"

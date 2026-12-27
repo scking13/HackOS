@@ -52,11 +52,20 @@ fs_init:
     call ata_read_sectors
     jnc .done
 
-    ; Verify magic "HACKFS01"
+    ; Verify magic "HACKFS01" + superblock bounds
     cmp dword [FS_SUPER_BUF + 0], "HACK"
     jne .done
     cmp dword [FS_SUPER_BUF + 4], "FS01"
     jne .done
+    cmp dword [FS_SUPER_BUF + FSS_VER], 1
+    jne .done
+    mov eax, [FS_SUPER_BUF + FSS_NEXT_FREE]
+    cmp eax, FS_DATA_START
+    jb .done
+    cmp eax, [ata_sectors]
+    ja .done
+    cmp dword [FS_SUPER_BUF + FSS_COUNT], FS_MAX_FILES
+    ja .done
 
     ; Load directory cache (8 sectors -> FS_DIR_BUF)
     mov eax, FS_DIR_LBA
@@ -280,8 +289,12 @@ fs_read_file:
     pop ebx
     jnc .fail
 
-    ; Clamp bytes to max_bytes
+    ; Clamp bytes to 64 KB FS_IO_BUF then caller max_bytes
     mov ecx, ebx
+    cmp ecx, 65536
+    jbe .bs_ok
+    mov ecx, 65536
+.bs_ok:
     cmp ecx, [fs_tmp_max]
     jbe .cl_ok
     mov ecx, [fs_tmp_max]
@@ -363,13 +376,16 @@ fs_write_file:
     jmp .write_data
 
 .realloc:
-    mov eax, [fs_next_free]
+    mov eax, [fs_tmp_need]
+    mov dword [fs_tmp_entry], 0
+    call fs_find_free_gap
+    jnc .fail
     mov [fs_tmp_lba], eax
-    mov ebx, eax
-    add ebx, [fs_tmp_need]
-    cmp ebx, [ata_sectors]
-    jae .fail
-    mov [fs_tmp_new_next], ebx
+    add eax, [fs_tmp_need]
+    cmp eax, [fs_next_free]
+    jbe .re_nn_ok
+    mov [fs_tmp_new_next], eax
+.re_nn_ok:
     jmp .write_data
 
 .new_entry:
@@ -386,13 +402,18 @@ fs_write_file:
     jmp .find_slot
 .got_slot:
     mov [fs_tmp_entry], edi
-    mov eax, [fs_next_free]
+    mov eax, [fs_tmp_need]
+    push dword [fs_tmp_entry]
+    mov dword [fs_tmp_entry], 0
+    call fs_find_free_gap
+    pop dword [fs_tmp_entry]
+    jnc .fail
     mov [fs_tmp_lba], eax
-    mov ebx, eax
-    add ebx, [fs_tmp_need]
-    cmp ebx, [ata_sectors]
-    jae .fail
-    mov [fs_tmp_new_next], ebx
+    add eax, [fs_tmp_need]
+    cmp eax, [fs_next_free]
+    jbe .ne_nn_ok
+    mov [fs_tmp_new_next], eax
+.ne_nn_ok:
     mov byte [fs_tmp_is_new], 1
 
 .write_data:
@@ -510,6 +531,64 @@ fs_write_file:
     ret
 
 ; ----------------------------------------------------------------------------
+; fs_find_free_gap: finds first contiguous free gap in HackFS data area
+;   Input:  EAX = needed sectors, [fs_tmp_entry] = optional entry ptr to ignore
+;   Output: CF=1, EAX = start LBA; CF=0 if disk full
+; ----------------------------------------------------------------------------
+fs_find_free_gap:
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+    mov ebx, eax                        ; ebx = needed sectors
+    mov eax, FS_DATA_START              ; eax = candidate start LBA
+.restart:
+    mov edx, eax
+    add edx, ebx                        ; edx = candidate end LBA (exclusive)
+    cmp edx, [ata_sectors]
+    ja .full
+    mov edi, FS_DIR_BUF
+    xor ecx, ecx
+.scan:
+    cmp ecx, FS_MAX_FILES
+    jae .found
+    cmp byte [edi + FSE_FLAGS], 0
+    je .next
+    cmp edi, [fs_tmp_entry]
+    je .next
+    ; Overlap check: cand_start < ent_end && ent_start < cand_end
+    mov esi, [edi + FSE_START]          ; ent_start
+    cmp esi, edx
+    jae .next
+    add esi, [edi + FSE_ALLOC]          ; ent_end
+    cmp eax, esi
+    jae .next
+    ; Overlaps! Advance candidate to ent_end and restart scan
+    mov eax, esi
+    jmp .restart
+.next:
+    add edi, FS_ENTRY_SZ
+    inc ecx
+    jmp .scan
+.found:
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    stc
+    ret
+.full:
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    clc
+    ret
+
+; ----------------------------------------------------------------------------
 ; fs_delete_file: ESI = filename -> CF=1 on success
 ; ----------------------------------------------------------------------------
 fs_delete_file:
@@ -519,8 +598,29 @@ fs_delete_file:
     mov byte [edi + FSE_FLAGS], 0
     mov byte [edi + 0], 0
     cmp dword [fs_file_count], 0
-    je .fl
+    je .recomp_nf
     dec dword [fs_file_count]
+.recomp_nf:
+    ; Recompute fs_next_free = max(FS_DATA_START, max(ent.start + ent.alloc))
+    mov eax, FS_DATA_START
+    mov edi, FS_DIR_BUF
+    xor ecx, ecx
+.rn_l:
+    cmp ecx, FS_MAX_FILES
+    jae .rn_d
+    cmp byte [edi + FSE_FLAGS], 0
+    je .rn_nx
+    mov ebx, [edi + FSE_START]
+    add ebx, [edi + FSE_ALLOC]
+    cmp ebx, eax
+    jbe .rn_nx
+    mov eax, ebx
+.rn_nx:
+    add edi, FS_ENTRY_SZ
+    inc ecx
+    jmp .rn_l
+.rn_d:
+    mov [fs_next_free], eax
 .fl:
     call fs_flush_meta
     jnc .fail
@@ -823,7 +923,7 @@ fs_load_smb:
     jne .done
     mov esi, str_fn_smb
     mov edi, fs_cfg_buf
-    mov ecx, 120
+    mov ecx, 250
     call fs_read_file
     jnc .done
     mov byte [fs_cfg_buf + eax], 0
@@ -1029,11 +1129,11 @@ fs_load_all_state:
     mov edi, fs_cfg_buf
     mov ecx, 8
     call fs_read_file
-    jnc .done
+    jnc .try_buttons
     cmp eax, 8
-    jb .done
+    jb .try_buttons
     cmp dword [fs_cfg_buf + 0], "UI95"
-    jne .done
+    jne .try_buttons
     mov al, [fs_cfg_buf + 4]
     cmp al, 2
     ja .ui_wp

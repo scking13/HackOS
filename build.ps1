@@ -87,19 +87,60 @@ public static class HackOSLz4 {
     public static byte[] Compress(byte[] src) {
         int n = src.Length;
         var outBuf = new List<byte>(n);
-        int[] ht = new int[65536];
-        for (int k = 0; k < ht.Length; k++) ht[k] = -1;
+        int[] head = new int[65536];
+        int[] chain = new int[65536];
+        for (int k = 0; k < 65536; k++) { head[k] = -1; chain[k] = -1; }
+        const int MAX_CHAIN = 64;
+
+        Action<int> Insert = (int pos) => {
+            if (pos + 4 > n) return;
+            uint v = (uint)(src[pos] | (src[pos+1] << 8) | (src[pos+2] << 16) | (src[pos+3] << 24));
+            int h = (int)((v * 2654435761u) >> 16) & 0xFFFF;
+            chain[pos & 0xFFFF] = head[h];
+            head[h] = pos;
+        };
+
+        Func<int, int[]> FindBest = (int pos) => {
+            int bestLen = 0, bestOff = 0;
+            if (pos + 4 > n) return new int[] { 0, 0 };
+            uint v = (uint)(src[pos] | (src[pos+1] << 8) | (src[pos+2] << 16) | (src[pos+3] << 24));
+            int h = (int)((v * 2654435761u) >> 16) & 0xFFFF;
+            int prev = head[h];
+            int steps = 0;
+            int maxLen = n - 5 - pos;
+            if (maxLen > 256) maxLen = 256;
+            while (prev >= 0 && (pos - prev) <= 65535 && (pos - prev) > 0 && steps < MAX_CHAIN) {
+                if (src[prev] == src[pos] && src[prev+1] == src[pos+1] &&
+                    src[prev+2] == src[pos+2] && src[prev+3] == src[pos+3]) {
+                    int ml = 4;
+                    while (ml < maxLen && src[prev + ml] == src[pos + ml]) ml++;
+                    if (ml > bestLen) {
+                        bestLen = ml;
+                        bestOff = pos - prev;
+                        if (bestLen >= 256) break;
+                    }
+                }
+                int next = chain[prev & 0xFFFF];
+                if (next >= prev) break;
+                prev = next;
+                steps++;
+            }
+            return new int[] { bestLen, bestOff };
+        };
+
         int anchor = 0, i = 0;
         while (i < n - 12) {
-            uint v = (uint)(src[i] | (src[i+1] << 8) | (src[i+2] << 16) | (src[i+3] << 24));
-            int h = (int)((v * 2654435761u) >> 16) & 0xFFFF;
-            int prev = ht[h];
-            ht[h] = i;
-            if (prev >= 0 && (i - prev) <= 65535 && (i - prev) > 0 &&
-                src[prev] == src[i] && src[prev+1] == src[i+1] &&
-                src[prev+2] == src[i+2] && src[prev+3] == src[i+3]) {
-                int ml = 4;
-                while (i + ml < n - 5 && src[prev + ml] == src[i + ml]) ml++;
+            int[] m = FindBest(i);
+            int ml = m[0], off = m[1];
+            Insert(i);
+            if (ml >= 4) {
+                if (i + 1 < n - 12) {
+                    int[] m2 = FindBest(i + 1);
+                    if (m2[0] > ml + 1) {
+                        i++;
+                        continue;
+                    }
+                }
                 int litLen = i - anchor;
                 byte tok = (byte)((Math.Min(litLen, 15) << 4) | Math.Min(ml - 4, 15));
                 outBuf.Add(tok);
@@ -109,7 +150,6 @@ public static class HackOSLz4 {
                     outBuf.Add((byte)rem);
                 }
                 for (int j = anchor; j < i; j++) outBuf.Add(src[j]);
-                int off = i - prev;
                 outBuf.Add((byte)(off & 0xFF));
                 outBuf.Add((byte)((off >> 8) & 0xFF));
                 if (ml - 4 >= 15) {
@@ -117,7 +157,9 @@ public static class HackOSLz4 {
                     while (rem >= 255) { outBuf.Add(255); rem -= 255; }
                     outBuf.Add((byte)rem);
                 }
-                i += ml;
+                int endMatch = i + ml;
+                for (int k = i + 1; k < endMatch && k < n - 12; k++) Insert(k);
+                i = endMatch;
                 anchor = i;
                 continue;
             }

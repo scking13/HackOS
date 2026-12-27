@@ -2,7 +2,7 @@
 ; HackOS 95 - Cyber 95 / Classic 95 / Neon Synth Window Manager (v0.11)
 ; ============================================================================
 
-WIN_COUNT       equ 12
+WIN_COUNT       equ 17
 WIN_PROGMGR     equ 0
 WIN_CALENDAR    equ 1
 WIN_DIAG        equ 2
@@ -15,6 +15,11 @@ WIN_GEMINI      equ 8
 WIN_GREENHOUSE  equ 9
 WIN_PERFMON     equ 10
 WIN_MEDIA       equ 11
+WIN_DOOM        equ 12
+WIN_PKG_0       equ 13
+WIN_PKG_1       equ 14
+WIN_PKG_2       equ 15
+WIN_PKG_3       equ 16
 
 WIN_STRUCT_SZ   equ 32
 WF_X            equ 0
@@ -195,6 +200,14 @@ gui_init:
     mov dword [win_table + WIN_GREENHOUSE*WIN_STRUCT_SZ + WF_Y], 4
     mov dword [win_table + WIN_GREENHOUSE*WIN_STRUCT_SZ + WF_W], 632
     mov dword [win_table + WIN_GREENHOUSE*WIN_STRUCT_SZ + WF_H], 444
+    mov dword [win_table + WIN_FILES*WIN_STRUCT_SZ + WF_X], 20
+    mov dword [win_table + WIN_FILES*WIN_STRUCT_SZ + WF_Y], 20
+    mov dword [win_table + WIN_FILES*WIN_STRUCT_SZ + WF_W], 600
+    mov dword [win_table + WIN_FILES*WIN_STRUCT_SZ + WF_H], 420
+    mov dword [win_table + WIN_DOOM*WIN_STRUCT_SZ + WF_X], 0
+    mov dword [win_table + WIN_DOOM*WIN_STRUCT_SZ + WF_Y], 0
+    mov dword [win_table + WIN_DOOM*WIN_STRUCT_SZ + WF_W], 640
+    mov dword [win_table + WIN_DOOM*WIN_STRUCT_SZ + WF_H], 448
 .layout_ok:
 
     mov byte [gui_full_dirty], 1
@@ -285,28 +298,12 @@ gui_handle_key:
     jne .chk_desk_enter
     call gui_set_cli_from_win
 
-    cmp dl, WIN_CALENDAR
-    je .to_cal
-    cmp dl, WIN_DIAG
-    je .to_diag
-    cmp dl, WIN_NOTEPAD
-    je .to_note
-    cmp dl, WIN_PAINT
-    je .to_paint
-    cmp dl, WIN_TERM
-    je .to_term
-    cmp dl, WIN_WEB
-    je .to_web
-    cmp dl, WIN_FILES
-    je .to_files
-    cmp dl, WIN_GEMINI
-    je .to_gemini
-    cmp dl, WIN_GREENHOUSE
-    je .to_gh
-    cmp dl, WIN_PERFMON
-    je .to_perf
-    cmp dl, WIN_MEDIA
-    je .to_media
+    imul ebx, edx, AD_SZ
+    add ebx, app_descs
+    mov ebx, [ebx + AD_ON_KEY]
+    test ebx, ebx
+    jz .done
+    call ebx
     jmp .done
 
 .chk_desk_enter:
@@ -316,41 +313,6 @@ gui_handle_key:
     test ecx, ecx
     js .done
     call gui_launch_desktop_icon
-    jmp .done
-
-.to_cal:
-    call cal_handle_key
-    jmp .done
-.to_diag:
-    call diag_handle_key
-    jmp .done
-.to_term:
-    call term_handle_key
-    jmp .done
-.to_web:
-    call web_handle_key
-    jmp .done
-.to_files:
-    call files_handle_key
-    jmp .done
-.to_gemini:
-    call gem_handle_key
-    jmp .done
-.to_gh:
-    call gh_handle_key
-    jmp .done
-.to_perf:
-    call perf_handle_key
-    jmp .done
-.to_media:
-    call media_handle_key
-    jmp .done
-
-.to_note:
-    call note_handle_key
-    jmp .done
-.to_paint:
-    call paint_handle_key
 .done:
     popad
     ret
@@ -360,6 +322,9 @@ gui_handle_key:
 ; ----------------------------------------------------------------------------
 gui_handle_mouse:
     pushad
+    ; Block PS/2 clicks during full-screen Wacom pen calibration
+    cmp byte [pen_cal_mode], 0
+    jne .done
     ; Drain PS/2 IntelliMouse wheel / TrackPoint middle-scroll delta
     call ps2_pop_wheel
     test eax, eax
@@ -590,21 +555,24 @@ gui_handle_mouse:
     cmp eax, edi
     jge .do_min
 
-    ; Titlebar double-click toggles Maximize/Restore!
-    mov ecx, [pit_ticks]
-    mov edi, ecx
-    sub edi, [tb_dbl_tick]
-    mov [tb_dbl_tick], ecx
-    cmp dl, [tb_dbl_win]
-    jne .tb_not_dbl
-    cmp edi, 50
-    ja .tb_not_dbl
-    mov byte [tb_dbl_win], 0xFF
+    ; Titlebar double-click toggles Maximize/Restore (50 ticks, +-4 px radius)
+    push eax
+    push ebx
+    push ecx
+    push esi
+    mov ecx, ebx
+    mov ebx, eax
+    movzx eax, dl
+    mov esi, tb_dbl_state
+    call ui_is_dblclick
+    pop esi
+    pop ecx
+    pop ebx
+    pop eax
+    jnc .tb_not_dbl
     call win_toggle_maximize
     jmp .done
 .tb_not_dbl:
-    mov [tb_dbl_win], dl
-
     ; Start dragging
     cmp byte [esi + WF_MAXED], 1
     je .done
@@ -618,8 +586,7 @@ gui_handle_mouse:
     jmp .done
 
 .do_close:
-    mov byte [esi + WF_STATE], 0
-    call gui_promote_next_open
+    call gui_close_window
     jmp .done
 .do_min:
     mov byte [esi + WF_STATE], 2
@@ -670,12 +637,12 @@ gui_handle_mouse:
     call gui_open_popup_menu
     jmp .done
 .mb_h:
-    cmp eax, 156
+    cmp eax, 154
     jl .done
     cmp eax, 196
     jge .done
     mov eax, [esi + WF_X]
-    add eax, 156
+    add eax, 154
     mov edi, MENU_HELP
     call gui_open_popup_menu
     jmp .done
@@ -689,30 +656,14 @@ gui_handle_mouse:
     test ebx, ebx
     jl .done
 
-    cmp dl, WIN_PROGMGR
-    je .click_progmgr
-    cmp dl, WIN_CALENDAR
-    je .click_cal
-    cmp dl, WIN_DIAG
-    je .click_diag
-    cmp dl, WIN_PAINT
-    je .click_paint
-    cmp dl, WIN_TERM
-    je .click_term
-    cmp dl, WIN_WEB
-    je .click_web
-    cmp dl, WIN_FILES
-    je .click_files
-    cmp dl, WIN_GEMINI
-    je .click_gemini
-    cmp dl, WIN_GREENHOUSE
-    je .click_gh
-    cmp dl, WIN_PERFMON
-    je .click_perf
-    cmp dl, WIN_MEDIA
-    je .click_media
-    cmp dl, WIN_NOTEPAD
-    je .click_note
+    mov [prev_drag_mx], eax
+    mov [prev_drag_my], ebx
+    imul edi, edx, AD_SZ
+    add edi, app_descs
+    mov edi, [edi + AD_ON_CLICK]
+    test edi, edi
+    jz .done
+    call edi
     jmp .done
 
 .next_z:
@@ -725,19 +676,25 @@ gui_handle_mouse:
     call gui_hit_desktop_icon
     jnc .desk_clear_sel
     mov [desk_sel_idx], ecx
-    mov edx, [pit_ticks]
-    mov edi, edx
-    sub edi, [desk_last_click_t]
-    mov [desk_last_click_t], edx
-    cmp ecx, [desk_last_click_i]
-    jne .di_single
-    cmp edi, 50
-    ja .di_single
-    mov dword [desk_last_click_i], -1
+    push eax
+    push ebx
+    push ecx
+    push esi
+    mov edx, ecx
+    mov ecx, ebx
+    mov ebx, eax
+    mov eax, edx
+    mov esi, desk_dbl_state
+    call ui_is_dblclick
+    pop esi
+    pop ecx
+    pop ebx
+    pop eax
+    jnc .di_single
+    mov ecx, [desk_sel_idx]
     call gui_launch_desktop_icon
     jmp .done
 .di_single:
-    mov [desk_last_click_i], ecx
     mov byte [gui_full_dirty], 1
     jmp .done
 .desk_clear_sel:
@@ -745,103 +702,6 @@ gui_handle_mouse:
     je .done
     mov dword [desk_sel_idx], -1
     mov byte [gui_full_dirty], 1
-    jmp .done
-
-.click_term:
-    call term_handle_click
-    jmp .done
-
-.click_progmgr:
-    cmp ebx, 12
-    jl .done
-    cmp ebx, 78
-    jge .pm_row2
-    cmp eax, 10
-    jl .done
-    cmp eax, 120
-    jge .pm1
-    mov edi, WIN_CALENDAR
-    call win_restore_and_focus
-    jmp .done
-.pm1:
-    cmp eax, 240
-    jge .pm2
-    mov edi, WIN_DIAG
-    call win_restore_and_focus
-    jmp .done
-.pm2:
-    cmp eax, 370
-    jge .done
-    mov edi, WIN_TERM
-    call win_restore_and_focus
-    jmp .done
-.pm_row2:
-    cmp ebx, 134
-    jge .pm_gem_bar
-    cmp eax, 10
-    jl .done
-    cmp eax, 100
-    jge .pm4
-    mov edi, WIN_WEB
-    call win_restore_and_focus
-    jmp .done
-.pm4:
-    cmp eax, 198
-    jge .pm5
-    mov edi, WIN_FILES
-    call win_restore_and_focus
-    jmp .done
-.pm5:
-    cmp eax, 296
-    jge .pm6
-    mov edi, WIN_NOTEPAD
-    call win_restore_and_focus
-    jmp .done
-.pm6:
-    cmp eax, 394
-    jge .done
-    mov edi, WIN_PAINT
-    call win_restore_and_focus
-    jmp .done
-.pm_gem_bar:
-    cmp ebx, 138
-    jl .done
-    cmp ebx, 170
-    jge .done
-    cmp eax, 197
-    jge .pm_gh_bar
-    mov edi, WIN_GEMINI
-    call win_restore_and_focus
-    jmp .done
-.pm_gh_bar:
-    cmp eax, 380
-    jg .done
-    call gh_open_window
-    jmp .done
-
-.click_cal:    call cal_handle_click
-               jmp .done
-.click_diag:   call diag_handle_click
-               jmp .done
-.click_web:    call web_handle_click
-               jmp .done
-.click_files:  call files_handle_click
-               jmp .done
-.click_gemini: call gem_handle_click
-               jmp .done
-.click_gh:     call gh_handle_click
-               jmp .done
-.click_perf:   call perf_handle_click
-               jmp .done
-.click_media:  call media_handle_click
-               jmp .done
-
-.click_note:
-    call note_handle_click
-    jmp .done
-
-.click_paint:
-    call paint_handle_click
     jmp .done
 
 .left_held:
@@ -856,7 +716,8 @@ gui_handle_mouse:
     mov eax, [mouse_x]
     sub eax, [resize_start_mx]
     add eax, [resize_orig_w]
-    mov ecx, [win_min_dims + edx*8 + 0]
+    imul ecx, edx, AD_SZ
+    mov ecx, [app_descs + ecx + AD_MIN_W]
     cmp eax, ecx
     jge .rz_wmax
     mov eax, ecx
@@ -874,7 +735,8 @@ gui_handle_mouse:
     mov eax, [mouse_y]
     sub eax, [resize_start_my]
     add eax, [resize_orig_h]
-    mov ecx, [win_min_dims + edx*8 + 4]
+    imul ecx, edx, AD_SZ
+    mov ecx, [app_descs + ecx + AD_MIN_H]
     cmp eax, ecx
     jge .rz_hmax
     mov eax, ecx
@@ -929,6 +791,16 @@ gui_handle_mouse:
     jmp .done
 
 .chk_paint_drag:
+    ; Suppress stationary 100 Hz drag redraw storms
+    mov eax, [mouse_x]
+    mov ebx, [mouse_y]
+    cmp eax, [prev_drag_mx]
+    jne .cpd_go
+    cmp ebx, [prev_drag_my]
+    je .done
+.cpd_go:
+    mov [prev_drag_mx], eax
+    mov [prev_drag_my], ebx
     cmp byte [paint_active], 1
     jne .chk_note_drag
     call paint_handle_drag
@@ -1013,25 +885,10 @@ gui_handle_rclick:
     popad
     ret
 .rc_edit_ctx:
-    ; Text-capable apps open Win95 Cut/Copy/Paste/Select All/Clear context menu
-    cmp dl, WIN_NOTEPAD
-    je .rc_open_edit
-    cmp dl, WIN_TERM
-    je .rc_open_edit
-    cmp dl, WIN_WEB
-    je .rc_open_edit
-    cmp dl, WIN_GEMINI
-    je .rc_open_edit
-    cmp dl, WIN_DIAG
-    je .rc_open_edit
-    cmp dl, WIN_GREENHOUSE
-    je .rc_open_edit
-    cmp dl, WIN_FILES
-    je .rc_open_edit
-    cmp dl, WIN_MEDIA
-    je .rc_open_edit
-    cmp dl, WIN_CALENDAR
-    jne .rc_done
+    ; Apps with ADF_EDIT_CTX open Win95 Cut/Copy/Paste/Select All/Clear context menu
+    imul edi, edx, AD_SZ
+    test dword [app_descs + edi + AD_FLAGS], ADF_EDIT_CTX
+    jz .rc_done
 .rc_open_edit:
     mov [ctx_target_win], dl
     mov edi, MENU_EDIT_CTX
@@ -1076,11 +933,14 @@ win_bring_to_front:
 
 win_restore_and_focus:
     pushad
+    cmp edi, WIN_COUNT
+    jae .done
     imul esi, edi, WIN_STRUCT_SZ
     add esi, win_table
     mov byte [esi + WF_STATE], 1
     mov eax, edi
     call win_bring_to_front
+.done:
     popad
     ret
 
@@ -1243,22 +1103,12 @@ draw_window:
     mov ecx, [esi + WF_W]
     mov edx, [esi + WF_H]
 
-    ; Translucent drop shadow (if enabled & not maximized)
+    ; Fast L-strip translucent drop shadow (if enabled & not maximized)
     cmp byte [opt_shadows], 1
     jne .dw_frame
     cmp byte [esi + WF_MAXED], 1
     je .dw_frame
-    push eax
-    push ebx
-    push ecx
-    push edx
-    add eax, 4
-    add ebx, 4
-    call gfx_shadow_rect
-    pop edx
-    pop ecx
-    pop ebx
-    pop eax
+    call gfx_draw_window_shadow
 
 .dw_frame:
     mov esi, [thm_frame]
@@ -1305,27 +1155,14 @@ draw_window:
     pop ebx
 
 .tb_icon:
-    ; Left 14x14 mini app icon at (wx+7, wy+8)
+    ; Left 14x14 mini app icon at (wx+7, wy+8) via APP_DESC
     push eax
     push ebx
     push ecx
     add eax, 3
     add ebx, 4
-    mov ecx, [cur_win_id]
-    cmp ecx, WIN_GREENHOUSE
-    jne .tb_ico_pf
-    mov ecx, 15
-    jmp .tb_ico_go
-.tb_ico_pf:
-    cmp ecx, WIN_PERFMON
-    jne .tb_ico_md
-    mov ecx, 16
-    jmp .tb_ico_go
-.tb_ico_md:
-    cmp ecx, WIN_MEDIA
-    jne .tb_ico_go
-    mov ecx, 17
-.tb_ico_go:
+    imul ecx, [cur_win_id], AD_SZ
+    mov ecx, [app_descs + ecx + AD_MINI_ICON]
     call draw_mini_icon
     pop ecx
     pop ebx
@@ -1520,7 +1357,21 @@ draw_window:
     sub ecx, WIN_FRAME * 2
     sub edx, WIN_CLIENT_DY + WIN_FRAME
 
+    ; Automatically clip every app to its client rectangle
+    push eax
+    push ebx
+    push ecx
+    push edx
+    add ecx, eax
+    add edx, ebx
+    call gfx_push_clip
+    pop edx
+    pop ecx
+    pop ebx
+    pop eax
+
     call .dw_dispatch
+    call gfx_pop_clip
 
     ; Draw Win95 bottom-right resize grip ON TOP of client area (if not maximized)
     mov esi, [cur_win_ptr]
@@ -1550,31 +1401,13 @@ draw_window:
 
 .dw_dispatch:
     pushad
-    mov edi, [cur_win_id]
-    cmp edi, WIN_PROGMGR
-    je draw_client_progmgr
-    cmp edi, WIN_CALENDAR
-    je draw_client_calendar
-    cmp edi, WIN_DIAG
-    je draw_client_diag
-    cmp edi, WIN_NOTEPAD
-    je draw_client_notepad
-    cmp edi, WIN_PAINT
-    je draw_client_paint
-    cmp edi, WIN_TERM
-    je draw_client_term
-    cmp edi, WIN_WEB
-    je draw_client_web
-    cmp edi, WIN_FILES
-    je draw_client_files
-    cmp edi, WIN_GEMINI
-    je draw_client_gemini
-    cmp edi, WIN_GREENHOUSE
-    je draw_client_greenhouse
-    cmp edi, WIN_PERFMON
-    je draw_client_perf
-    cmp edi, WIN_MEDIA
-    je draw_client_media
+    imul edi, [cur_win_id], AD_SZ
+    mov edi, [app_descs + edi + AD_ON_DRAW]
+    test edi, edi
+    jz .dwd_ret
+    ; Tail-jump to preserve exact pushad/popad ABI of draw_client_*
+    jmp edi
+.dwd_ret:
     popad
     ret
 
@@ -1599,193 +1432,197 @@ gui_set_cli_from_win:
     ret
 
 ; ----------------------------------------------------------------------------
-; Standardized Responsive UI Kit Primitives (v0.14.0)
+; Unified Window Lifecycle & APP_DESC VTable Helpers
 ; ----------------------------------------------------------------------------
-; ui_draw_btn: EAX=cx, EBX=cy, ECX=w, EDX=h (0->24), ESI=label, EDI=flags
-;   flags: bit0 = active/accent, bit1 = danger
-ui_draw_btn:
+; gui_close_window: EDX = win_id -> closes window & calls AD_ON_CLOSE hook
+gui_close_window:
     pushad
-    test edx, edx
-    jnz .h_ok
-    mov edx, 24
-.h_ok:
-    add eax, [cli_x]
-    add ebx, [cli_y]
-    push edi
-    push esi
-    mov esi, [thm_btn_bg]
-    call gfx_fill_rect
-    test edi, 1
-    jz .bev_std
-    mov esi, [thm_accent]
-    call gfx_rect_outline
-    jmp .txt
-.bev_std:
-    test edi, 2
-    jz .bev_norm
-    mov esi, 0x00FF5050
-    call gfx_rect_outline
-    jmp .txt
-.bev_norm:
-    xor edi, edi
-    call gfx_bevel_95
-.txt:
-    pop esi
-    pop edi
-    push eax
-    push ebx
-    push edx
-    call str_len                        ; EAX = label chars
-    shl eax, 3                          ; pixel width
-    mov ebp, ecx
-    sub ebp, eax
-    cmp ebp, 8
-    jge .cx_ok
-    mov ebp, 8
-.cx_ok:
-    shr ebp, 1
-    pop edx
-    pop ebx
-    pop eax
-    add eax, ebp
-    push edx
-    sub edx, 16
-    cmp edx, 0
-    jge .cy_ok
-    xor edx, edx
-.cy_ok:
-    shr edx, 1
-    add ebx, edx
-    pop edx
-    test edi, 1
-    jz .fg_chk_d
-    mov edi, [thm_accent]
-    jmp .fg_go
-.fg_chk_d:
-    test edi, 2
-    jz .fg_norm
-    mov edi, 0x00FF7070
-    jmp .fg_go
-.fg_norm:
-    mov edi, [thm_btn_fg]
-.fg_go:
-    call gfx_draw_string
+    cmp edx, WIN_COUNT
+    jae .gcw_done
+    imul esi, edx, WIN_STRUCT_SZ
+    add esi, win_table
+    mov byte [esi + WF_STATE], 0
+    imul ebx, edx, AD_SZ
+    mov ebx, [app_descs + ebx + AD_ON_CLOSE]
+    test ebx, ebx
+    jz .gcw_prom
+    call ebx
+.gcw_prom:
+    call gui_promote_next_open
+    mov byte [gui_full_dirty], 1
+.gcw_done:
     popad
     ret
 
-; ui_draw_tab: EAX=cx, ECX=w, ESI=label, EDI=is_active (0|1)
-ui_draw_tab:
-    pushad
-    add eax, [cli_x]
-    mov ebx, [cli_y]
-    add ebx, 3
-    mov edx, 23
-    push esi
-    test edi, edi
-    jz .inactive
-    mov esi, [thm_panel_bg]
-    call gfx_fill_rect
-    mov esi, [thm_accent]
-    call gfx_rect_outline
-    push edx
-    mov edx, 2
-    call gfx_fill_rect
-    pop edx
-    mov edi, [thm_accent]
-    jmp .txt
-.inactive:
-    mov esi, [thm_btn_bg]
-    call gfx_fill_rect
-    xor edi, edi
-    call gfx_bevel_95
-    mov edi, [thm_btn_fg]
-.txt:
-    pop esi
-    push eax
-    call str_len
-    shl eax, 3
-    mov ebp, ecx
-    sub ebp, eax
-    cmp ebp, 8
-    jge .tx_ok
-    mov ebp, 8
-.tx_ok:
-    shr ebp, 1
-    pop eax
-    add eax, ebp
-    add ebx, 4
-    call gfx_draw_string
-    popad
+media_on_close_hook:
+    call hkav_stop
+    call ac97_stop_stream
+    call h264_stop
+    mov byte [h264_active], 0
+    mov byte [media_state], MEDIA_STOPPED
+    mov dword [media_status_ptr], str_md_st_ready
     ret
 
-; ui_draw_status_bar: ESI=left_text, EDI=right_text (or 0)
-ui_draw_status_bar:
-    pushad
-    push edi
-    push esi
-    mov eax, [cli_x]
-    mov ebx, [cli_y]
-    add ebx, [cli_h]
-    sub ebx, 22
-    mov ecx, [cli_w]
-    mov edx, 22
-    mov esi, [thm_frame]
-    call gfx_fill_rect
-    mov edi, 2
-    call gfx_bevel_95
-    pop esi
-    pop edi
-    push edi
-    ; Compute max chars for left text: (cli_w - 30) / 8 (less if right_text set)
-    mov ecx, [cli_w]
-    sub ecx, 30
-    test edi, edi
-    jz .max_ok
-    push esi
-    mov esi, edi
-    push eax
-    call str_len
-    shl eax, 3
-    add eax, 16
-    sub ecx, eax
-    pop eax
-    pop esi
-.max_ok:
-    cmp ecx, 16
-    jge .mc_d
-    mov ecx, 16
-.mc_d:
-    shr ecx, 3
-    add eax, 8
-    add ebx, 3
-    mov edi, [thm_btn_fg]
-    call gfx_draw_string_trunc
-    pop esi                             ; right_text
-    test esi, esi
-    jz .done
-    call str_len
-    shl eax, 3
-    mov edx, [cli_x]
-    add edx, [cli_w]
-    sub edx, 20                         ; clear resize grip
-    sub edx, eax
-    mov eax, edx
-    mov edi, [thm_accent]
-    call gfx_draw_string
-.done:
-    popad
+diag_on_close_hook:
+    mov byte [btn_learn_mode], 0
     ret
 
-; ui_draw_panel: EAX=cx, EBX=cy, ECX=w, EDX=h
-ui_draw_panel:
-    pushad
-    add eax, [cli_x]
-    add ebx, [cli_y]
-    mov esi, 0x0007121A
-    call gfx_fill_rect
-    mov esi, [thm_grid_line]
-    call gfx_rect_outline
-    popad
+paint_on_close_hook:
+    mov byte [paint_active], 0
+    ret
+
+note_on_close_hook:
+    mov byte [note_drag_mode], 0
+    ret
+
+web_on_close_hook:
+    mov byte [web_active_menu], WEB_MENU_NONE
+    mov byte [web_addr_dd_open], 0
+    mov byte [web_save_dlg_open], 0
+    mov byte [web_js_alert_open], 0
+    ret
+
+progmgr_handle_click:
+    cmp ebx, 12
+    jl .pm_done
+    cmp ebx, 78
+    jge .pm_row2
+    cmp eax, 10
+    jl .pm_done
+    cmp eax, 120
+    jge .pm1
+    mov edi, WIN_CALENDAR
+    call win_restore_and_focus
+    ret
+.pm1:
+    cmp eax, 240
+    jge .pm2
+    mov edi, WIN_DIAG
+    call win_restore_and_focus
+    ret
+.pm2:
+    cmp eax, 370
+    jge .pm_done
+    mov edi, WIN_TERM
+    call win_restore_and_focus
+    ret
+.pm_row2:
+    cmp ebx, 134
+    jge .pm_gem_bar
+    cmp eax, 10
+    jl .pm_done
+    cmp eax, 100
+    jge .pm4
+    mov edi, WIN_WEB
+    call win_restore_and_focus
+    ret
+.pm4:
+    cmp eax, 198
+    jge .pm5
+    mov edi, WIN_FILES
+    call win_restore_and_focus
+    ret
+.pm5:
+    cmp eax, 296
+    jge .pm6
+    mov edi, WIN_NOTEPAD
+    call win_restore_and_focus
+    ret
+.pm6:
+    cmp eax, 394
+    jge .pm_done
+    mov edi, WIN_PAINT
+    call win_restore_and_focus
+    ret
+.pm_gem_bar:
+    cmp ebx, 138
+    jl .pm_done
+    cmp ebx, 170
+    jge .pm_done
+    cmp eax, 197
+    jge .pm_gh_bar
+    mov edi, WIN_GEMINI
+    call win_restore_and_focus
+    ret
+.pm_gh_bar:
+    cmp eax, 380
+    jg .pm_done
+    call gh_open_window
+.pm_done:
+    ret
+
+web_handle_wheel:
+    cmp byte [web_view_mode], WEB_VIEW_MODERN
+    jne .ww_nat
+    call web_modern_scroll
+    ret
+.ww_nat:
+    imul eax, 48
+    add eax, [web_scroll_y]
+    cmp eax, 0
+    jge .ww_ok
+    xor eax, eax
+.ww_ok:
+    mov [web_scroll_y], eax
+    call web_clamp_scroll
+    mov byte [gui_full_dirty], 1
+    ret
+
+term_handle_wheel:
+    test eax, eax
+    js .wt_up
+    call term_scroll_dn
+    ret
+.wt_up:
+    call term_scroll_up
+    ret
+
+note_handle_wheel:
+    imul eax, 3
+    add eax, [note_scroll_line]
+    cmp eax, 0
+    jge .wn_ok
+    xor eax, eax
+.wn_ok:
+    mov [note_scroll_line], eax
+    mov byte [gui_full_dirty], 1
+    ret
+
+gem_handle_wheel:
+    imul eax, 36
+    add eax, [gem_scroll]
+    cmp eax, 0
+    jge .wg_ok
+    xor eax, eax
+.wg_ok:
+    mov [gem_scroll], eax
+    mov byte [gui_full_dirty], 1
+    ret
+
+diag_handle_wheel:
+    cmp byte [diag_tab], 4
+    jne .wd_pci
+    call diag_buttons_wheel
+    ret
+.wd_pci:
+    cmp byte [diag_tab], 3
+    jne .wd_ret
+    test eax, eax
+    js .wd_up
+    mov eax, [pci_page]
+    inc eax
+    imul eax, 12
+    cmp eax, [pci_count]
+    jae .wd_ret
+    inc dword [pci_page]
+    mov byte [gui_full_dirty], 1
+    ret
+.wd_up:
+    cmp dword [pci_page], 0
+    je .wd_ret
+    dec dword [pci_page]
+    mov byte [gui_full_dirty], 1
+.wd_ret:
     ret
 
 ; ----------------------------------------------------------------------------
@@ -1799,9 +1636,8 @@ gui_handle_wheel:
     jne .done
     cmp byte [active_menu], MENU_NONE
     jne .done
-    mov ebp, eax                        ; save delta
+    mov ebp, eax
 
-    ; Find topmost open window under (mouse_x, mouse_y)
     mov eax, [mouse_x]
     mov ebx, [mouse_y]
     mov ecx, WIN_COUNT - 1
@@ -1828,7 +1664,6 @@ gui_handle_wheel:
     dec ecx
     jns .find_w
 
-    ; Fallback to active front window
     movzx edx, byte [z_order + WIN_COUNT - 1]
     imul esi, edx, WIN_STRUCT_SZ
     add esi, win_table
@@ -1837,166 +1672,12 @@ gui_handle_wheel:
 
 .dispatch:
     call gui_set_cli_from_win
-    mov eax, ebp                        ; EAX = signed wheel delta
-    cmp dl, WIN_WEB
-    je .w_web
-    cmp dl, WIN_TERM
-    je .w_term
-    cmp dl, WIN_NOTEPAD
-    je .w_note
-    cmp dl, WIN_FILES
-    je .w_files
-    cmp dl, WIN_GEMINI
-    je .w_gem
-    cmp dl, WIN_PERFMON
-    je .w_perf
-    cmp dl, WIN_MEDIA
-    je .w_media
-    cmp dl, WIN_DIAG
-    je .w_diag
-    jmp .done
-
-.w_web:
-    imul eax, 48
-    add eax, [web_scroll_y]
-    cmp eax, 0
-    jge .ww_ok
-    xor eax, eax
-.ww_ok:
-    mov [web_scroll_y], eax
-    call web_clamp_scroll
-    mov byte [gui_full_dirty], 1
-    jmp .done
-
-.w_term:
-    test eax, eax
-    js .wt_up
-    call term_scroll_dn
-    jmp .done
-.wt_up:
-    call term_scroll_up
-    jmp .done
-
-.w_note:
-    imul eax, 3
-    add eax, [note_scroll_line]
-    cmp eax, 0
-    jge .wn_ok
-    xor eax, eax
-.wn_ok:
-    mov [note_scroll_line], eax
-    mov byte [gui_full_dirty], 1
-    jmp .done
-
-.w_files:
-    call files_handle_wheel
-    jmp .done
-
-.w_gem:
-    ; gem_scroll offsets draw Y upward (wheel down = positive delta -> increase gem_scroll)
-    imul eax, 36
-    add eax, [gem_scroll]
-    cmp eax, 0
-    jge .wg_ok
-    xor eax, eax
-.wg_ok:
-    mov [gem_scroll], eax
-    mov byte [gui_full_dirty], 1
-    jmp .done
-
-.w_perf:
-    call perf_handle_wheel
-    jmp .done
-.w_media:
-    call media_handle_wheel
-    jmp .done
-
-.w_diag:
-    cmp byte [diag_tab], 4
-    jne .wd_pci
-    call diag_buttons_wheel
-    jmp .done
-.wd_pci:
-    cmp byte [diag_tab], 3
-    jne .done
-    test eax, eax
-    js .wd_up
-    mov eax, [pci_page]
-    inc eax
-    imul eax, 12
-    cmp eax, [pci_count]
-    jae .done
-    inc dword [pci_page]
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.wd_up:
-    cmp dword [pci_page], 0
-    je .done
-    dec dword [pci_page]
-    mov byte [gui_full_dirty], 1
-.done:
-    popad
-    ret
-
-; ----------------------------------------------------------------------------
-; Unified OS-Wide Clipboard Helpers (shares NOTE_CLIP_ADDR = 0x008B0000!)
-; ----------------------------------------------------------------------------
-; sys_clip_copy_z: ESI = NUL-terminated source string
-sys_clip_copy_z:
-    pushad
-    mov edi, NOTE_CLIP_ADDR
-    xor ecx, ecx
-.l:
-    lodsb
-    test al, al
+    mov eax, ebp
+    imul ebx, edx, AD_SZ
+    mov ebx, [app_descs + ebx + AD_ON_WHEEL]
+    test ebx, ebx
     jz .done
-    cmp ecx, NOTE_MAX - 1
-    jae .done
-    mov [edi], al
-    inc edi
-    inc ecx
-    jmp .l
-.done:
-    mov byte [edi], 0
-    mov [note_clip_len], ecx
-    popad
-    ret
-
-; sys_clip_paste_line: appends printable clipboard text up to newline / max_len
-;   EDI = dst buffer, EBX = ptr to dword len, ECX = max chars
-sys_clip_paste_line:
-    pushad
-    mov edx, [note_clip_len]
-    test edx, edx
-    jz .done
-    mov esi, NOTE_CLIP_ADDR
-    mov eax, [ebx]                      ; current len
-    mov ebp, ecx                        ; save max chars (don't clobber with byte read!)
-    cmp eax, ebp
-    jae .done
-.pl:
-    test edx, edx
-    jz .fin
-    cmp eax, ebp
-    jae .fin
-    mov cl, [esi]
-    inc esi
-    dec edx
-    cmp cl, 10
-    je .fin
-    cmp cl, 13
-    je .fin
-    cmp cl, 32
-    jb .pl
-    cmp cl, 126
-    ja .pl
-    mov [edi + eax], cl
-    inc eax
-    jmp .pl
-.fin:
-    mov byte [edi + eax], 0
-    mov [ebx], eax
-    mov byte [gui_full_dirty], 1
+    call ebx
 .done:
     popad
     ret
@@ -2267,8 +1948,10 @@ resize_start_mx:  dd 0
 resize_start_my:  dd 0
 resize_orig_w:    dd 0
 resize_orig_h:    dd 0
-tb_dbl_tick:      dd 0
-tb_dbl_win:       db 0xFF
+prev_drag_mx:    dd 0
+prev_drag_my:    dd 0
+tb_dbl_state:    dd -1, 0, 0, 0
+desk_dbl_state:  dd -1, 0, 0, 0
 
 cur_win_id:       dd 0
 cur_win_ptr:      dd 0
@@ -2279,7 +1962,7 @@ cli_w:            dd 0
 cli_h:            dd 0
 
 ; Frontmost window is WIN_DIAG on fresh boot (Calendar staggered behind left)
-z_order:          db WIN_MEDIA, WIN_PERFMON, WIN_GREENHOUSE, WIN_PROGMGR, WIN_GEMINI, WIN_FILES, WIN_WEB, WIN_TERM, WIN_PAINT, WIN_NOTEPAD, WIN_CALENDAR, WIN_DIAG
+z_order:          db WIN_PKG_3, WIN_PKG_2, WIN_PKG_1, WIN_PKG_0, WIN_DOOM, WIN_MEDIA, WIN_PERFMON, WIN_GREENHOUSE, WIN_PROGMGR, WIN_GEMINI, WIN_FILES, WIN_WEB, WIN_TERM, WIN_PAINT, WIN_NOTEPAD, WIN_CALENDAR, WIN_DIAG
 
 win_table:
     ; 0: App Hub (closed by default; Desktop Icons + Start Menu replace it)
@@ -2310,8 +1993,8 @@ win_table:
     dd 280, 34, 680, 500
     db 0, 0, 0, 0
     dd str_title_web, 0, 0
-    ; 7: File Manager
-    dd 240, 80, 510, 390
+    ; 7: File Manager (Modern File Explorer)
+    dd 150, 56, 720, 480
     db 0, 0, 0, 0
     dd str_title_files, 0, 0
     ; 8: Gemini AI Neural Link
@@ -2330,20 +2013,92 @@ win_table:
     dd 160, 48, 560, 430
     db 0, 0, 0, 0
     dd str_title_media, 0, 0
+    ; 12: HackDOOM (640x400 2x client area!)
+    dd 180, 54, 648, 451
+    db 0, 0, 0, 0
+    dd str_title_doom, 0, 0
+    ; 13..16: Dynamic Package App Slots (WIN_PKG_0..WIN_PKG_3)
+    dd 120, 64, 440, 360
+    db 0, 0, 0, 0
+    dd (PKM_SLOTS + 0*PKM_SLOT_SZ + PSL_TITLE), 0, 0
+    dd 152, 92, 440, 360
+    db 0, 0, 0, 0
+    dd (PKM_SLOTS + 1*PKM_SLOT_SZ + PSL_TITLE), 0, 0
+    dd 184, 120, 440, 360
+    db 0, 0, 0, 0
+    dd (PKM_SLOTS + 2*PKM_SLOT_SZ + PSL_TITLE), 0, 0
+    dd 216, 148, 440, 360
+    db 0, 0, 0, 0
+    dd (PKM_SLOTS + 3*PKM_SLOT_SZ + PSL_TITLE), 0, 0
 
-win_min_dims:
-    dd 404, 232     ; WIN_PROGMGR
-    dd 510, 470     ; WIN_CALENDAR
-    dd 488, 470     ; WIN_DIAG
-    dd 568, 220     ; WIN_NOTEPAD
-    dd 500, 364     ; WIN_PAINT
-    dd 520, 240     ; WIN_TERM
-    dd 676, 320     ; WIN_WEB
-    dd 510, 390     ; WIN_FILES
-    dd 580, 300     ; WIN_GEMINI
-    dd 804, 668     ; WIN_GREENHOUSE
-    dd 520, 420     ; WIN_PERFMON
-    dd 540, 380     ; WIN_MEDIA
+; Unified App Descriptor VTable (48 bytes/entry x 12 apps)
+AD_MIN_W      equ 0
+AD_MIN_H      equ 4
+AD_MINI_ICON  equ 8
+AD_FLAGS      equ 12
+AD_ON_DRAW    equ 16
+AD_ON_KEY     equ 20
+AD_ON_CLICK   equ 24
+AD_ON_WHEEL   equ 28
+AD_ON_CLOSE   equ 32
+AD_ON_CLEAR   equ 36
+AD_ON_DRAG    equ 40
+AD_ON_MUP     equ 44
+AD_SZ         equ 48
+ADF_EDIT_CTX  equ 1
+
+app_descs:
+    ; 0: WIN_PROGMGR
+    dd 404, 232, WIN_PROGMGR, 0
+    dd draw_client_progmgr, 0, progmgr_handle_click, 0, 0, 0, 0, 0
+    ; 1: WIN_CALENDAR
+    dd 510, 470, WIN_CALENDAR, ADF_EDIT_CTX
+    dd draw_client_calendar, cal_handle_key, cal_handle_click, cal_handle_wheel, 0, cal_clear_input, 0, 0
+    ; 2: WIN_DIAG
+    dd 488, 470, WIN_DIAG, ADF_EDIT_CTX
+    dd draw_client_diag, diag_handle_key, diag_handle_click, diag_handle_wheel, diag_on_close_hook, diag_clear_input, 0, 0
+    ; 3: WIN_NOTEPAD
+    dd 568, 220, WIN_NOTEPAD, ADF_EDIT_CTX
+    dd draw_client_notepad, note_handle_key, note_handle_click, note_handle_wheel, note_on_close_hook, note_clear_input, note_handle_drag, 0
+    ; 4: WIN_PAINT
+    dd 500, 364, WIN_PAINT, 0
+    dd draw_client_paint, paint_handle_key, paint_handle_click, 0, paint_on_close_hook, 0, paint_handle_drag, paint_handle_mouseup
+    ; 5: WIN_TERM
+    dd 520, 240, WIN_TERM, ADF_EDIT_CTX
+    dd draw_client_term, term_handle_key, term_handle_click, term_handle_wheel, 0, term_clear_input, 0, 0
+    ; 6: WIN_WEB
+    dd 676, 320, WIN_WEB, ADF_EDIT_CTX
+    dd draw_client_web, web_handle_key, web_handle_click, web_handle_wheel, web_on_close_hook, web_clear_input, 0, 0
+    ; 7: WIN_FILES
+    dd 560, 390, WIN_FILES, ADF_EDIT_CTX
+    dd draw_client_files, files_handle_key, files_handle_click, files_handle_wheel, 0, files_clear_input, 0, 0
+    ; 8: WIN_GEMINI
+    dd 580, 300, WIN_GEMINI, ADF_EDIT_CTX
+    dd draw_client_gemini, gem_handle_key, gem_handle_click, gem_handle_wheel, 0, gem_clear_input, 0, 0
+    ; 9: WIN_GREENHOUSE
+    dd 804, 668, 15, ADF_EDIT_CTX
+    dd draw_client_greenhouse, gh_handle_key, gh_handle_click, 0, 0, gh_clear_input, 0, 0
+    ; 10: WIN_PERFMON
+    dd 520, 420, 16, 0
+    dd draw_client_perf, perf_handle_key, perf_handle_click, perf_handle_wheel, 0, 0, 0, 0
+    ; 11: WIN_MEDIA
+    dd 540, 380, 17, ADF_EDIT_CTX
+    dd draw_client_media, media_handle_key, media_handle_click, media_handle_wheel, media_on_close_hook, media_clear_input, 0, 0
+    ; 12: WIN_DOOM
+    dd 328, 251, 18, 0
+    dd draw_client_doom, doom_handle_key, doom_handle_click, doom_handle_wheel, doom_on_close_hook, 0, 0, 0
+    ; 13: WIN_PKG_0
+    dd 240, 180, 19, 0
+    dd pkg_slot_draw_0, pkg_slot_key_0, pkg_slot_click_0, pkg_slot_wheel_0, pkg_slot_close_0, 0, 0, 0
+    ; 14: WIN_PKG_1
+    dd 240, 180, 19, 0
+    dd pkg_slot_draw_1, pkg_slot_key_1, pkg_slot_click_1, pkg_slot_wheel_1, pkg_slot_close_1, 0, 0, 0
+    ; 15: WIN_PKG_2
+    dd 240, 180, 19, 0
+    dd pkg_slot_draw_2, pkg_slot_key_2, pkg_slot_click_2, pkg_slot_wheel_2, pkg_slot_close_2, 0, 0, 0
+    ; 16: WIN_PKG_3
+    dd 240, 180, 19, 0
+    dd pkg_slot_draw_3, pkg_slot_key_3, pkg_slot_click_3, pkg_slot_wheel_3, pkg_slot_close_3, 0, 0, 0
 
 win_saved_rects:
     times (WIN_COUNT * 4) dd 0
@@ -2359,6 +2114,7 @@ str_title_gemini: db "GEMINI // NEURAL LINK", 0
 str_title_gh:     db "Greenhouse Smart Hub", 0
 str_title_perf:   db "Performance Monitor", 0
 str_title_media:  db "Media Player 95", 0
+str_title_doom:   db "HackDOOM v2.0 - Episode 1", 0
 
 str_mb_file:      db "File", 0
 str_mb_view:      db "View", 0

@@ -46,6 +46,7 @@ ac97_init:
     mov byte [ac97_present], 0
     mov byte [ac97_playing], 0
     mov byte [ac97_eof_queued], 0
+    mov byte [ac97_sys_sound], 0
     mov byte [ac97_muted], 0
     mov byte [ac97_has_vra], 0
     mov dword [ac97_vol], 24            ; default 24/31 (~77%)
@@ -514,6 +515,14 @@ ac97_poll:
 
 .eof:
     call ac97_stop_stream
+    cmp byte [ac97_sys_sound], 1
+    jne .eof_media
+    mov byte [ac97_sys_sound], 0
+    mov dword [audio_total_frames], 0
+    mov dword [audio_play_frame], 0
+    popad
+    ret
+.eof_media:
     call media_on_eof
     popad
     ret
@@ -545,6 +554,7 @@ ac97_poll:
 ac97_present:       db 0
 ac97_playing:       db 0
 ac97_eof_queued:    db 0
+ac97_sys_sound:     db 0
 ac97_need_run:      db 0
 ac97_filled_any:    db 0
 ac97_muted:         db 0

@@ -27,6 +27,7 @@ MENU_EDIT_CTX   equ 9
 SUB_NONE        equ 0
 SUB_PROGRAMS    equ 1
 SUB_SETTINGS    equ 2
+SUB_PACKAGES    equ 3
 
 ; Modal dialog IDs
 DLG_NONE        equ 0
@@ -41,7 +42,7 @@ TRAY_W          equ 196
 MENU_ITEM_H     equ 22
 MENU_SEP_H      equ 8
 START_SIDE_W    equ 26
-DESK_ICON_COUNT equ 12
+DESK_ICON_COUNT equ 13
 DESK_TILE_W     equ 84
 DESK_TILE_H     equ 72
 
@@ -50,6 +51,8 @@ DESK_TILE_H     equ 72
 ACT_NONE            equ 0
 ACT_SUB_PROGRAMS    equ 1
 ACT_SUB_SETTINGS    equ 2
+ACT_SUB_PACKAGES    equ 3
+ACT_OPEN_PKG_BASE   equ 100
 ACT_OPEN_PROGMGR    equ 10
 ACT_OPEN_CAL        equ 11
 ACT_OPEN_DIAG       equ 12
@@ -70,6 +73,7 @@ ACT_DLG_SHUTDOWN    equ 26
 ACT_OPEN_PERF       equ 27
 ACT_OPEN_BUTTONS    equ 28
 ACT_OPEN_MEDIA      equ 29
+ACT_OPEN_DOOM       equ 50
 ACT_SAVE_ALL        equ 30
 ACT_CLOSE_ACT       equ 31
 ACT_THEME_CYBER     equ 32
@@ -561,6 +565,8 @@ gui_hit_desktop_icon:
 gui_launch_desktop_icon:
     pushad
     movzx eax, cl
+    cmp eax, DESK_ICON_COUNT
+    jae .done
     cmp al, 8
     je .open_disp
     movzx edi, byte [desk_icon_targets + eax]
@@ -568,6 +574,7 @@ gui_launch_desktop_icon:
     je .open_gh
     call win_restore_and_focus
     mov byte [gui_full_dirty], 1
+.done:
     popad
     ret
 .open_gh:
@@ -725,36 +732,6 @@ draw_taskbar:
     mov edi, [tb_task_bw]
     add edi, 4
     imul eax, edi
-    add eax, 198                        ; button x
-    mov ebx, [tb_y]
-    add ebx, 3
-    push ecx
-    push edx
-    push esi
-    mov ecx, [tb_task_bw]
-    mov edx, 24
-
-    ; Active front window? (state==1 && win_id==ebp)
-    xor edi, edi                        ; raised
-    mov [tb_is_act], byte 0
-    cmp byte [esi + WF_STATE], 1
-    jne .tk_fill
-    mov eax, [esp + 4]                  ; win_id
-    cmp eax, ebp
-    jne .tk_fill
-    mov byte [tb_is_act], 1
-    mov edi, 1                          ; sunken
-.tk_fill:
-    mov eax, [esp + 8]                  ; restore? No, save x in [sh_x]
-    pop esi
-    pop edx
-    pop ecx
-
-    ; Redo cleanly using locals
-    mov eax, ecx
-    mov edi, [tb_task_bw]
-    add edi, 4
-    imul eax, edi
     add eax, 198
     mov [sh_x], eax
     mov ebx, [tb_y]
@@ -804,27 +781,14 @@ draw_taskbar:
     pop edx
     pop ecx
 
-    ; Mini icon
+    ; Mini icon via APP_DESC
     push ecx
     mov eax, [sh_x]
     add eax, 5
     mov ebx, [sh_y]
     add ebx, 5
-    mov ecx, edx
-    cmp ecx, WIN_GREENHOUSE
-    jne .tk_ico_pf
-    mov ecx, 15
-    jmp .tk_ico_go
-.tk_ico_pf:
-    cmp ecx, WIN_PERFMON
-    jne .tk_ico_md
-    mov ecx, 16
-    jmp .tk_ico_go
-.tk_ico_md:
-    cmp ecx, WIN_MEDIA
-    jne .tk_ico_go
-    mov ecx, 17
-.tk_ico_go:
+    imul ecx, edx, AD_SZ
+    mov ecx, [app_descs + ecx + AD_MINI_ICON]
     call draw_mini_icon
     pop ecx
 
@@ -1097,8 +1061,7 @@ handle_taskbar_click:
 .tr_spk:
     cmp eax, 102
     jge .tr_clk
-    mov esi, melody_boot
-    call sound_play_melody
+    call sound_play_boot_ambient
     jmp .ht_done
 .tr_clk:
     mov edi, WIN_CALENDAR
@@ -1314,12 +1277,10 @@ gui_draw_menus:
     cmp byte [opt_shadows], 1
     jne .gdm_box
     mov eax, [menu_x]
-    add eax, 4
     mov ebx, [menu_y]
-    add ebx, 4
     mov ecx, [menu_w]
     mov edx, [menu_h]
-    call gfx_shadow_rect
+    call gfx_draw_window_shadow
 
 .gdm_box:
     mov eax, [menu_x]
@@ -1414,11 +1375,7 @@ gui_draw_submenu:
     push esi
     cmp byte [opt_shadows], 1
     jne .sb_box
-    add eax, 4
-    add ebx, 4
-    call gfx_shadow_rect
-    sub eax, 4
-    sub ebx, 4
+    call gfx_draw_window_shadow
 .sb_box:
     mov esi, [thm_menu_bg]
     call gfx_fill_rect
@@ -1438,12 +1395,20 @@ menu_get_sub_rect:
     mov ecx, 192
     mov ebx, [menu_y]
     add ebx, 3
+    cmp byte [active_submenu], SUB_PACKAGES
+    jne .msr_chk_set
+    mov esi, PKM_ITEMS
+    mov ecx, 200
+    mov ebx, [menu_y]
+    add ebx, 3 + MENU_ITEM_H
+    jmp .msr_m
+.msr_chk_set:
     cmp byte [active_submenu], SUB_SETTINGS
     jne .msr_m
     mov esi, menu_set_items
     mov ecx, 200
     mov ebx, [menu_y]
-    add ebx, 3 + 5 * MENU_ITEM_H + MENU_SEP_H
+    add ebx, 3 + 6 * MENU_ITEM_H + MENU_SEP_H
 .msr_m:
     call menu_measure_height            ; EAX = h
     mov edx, eax
@@ -1538,9 +1503,11 @@ menu_draw_item_list:
     call gfx_draw_string
     pop esi
 
-    ; Submenu arrow '>' for ACT_SUB_PROGRAMS / ACT_SUB_SETTINGS
+    ; Submenu arrow '>' for ACT_SUB_PROGRAMS / ACT_SUB_PACKAGES / ACT_SUB_SETTINGS
     mov eax, [esi + 8]
     cmp eax, ACT_SUB_PROGRAMS
+    je .mil_arr
+    cmp eax, ACT_SUB_PACKAGES
     je .mil_arr
     cmp eax, ACT_SUB_SETTINGS
     jne .mil_nx
@@ -1711,8 +1678,13 @@ gui_update_hover:
     jne .uh_done
     mov dword [sub_hover_idx], -1
     cmp eax, ACT_SUB_PROGRAMS
-    jne .uh_s2
+    jne .uh_spkg
     mov byte [active_submenu], SUB_PROGRAMS
+    jmp .uh_done
+.uh_spkg:
+    cmp eax, ACT_SUB_PACKAGES
+    jne .uh_s2
+    mov byte [active_submenu], SUB_PACKAGES
     jmp .uh_done
 .uh_s2:
     cmp eax, ACT_SUB_SETTINGS
@@ -1787,8 +1759,14 @@ gui_handle_menu_click:
     mov [sh_y], ecx
     call menu_hit_list                  ; EAX=action_id
     cmp eax, ACT_SUB_PROGRAMS
-    jne .hmc_s2
+    jne .hmc_spkg
     mov byte [active_submenu], SUB_PROGRAMS
+    mov byte [gui_full_dirty], 1
+    jmp .hmc_consumed
+.hmc_spkg:
+    cmp eax, ACT_SUB_PACKAGES
+    jne .hmc_s2
+    mov byte [active_submenu], SUB_PACKAGES
     mov byte [gui_full_dirty], 1
     jmp .hmc_consumed
 .hmc_s2:
@@ -1857,6 +1835,8 @@ gui_exec_menu_action:
     je .a_perf
     cmp eax, ACT_OPEN_MEDIA
     je .a_media
+    cmp eax, ACT_OPEN_DOOM
+    je .a_doom
     cmp eax, ACT_OPEN_BUTTONS
     je .a_buttons
     cmp eax, ACT_CALIBRATE
@@ -1909,6 +1889,12 @@ gui_exec_menu_action:
     je .a_esel
     cmp eax, ACT_EDIT_CLEAR
     je .a_eclr
+    cmp eax, ACT_OPEN_PKG_BASE
+    jb .a_done
+    cmp eax, ACT_OPEN_PKG_BASE + 32
+    jae .a_done
+    sub eax, ACT_OPEN_PKG_BASE
+    call pkg_launch_by_db_idx
     popad
     ret
 
@@ -1984,6 +1970,11 @@ gui_exec_menu_action:
           mov byte [gui_full_dirty], 1
           popad
           ret
+.a_doom:  mov edi, WIN_DOOM
+          call win_restore_and_focus
+          mov byte [gui_full_dirty], 1
+          popad
+          ret
 .a_buttons:
           mov byte [diag_tab], 4
           mov edi, WIN_DIAG
@@ -1991,17 +1982,20 @@ gui_exec_menu_action:
           mov byte [gui_full_dirty], 1
           popad
           ret
-.a_ecut:  mov al, 0x18                  ; Ctrl+X
+.a_ecut:  mov byte [kbd_last_mods], 0
+          mov al, 0x18                  ; Ctrl+X
           call gui_handle_key
           mov byte [gui_full_dirty], 1
           popad
           ret
-.a_ecopy: mov al, 0x03                  ; Ctrl+C
+.a_ecopy: mov byte [kbd_last_mods], 0
+          mov al, 0x03                  ; Ctrl+C
           call gui_handle_key
           mov byte [gui_full_dirty], 1
           popad
           ret
-.a_epaste: mov al, 0x16                 ; Ctrl+V
+.a_epaste: mov byte [kbd_last_mods], 0
+          mov al, 0x16                 ; Ctrl+V
           call gui_handle_key
           mov byte [gui_full_dirty], 1
           popad
@@ -2104,11 +2098,7 @@ gui_exec_menu_action:
           popad
           ret
 .a_ccls:  movzx edx, byte [ctx_target_win]
-          imul esi, edx, WIN_STRUCT_SZ
-          add esi, win_table
-          mov byte [esi + WF_STATE], 0
-          call gui_promote_next_open
-          mov byte [gui_full_dirty], 1
+          call gui_close_window
 .a_done:  popad
           ret
 
@@ -2158,6 +2148,12 @@ gui_close_active_win:
     pushad
     cmp byte [active_modal], DLG_NONE
     je .ca_menu
+    cmp byte [active_modal], DLG_DISPLAY
+    jne .ca_m_clr
+    call dlg_display_cancel
+    popad
+    ret
+.ca_m_clr:
     mov byte [active_modal], DLG_NONE
     mov byte [gui_full_dirty], 1
     popad
@@ -2174,9 +2170,7 @@ gui_close_active_win:
     add esi, win_table
     cmp byte [esi + WF_STATE], 1
     jne .ca_done
-    mov byte [esi + WF_STATE], 0
-    call gui_promote_next_open
-    mov byte [gui_full_dirty], 1
+    call gui_close_window
 .ca_done:
     popad
     ret
@@ -2261,6 +2255,28 @@ gui_cascade_windows:
     mov byte [esi + WF_MAXED], 0
     mov [esi + WF_X], eax
     mov [esi + WF_Y], ebx
+    ; Clamp cascaded window inside desktop bounds
+    mov edi, [screen_w]
+    sub edi, [esi + WF_W]
+    cmp edi, 0
+    jge .cw_xm
+    xor edi, edi
+.cw_xm:
+    cmp eax, edi
+    jle .cw_y
+    mov [esi + WF_X], edi
+.cw_y:
+    mov edi, [screen_h]
+    sub edi, TASKBAR_H
+    sub edi, [esi + WF_H]
+    cmp edi, 0
+    jge .cw_ym
+    xor edi, edi
+.cw_ym:
+    cmp ebx, edi
+    jle .cw_st
+    mov [esi + WF_Y], edi
+.cw_st:
     add eax, 28
     add ebx, 28
     mov edi, [screen_h]
@@ -2328,8 +2344,19 @@ gui_tile_windows:
     mov dword [esi + WF_Y], 8
     mov eax, [sh_w]
     sub eax, 4
+    push edi
+    imul edi, ecx, AD_SZ
+    cmp eax, [app_descs + edi + AD_MIN_W]
+    jge .tw_wok
+    mov eax, [app_descs + edi + AD_MIN_W]
+.tw_wok:
     mov [esi + WF_W], eax
     mov eax, [sh_h]
+    cmp eax, [app_descs + edi + AD_MIN_H]
+    jge .tw_hok
+    mov eax, [app_descs + edi + AD_MIN_H]
+.tw_hok:
+    pop edi
     mov [esi + WF_H], eax
     add edi, [sh_w]
 .tw_snx:
@@ -2404,13 +2431,7 @@ dlg_draw_frame:
     ; Shadow
     cmp byte [opt_shadows], 1
     jne .df_bg
-    push eax
-    push ebx
-    add eax, 5
-    add ebx, 5
-    call gfx_shadow_rect
-    pop ebx
-    pop eax
+    call gfx_draw_window_shadow
 .df_bg:
     push esi
     mov esi, [thm_frame]
@@ -2759,30 +2780,16 @@ gui_dlg_run:
     mov edi, [thm_btn_fg]
     call gfx_draw_string
 
-    ; Sunken text input
+    ; Sunken text input via unified ui_line_draw (auto tail-scroll + clip!)
     mov eax, [dlg_x]
     add eax, 18
     mov ebx, [dlg_y]
     add ebx, 78
     mov ecx, 384
     mov edx, 26
-    mov esi, 0x00FFFFFF
-    call gfx_fill_rect
-    mov edi, 1
-    call gfx_bevel_95
-    add eax, 6
-    add ebx, 5
     mov esi, run_in_buf
-    mov edi, 0x00000000
-    call gfx_draw_string
-    cmp byte [cursor_blink], 1
-    jne .dr_hint
-    mov edx, [run_in_len]
-    lea eax, [eax + edx*8]
-    mov ecx, 2
-    mov edx, 16
-    mov esi, 0x00000000
-    call gfx_fill_rect
+    mov edi, UI_LD_FOCUSED | UI_LD_LIGHT
+    call ui_line_draw
 
 .dr_hint:
     mov eax, [dlg_x]
@@ -3033,52 +3040,12 @@ gui_modal_key:
 .mk_run_type:
     cmp byte [active_modal], DLG_RUN
     jne .mk_done
-    cmp al, 0x03                        ; Ctrl+C copy Run box
-    jne .mk_r_cut
-    mov esi, run_in_buf
-    call sys_clip_copy_z
-    jmp .mk_done
-.mk_r_cut:
-    cmp al, 0x18                        ; Ctrl+X cut Run box
-    jne .mk_r_paste
-    mov esi, run_in_buf
-    call sys_clip_copy_z
-    mov byte [run_in_buf], 0
-    mov dword [run_in_len], 0
-    mov byte [gui_full_dirty], 1
-    jmp .mk_done
-.mk_r_paste:
-    cmp al, 0x16                        ; Ctrl+V paste into Run box
-    jne .mk_r_bs
     mov edi, run_in_buf
     mov ebx, run_in_len
+    xor edx, edx
     mov ecx, 60
-    call sys_clip_paste_line
-    jmp .mk_done
-.mk_r_bs:
-    cmp al, 8                           ; Backspace
-    jne .mk_ch
-    mov ecx, [run_in_len]
-    test ecx, ecx
-    jz .mk_done
-    dec ecx
-    mov byte [run_in_buf + ecx], 0
-    mov [run_in_len], ecx
-    mov byte [gui_full_dirty], 1
-    jmp .mk_done
-.mk_ch:
-    cmp al, 32
-    jb .mk_done
-    cmp al, 126
-    ja .mk_done
-    mov ecx, [run_in_len]
-    cmp ecx, 60
-    jae .mk_done
-    mov [run_in_buf + ecx], al
-    inc ecx
-    mov byte [run_in_buf + ecx], 0
-    mov [run_in_len], ecx
-    mov byte [gui_full_dirty], 1
+    xor esi, esi
+    call ui_line_key
 .mk_done:
     popad
     ret
@@ -3327,19 +3294,16 @@ dlg_shutdown_exec:
 .dse_1:
     cmp byte [shut_radio_idx], 1
     jne .dse_2
-    ; Close all windows
-    xor ecx, ecx
+    ; Close all windows cleanly via gui_close_window lifecycle hook
+    xor edx, edx
 .dse_cl:
-    cmp ecx, WIN_COUNT
+    cmp edx, WIN_COUNT
     jae .dse_done
-    imul esi, ecx, WIN_STRUCT_SZ
-    add esi, win_table
-    mov byte [esi + WF_STATE], 0
-    inc ecx
+    call gui_close_window
+    inc edx
     jmp .dse_cl
 .dse_2:
-    mov esi, melody_wifi_ok
-    call sound_play_melody
+    call sound_play_boot_ambient
 .dse_done:
     mov byte [gui_full_dirty], 1
     ret
@@ -3437,6 +3401,9 @@ dlg_run_execute:
     mov edi, str_al_smb
     call run_str_eq
     jc .re_smb
+    mov edi, str_al_doom
+    call run_str_eq
+    jc .re_doom
 
     ; Default: execute in Terminal
     mov edi, WIN_TERM
@@ -3482,6 +3449,9 @@ dlg_run_execute:
 .re_media:
           mov edi, WIN_MEDIA
           jmp .re_open
+.re_doom:
+          mov edi, WIN_DOOM
+          jmp .re_open
 .re_smb:
           mov byte [files_mode], 1
           mov edi, WIN_FILES
@@ -3491,104 +3461,23 @@ dlg_run_execute:
           mov edi, WIN_DIAG
           jmp .re_open
 
-; Clears active focused input field for Edit context menu -> Clear Field
+; Clears active focused input field for Edit context menu -> Clear Field via APP_DESC
 gui_clear_active_input:
     pushad
     movzx edx, byte [z_order + WIN_COUNT - 1]
-    cmp dl, WIN_TERM
-    jne .cl_web
-    mov byte [term_in_buf], 0
-    mov dword [term_in_len], 0
-    mov dword [term_in_cur], 0
-    jmp .cl_d
-.cl_web:
-    cmp dl, WIN_WEB
-    jne .cl_gem
-    cmp byte [web_find_focus], 1
-    jne .cl_w_url
-    mov byte [web_find_buf], 0
-    mov dword [web_find_len], 0
-    jmp .cl_d
-.cl_w_url:
-    mov byte [web_url_buf], 0
-    mov dword [web_url_len], 0
-    mov dword [web_url_cursor], 0
-    mov dword [web_url_hscroll], 0
-    jmp .cl_d
-.cl_gem:
-    cmp dl, WIN_GEMINI
-    jne .cl_diag
-    cmp byte [gem_key_mode], 1
-    jne .cl_g_pr
-    mov byte [gem_key_buf], 0
-    mov dword [gem_key_len], 0
-    jmp .cl_d
-.cl_g_pr:
-    mov byte [gem_prompt_buf], 0
-    mov dword [gem_prompt_len], 0
-    jmp .cl_d
-.cl_diag:
-    cmp dl, WIN_DIAG
-    jne .cl_files
-    cmp byte [diag_wf_focus], 1
-    jne .cl_d_pw
-    mov byte [wifi_ssid], 0
-    mov dword [wifi_ssid_len], 0
-    jmp .cl_d
-.cl_d_pw:
-    cmp byte [diag_wf_focus], 2
-    jne .cl_d
-    mov byte [wifi_pass], 0
-    mov dword [wifi_pass_len], 0
-    jmp .cl_d
-.cl_files:
-    cmp dl, WIN_FILES
-    jne .cl_d
-    mov byte [files_in_buf], 0
-    mov dword [files_in_len], 0
+    imul ebx, edx, AD_SZ
+    mov ebx, [app_descs + ebx + AD_ON_CLEAR]
+    test ebx, ebx
+    jz .cl_d
+    call ebx
+    mov byte [gui_full_dirty], 1
 .cl_d:
     popad
     ret
 
-; Case-insensitive exact compare ESI vs EDI -> CF=1 if equal
+; Case-insensitive exact compare ESI vs EDI -> CF=1 if equal (delegates to ui_kit)
 run_str_eq:
-    push eax
-    push esi
-    push edi
-.rse_l:
-    mov al, [esi]
-    mov ah, [edi]
-    cmp al, 'A'
-    jb .rse_1
-    cmp al, 'Z'
-    ja .rse_1
-    add al, 32
-.rse_1:
-    cmp ah, 'A'
-    jb .rse_2
-    cmp ah, 'Z'
-    ja .rse_2
-    add ah, 32
-.rse_2:
-    cmp al, ah
-    jne .rse_no
-    test al, al
-    jz .rse_yes
-    inc esi
-    inc edi
-    jmp .rse_l
-.rse_yes:
-    pop edi
-    pop esi
-    pop eax
-    stc
-    ret
-.rse_no:
-    pop edi
-    pop esi
-    pop eax
-    clc
-    ret
+    jmp sys_str_eq_ci
 
 ; ============================================================================
 ; Shell State, Menu Tables & Strings
@@ -3597,8 +3486,6 @@ desktop_wp_id:      db 0                ; 0=Horizon, 1=Grid, 2=Matrix, 3=Solid
 opt_shadows:        db 1
 opt_scanlines:      db 0
 desk_sel_idx:       dd -1
-desk_last_click_t:  dd 0
-desk_last_click_i:  dd -1
 
 active_menu:        db MENU_NONE
 active_submenu:     db SUB_NONE
@@ -3650,10 +3537,10 @@ ml_hov:             dd -1
 ml_cur_y:           dd 0
 
 desk_icon_targets:
-    db WIN_DIAG, WIN_WEB, WIN_GEMINI, WIN_TERM, WIN_FILES, WIN_CALENDAR, WIN_NOTEPAD, WIN_PAINT, 0xFF, WIN_GREENHOUSE, WIN_PERFMON, WIN_MEDIA
+    db WIN_DIAG, WIN_WEB, WIN_GEMINI, WIN_TERM, WIN_FILES, WIN_CALENDAR, WIN_NOTEPAD, WIN_PAINT, 0xFF, WIN_GREENHOUSE, WIN_PERFMON, WIN_MEDIA, WIN_DOOM
 
 desk_icon_labels:
-    dd str_di_0, str_di_1, str_di_2, str_di_3, str_di_4, str_di_5, str_di_6, str_di_7, str_di_8, str_di_9, str_di_10, str_di_11
+    dd str_di_0, str_di_1, str_di_2, str_di_3, str_di_4, str_di_5, str_di_6, str_di_7, str_di_8, str_di_9, str_di_10, str_di_11, str_di_12
 
 str_di_0: db "My X41T", 0
 str_di_1: db "Cyber Web", 0
@@ -3667,10 +3554,12 @@ str_di_8: db "Display", 0
 str_di_9: db "Greenhouse", 0
 str_di_10: db "Perf Mon", 0
 str_di_11: db "Media 95", 0
+str_di_12: db "HackDOOM", 0
 
 ; Menu tables (label_ptr, icon_id, action_id; icon_id=-2 -> separator)
 menu_start_items:
     dd str_ms_prog,  0,  ACT_SUB_PROGRAMS
+    dd str_ms_pkgs, 19,  ACT_SUB_PACKAGES
     dd str_ms_web,   6,  ACT_OPEN_WEB
     dd str_ms_gem,   8,  ACT_OPEN_GEMINI
     dd str_ms_gh,    15, ACT_OPEN_GH
@@ -3678,6 +3567,7 @@ menu_start_items:
     dd str_ms_files, 7,  ACT_OPEN_FILES
     dd str_ms_perf,  16, ACT_OPEN_PERF
     dd str_ms_media, 17, ACT_OPEN_MEDIA
+    dd str_ms_doom,  18, ACT_OPEN_DOOM
     dd str_sep,     -2,  ACT_NONE
     dd str_ms_set,  11,  ACT_SUB_SETTINGS
     dd str_ms_run,  12,  ACT_DLG_RUN
@@ -3698,6 +3588,7 @@ menu_prog_items:
     dd str_mp_diag,  2, ACT_OPEN_DIAG
     dd str_ms_perf,  16, ACT_OPEN_PERF
     dd str_ms_media, 17, ACT_OPEN_MEDIA
+    dd str_ms_doom,  18, ACT_OPEN_DOOM
     dd str_mp_hub,   0, ACT_OPEN_PROGMGR
     dd 0, 0, 0
 
@@ -3754,6 +3645,7 @@ menu_desk_items:
     dd str_ms_gh,    15, ACT_OPEN_GH
     dd str_ms_perf,  16, ACT_OPEN_PERF
     dd str_ms_media, 17, ACT_OPEN_MEDIA
+    dd str_ms_doom,  18, ACT_OPEN_DOOM
     dd str_sep,     -2, ACT_NONE
     dd str_mw_casc, 10, ACT_CASCADE
     dd str_mw_tile, 10, ACT_TILE
@@ -3785,6 +3677,7 @@ str_side_95:        db "95", 0
 str_sep:            db "-", 0
 
 str_ms_prog:        db "Programs", 0
+str_ms_pkgs:        db "Packages", 0
 str_ms_web:         db "Cyber Browser", 0
 str_ms_gem:         db "Gemini AI Link", 0
 str_ms_gh:          db "Greenhouse Hub", 0
@@ -3792,6 +3685,7 @@ str_ms_term:        db "Terminal Shell", 0
 str_ms_files:       db "File Manager", 0
 str_ms_perf:        db "Perf Monitor", 0
 str_ms_media:       db "Media Player 95", 0
+str_ms_doom:        db "HackDOOM", 0
 str_ms_set:         db "Settings", 0
 str_ms_run:         db "Run...", 0
 str_ms_abt:         db "About HackOS 95...", 0
@@ -3900,3 +3794,4 @@ str_al_play:        db "play", 0
 str_al_music:       db "music", 0
 str_al_audio:       db "audio", 0
 str_al_smb:         db "smb", 0
+str_al_doom:        db "doom", 0

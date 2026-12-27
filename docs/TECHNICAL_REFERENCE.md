@@ -231,5 +231,27 @@ ch:06 au:09 as:0C eap:4 gtk:1 dh:3 ok:04 er:00
     - `T4-AUDIO` (`barn audio Barnmedia audiobook.m4b`): live MP3 streaming (`pcm_peak = 4904`, live spectrum bars).
     - `T5`: `smb ls` after streaming seamlessly reconnected via `smb_ensure_connected`.
     - `T6`: Offline `6:H264` demo & all 7 self-test pills green.
+- **v0.18.0 Direct Native Package Manager (`hpkg`), `HackABI v1`, `ELF32` + `HXA1` Loaders & Dynamic Window Slots:**
+  - **Memory Map (`src/kernel/bootinfo.inc`):**
+    - `PKG_RAM_BASE` (`0x05000000`, 2 MB): `PKG_DB_BUF` (4 KB, 32×128 B installed DB), `PKG_REPO_BUF` (16 KB, 64×256 B repo index), `PKG_WORK_BUF` (4 KB, 512 B URL/path/redirect buffers), `PKG_MENU_BUF` (4 KB, dynamic Start→Packages items + 4×80 B slot states/titles), `PKG_REPO_RAW` (64 KB), `PKG_DL_RAW` (896 KB), `PKG_DL_BODY` (1 MB).
+    - `APP_SLOTS_BASE` (`0x05200000`, 8 MB): 4 concurrent dynamic GUI app slots × 2 MB (`WIN_PKG_0..WIN_PKG_3`, IDs `13..16`).
+    - `PKG_CLI_SLOT` (`0x05A00000`, 2 MB): dedicated synchronous CLI execution slot.
+    - `SYS_HEAP_BASE` (`0x06000000`–`RAM_END`): Tier 2-ready doubly-linked first-fit free-list heap (`sys_alloc`/`sys_free`/`sys_realloc`/`sys_mem_stats`, clamped below `BI_MEM_KB` and `BI_FB_ADDR`).
+  - **Backward-Compatible HackFS v1 Free-Gap Allocator (`src/kernel/fs.asm`):** Zero on-disk format changes; added `fs_find_free_gap` for contiguous gap reuse on write/realloc and `fs_next_free` recompute on delete.
+  - **`HackABI v1` (`src/kernel/abi.asm`, `sdk/hackos_abi.h`, `sdk/hackos_abi.inc`):** Versioned `cdecl` jump table (`"HABI"`, version `1`, `40` entries) exposing system timers/RTC/theme/screen, heap (`alloc`/`free`/`realloc`/`mem_stats`), graphics/UI primitives, window helpers, terminal/clipboard, safe HackFS I/O, direct HTTP/HTTPS fetch, SHA-256, PC speaker beep, and audio playback.
+  - **`.hpk` (`HPK1`) Container & Dual Loaders (`src/kernel/pkg.asm`):**
+    - 128-byte `HPK1` header with `abi_min`, flags (`GUI`/`CLI`/`HLZ4`/`ELF32`/`HXA1`), `name`/`title`/`version`, `raw_size`/`comp_size`, uncompressed payload SHA-256, and default/min window dimensions.
+    - Bounds-checked HLZ4 decompressor matching `stage2.asm`.
+    - **`ELF32` Loader (`pkg_load_elf32`):** Supports `ET_DYN` PIE (with `PT_DYNAMIC` `DT_REL`/`DT_RELSZ`/`R_386_RELATIVE`) and `ET_EXEC`, zeroing `.bss` and relocating cleanly into any 2 MB slot.
+    - **`HXA1` Loader (`pkg_load_hxa1`):** 32-byte relocatable header for NASM flat binaries.
+    - Direct X41 HTTP/HTTPS fetcher (`pkg_http_fetch`, up to 4 redirects, no middle-man/proxy required).
+  - **Shell & App Integration:** `WIN_COUNT = 17` (`gui.asm`), mini package crate icon `19` (`gui_icons.asm`), dynamic `Start → Packages` submenu (`gui_shell.asm`), Terminal `hpkg` CLI + direct package-name execution fallback (`app_term.asm`), File Manager `.hpk` category `10` offline install/launch (`app_files.asm`), and `perf_app_ram_kb` slots (`app_perf.asm`).
+  - **SDK & Packager (`tools/mkhpk.py`, `tools/build_packages.ps1`):** Pure Python 3 stdlib `ET_DYN` PIE `ELF32` linker (links `nasm -f elf32` / `gcc -m32 -c` `ET_REL` objects into `PT_LOAD`+`PT_DYNAMIC`+`R_386_RELATIVE` PIEs), `HXA1` wrapper, HLZ4 compressor with round-trip verification, and `repo.txt` generator.
+  - **Binary Budgets:** `mbr.bin = 512 / 512` B (untouched), `stage2.bin = 1,467 / 8,192` B, `kernel.bin = 471,724 / 524,288` B (~52.5 KB free in RAM), `kernel.lz4 = 310,310 / 311,296` B (986 B free on disk).
+  - **QEMU Verification (`tools/verify_v18_0_hpkg.py`, plain static `http.server`):**
+    - `T1`: `format YES`, `hpkg repo http://10.0.2.2:<port>`, `hpkg update` (`Repo updated: 3 packages available.`), `hpkg search`.
+    - `T2` (`abi_bench.hpk`, `HXA1` CLI, 1,029 B): SHA-256 verified, `ABI_BENCH: 6/6 PASSED` (HackABI, heap zero-leak, HackFS round-trip, SHA-256 NIST vector, RTC/ticks_ms, clipboard).
+    - `T3` (Dual `ELF32` `ET_DYN` PIE GUI windows): `snake.hpk` (1,673 B, 38 `R_386_RELATIVE` relocs, Slot 0) and `hackcalc.hpk` (1,586 B, 52 `R_386_RELATIVE` relocs, Slot 1) both open simultaneously; `HackCalc 95` computed `123+456=` → `579` / `HEX: 0x243`.
+    - `T4` & `T5`: Reboot persistence verified (`hpkg list` + `Start → Packages → Neon Snake 95`), `hpkg remove hackcalc`, `hpkg remove abi_bench`, direct URL install `http://10.0.2.2:<port>/abi_bench.hpk` (SHA-256 OK), and re-run passed.
 - **Single-threaded Polling Net:** Blocking loops use `hlt` with PIT tick deadlines (`10 ms` granularity).
 - **QEMU TCG Boot Time:** Boot-time 4096-iter `PBKDF2-HMAC-SHA1` self-test takes ~8–12 s in unaccelerated QEMU TCG (fast on real Pentium M silicon).

@@ -46,6 +46,7 @@ media_play_loaded:
     jb .go
     call audio_rewind
 .go:
+    mov byte [ac97_sys_sound], 0
     mov byte [media_state], MEDIA_PLAYING
     call ac97_start_stream
     mov dword [media_status_ptr], str_md_st_play
@@ -113,6 +114,7 @@ media_open_and_play_video:
     push ecx
     call hkav_stop
     call ac97_stop_stream
+    mov byte [ac97_sys_sound], 0
     mov byte [audio_mp3_stream], 0
     mov byte [audio_mp3_eof], 1
     cmp edx, media_ext_track
@@ -287,6 +289,7 @@ media_stream_url:
     jb .bad_url
     call hkav_stop
     call ac97_stop_stream
+    mov byte [ac97_sys_sound], 0
     mov byte [audio_mp3_stream], 0
     mov byte [audio_mp3_eof], 1
     mov byte [media_state], MEDIA_STOPPED
@@ -375,6 +378,19 @@ media_handle_wheel:
     jge .ok1
     xor eax, eax
 .ok1:
+    push eax
+    call media_get_vis_rows
+    mov ecx, eax
+    mov ebx, [fs_file_count]
+    sub ebx, ecx
+    jns .ok2
+    xor ebx, ebx
+.ok2:
+    pop eax
+    cmp eax, ebx
+    jle .ok3
+    mov eax, ebx
+.ok3:
     mov [media_scroll], eax
     mov byte [gui_full_dirty], 1
     popad
@@ -486,65 +502,30 @@ media_handle_key:
 
 .url_key:
     cmp al, 27
-    jne .uk_c
-    mov byte [media_url_focus], 0
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.uk_c:
-    cmp al, 0x03
-    jne .uk_x
-    mov esi, media_url_buf
-    call sys_clip_copy_z
-    jmp .done
-.uk_x:
-    cmp al, 0x18
-    jne .uk_v
-    mov esi, media_url_buf
-    call sys_clip_copy_z
-    mov byte [media_url_buf], 0
-    mov dword [media_url_len], 0
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.uk_v:
-    cmp al, 0x16
-    jne .uk_bs
-    mov edi, media_url_buf
-    mov ebx, media_url_len
-    mov ecx, MEDIA_URL_MAX - 1
-    call sys_clip_paste_line
-    jmp .done
-.uk_bs:
-    cmp al, 8
     jne .uk_ent
-    mov ecx, [media_url_len]
-    test ecx, ecx
-    jz .done
-    dec ecx
-    mov byte [media_url_buf + ecx], 0
-    mov [media_url_len], ecx
+    mov byte [media_url_focus], 0
     mov byte [gui_full_dirty], 1
     jmp .done
 .uk_ent:
     cmp al, 10
-    jne .uk_ch
+    jne .uk_edit
     mov byte [media_url_focus], 0
     call media_stream_url
     jmp .done
-.uk_ch:
-    cmp al, 32
-    jb .done
-    cmp al, 126
-    ja .done
-    mov ecx, [media_url_len]
-    cmp ecx, MEDIA_URL_MAX - 1
-    jae .done
-    mov [media_url_buf + ecx], al
-    inc ecx
-    mov byte [media_url_buf + ecx], 0
-    mov [media_url_len], ecx
-    mov byte [gui_full_dirty], 1
+.uk_edit:
+    mov edi, media_url_buf
+    mov ebx, media_url_len
+    xor edx, edx
+    mov ecx, MEDIA_URL_MAX - 1
+    xor esi, esi
+    call ui_line_key
 .done:
     popad
+    ret
+
+media_clear_input:
+    mov byte [media_url_buf], 0
+    mov dword [media_url_len], 0
     ret
 
 media_get_vis_rows:
@@ -1201,7 +1182,7 @@ draw_client_media:
     mov edx, 24
     call ui_draw_btn
 
-    ; --- Stream URL Bar (y=172..196) ---
+    ; --- Stream URL Bar (y=172..196) via unified ui_line_draw ---
     mov eax, [cli_x]
     add eax, 10
     mov ebx, [cli_y]
@@ -1209,24 +1190,13 @@ draw_client_media:
     mov ecx, [cli_w]
     sub ecx, 96
     mov edx, 24
-    mov esi, 0x000B1624
-    call gfx_fill_rect
-    mov esi, [thm_grid_line]
-    cmp byte [media_url_focus], 1
-    jne .ub_o
-    mov esi, [thm_accent]
-.ub_o:
-    call gfx_rect_outline
-    add eax, 6
-    add ebx, 4
     mov esi, media_url_buf
-    mov edi, [thm_panel_fg]
-    cmp byte [media_url_buf], 0
-    jne .ub_t
-    mov esi, str_md_url_hint
-    mov edi, 0x00608090
-.ub_t:
-    call gfx_draw_string
+    mov edi, 0
+    cmp byte [media_url_focus], 1
+    jne .ub_draw
+    mov edi, UI_LD_FOCUSED
+.ub_draw:
+    call ui_line_draw
     mov eax, [cli_w]
     sub eax, 82
     mov ebx, 172

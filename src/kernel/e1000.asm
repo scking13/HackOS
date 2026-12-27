@@ -139,8 +139,8 @@ e1000_init:
     mov dword [esi + E1000_RDLEN], E1000_NUM_RX * 16
     mov dword [esi + E1000_RDH], 0
     mov dword [esi + E1000_RDT], E1000_NUM_RX - 1
-    ; RCTL: EN(2)|SBP(4)|UPE(8)|MPE(10)|BAM(8000)|BSIZE=2048(0)|SECRC(04000000)
-    mov dword [esi + E1000_RCTL], 0x0400801E
+    ; RCTL: EN(2)|UPE(8)|MPE(10)|BAM(8000)|BSIZE=2048(0)|SECRC(04000000) (SBP=0 drops bad frames)
+    mov dword [esi + E1000_RCTL], 0x0400801A
 
     ; 6. Setup 8 TX Descriptors
     mov edi, E1000_TX_DESC

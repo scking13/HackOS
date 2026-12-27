@@ -516,6 +516,12 @@ web_cache_lookup:
 web_cache_store:
     pushad
     mov eax, [html_body_len]
+    cmp byte [web_view_mode], WEB_VIEW_HTML
+    jne .wc_len_chk
+    cmp dword [web_orig_body_len], 0
+    je .wc_len_chk
+    mov eax, [web_orig_body_len]
+.wc_len_chk:
     cmp eax, WEB_CACHE_BODY_MAX
     ja .done
     cmp byte [web_url_buf], 0
@@ -576,10 +582,18 @@ web_cache_store:
     mov ecx, 323
     call web_copy_bounded
     pop edi
-    ; Copy body
+    ; Copy body (prefer pristine pre-script HTML_BODY_BUF when available)
     mov esi, [html_body_ptr]
-    add edi, WC_BODY
     mov ecx, [html_body_len]
+    cmp byte [web_view_mode], WEB_VIEW_HTML
+    jne .wc_cp
+    cmp dword [web_orig_body_len], 0
+    je .wc_cp
+    mov esi, HTML_BODY_BUF
+    mov ecx, [web_orig_body_len]
+    mov [edi + WC_BLEN], ecx
+.wc_cp:
+    add edi, WC_BODY
     rep movsb
     mov byte [edi], 0
 .done:
@@ -720,11 +734,11 @@ web_cookie_store_one:
 .cdl:
     lodsb
     test al, al
-    jz .commit
+    jz .cd_end
     cmp al, 13
-    je .commit
+    je .cd_end
     cmp al, 10
-    je .commit
+    je .cd_end
     cmp al, ';'
     je .cd_d
     cmp ecx, 0
@@ -733,6 +747,9 @@ web_cookie_store_one:
     inc edi
     dec ecx
     jmp .cdl
+.cd_end:
+    mov byte [edi], 0
+    jmp .commit
 .cd_d:
     mov byte [edi], 0
     jmp .attrs
@@ -746,11 +763,11 @@ web_cookie_store_one:
 .cpl:
     lodsb
     test al, al
-    jz .commit
+    jz .cp_end
     cmp al, 13
-    je .commit
+    je .cp_end
     cmp al, 10
-    je .commit
+    je .cp_end
     cmp al, ';'
     je .cp_d
     cmp ecx, 0
@@ -759,6 +776,9 @@ web_cookie_store_one:
     inc edi
     dec ecx
     jmp .cpl
+.cp_end:
+    mov byte [edi], 0
+    jmp .commit
 .cp_d:
     mov byte [edi], 0
     jmp .attrs
@@ -1283,6 +1303,8 @@ web_navigate_core:
     pushad
 .nav_enter:
     ; Reset per-navigation state
+    call js_clear_all_timers
+    mov byte [web_js_alert_open], 0
     mov byte [web_cancelled], 0
     mov byte [web_is_download], 0
     mov byte [web_pending_anchor], 0
@@ -1428,8 +1450,19 @@ web_navigate_core:
     mov esi, web_url_buf
     mov edi, str_web_about_pfx
     call web_str_prefix_ci
-    jnc .chk_file
+    jnc .chk_js
     call web_dispatch_about
+    popad
+    ret
+
+.chk_js:
+    ; 2.5 javascript: URL execution (do NOT wipe current page!)
+    mov esi, web_url_buf
+    mov edi, str_web_sch_js
+    call web_str_prefix_ci
+    jnc .chk_file
+    add esi, 11
+    call js_eval_url
     popad
     ret
 
@@ -1465,6 +1498,15 @@ web_navigate_core:
     add esi, 7
 
 .parse_authority:
+    ; If [Modern] bridge mode is enabled, route through headless Chromium / Reader bridge!
+    cmp byte [web_modern_mode], 1
+    jne .native_auth
+    cmp byte [web_req_is_post], 1
+    je .native_auth
+    call web_modern_nav
+    jc .mod_done
+    ; If bridge failed/unreachable, fall back cleanly to Native engine
+.native_auth:
     ; Strip optional user:pass@ prefix before host
     mov ebx, esi
 .sk_at:
@@ -1732,16 +1774,61 @@ web_navigate_core:
     mov dword [web_opt_cnt], 0
     mov byte [web_base_url], 0
 
-    ; Check gzip encoding or magic 0x1F 0x8B
+    ; Check gzip / deflate encoding or gzip magic 0x1F 0x8B -> real decompression!
     mov esi, web_enc_buf
     mov edi, str_web_gzip
     call web_str_prefix_ci
-    jc .err_gzip
+    jc .do_gunzip
+    mov edi, str_web_deflate
+    call web_str_prefix_ci
+    jc .do_inflate_zlib
     cmp dword [html_body_len], 2
     jb .chk_http_err
     mov eax, [html_body_ptr]
     cmp word [eax], 0x8B1F
-    je .err_gzip
+    jne .chk_http_err
+
+.do_gunzip:
+    mov ecx, [html_body_len]
+    cmp ecx, 1040000
+    jbe .gz_sz_ok
+    mov ecx, 1040000
+.gz_sz_ok:
+    mov esi, [html_body_ptr]
+    mov edi, WEB_MODERN_IMG_RAW
+    push ecx
+    rep movsb
+    pop ecx
+    mov esi, WEB_MODERN_IMG_RAW
+    mov edi, HTML_BODY_BUF
+    mov edx, 1040000
+    call img_gunzip
+    jnc .err_gzip
+    mov byte [HTML_BODY_BUF + eax], 0
+    mov [html_body_len], eax
+    mov dword [html_body_ptr], HTML_BODY_BUF
+    jmp .chk_http_err
+
+.do_inflate_zlib:
+    mov ecx, [html_body_len]
+    cmp ecx, 1040000
+    jbe .df_sz_ok
+    mov ecx, 1040000
+.df_sz_ok:
+    mov esi, [html_body_ptr]
+    mov edi, WEB_MODERN_IMG_RAW
+    push ecx
+    rep movsb
+    pop ecx
+    mov esi, WEB_MODERN_IMG_RAW
+    mov edi, HTML_BODY_BUF
+    mov edx, 1040000
+    call img_inflate_zlib
+    jnc .err_gzip
+    mov byte [HTML_BODY_BUF + eax], 0
+    mov [html_body_len], eax
+    mov dword [html_body_ptr], HTML_BODY_BUF
+    jmp .chk_http_err
 
 .chk_http_err:
     ; HTTP >= 400 with empty body -> friendly Win95 error page
@@ -1834,6 +1921,7 @@ web_navigate_core:
     mov esi, str_web_st_parse
     call web_progress_ui
     call web_extract_title
+    call web_js_on_page_loaded
     call web_fetch_page_images
     mov esi, web_saved_status
     mov edi, http_status_str
@@ -1856,6 +1944,16 @@ web_navigate_core:
     je .done_ok
     mov byte [web_pending_anchor], 1
 .done_ok:
+    popad
+    ret
+.mod_done:
+    mov byte [web_loading], 0
+    mov dword [web_load_pct], 100
+    cmp byte [web_skip_hist], 1
+    je .mod_done_ret
+    call web_hist_push
+.mod_done_ret:
+    mov byte [gui_full_dirty], 1
     popad
     ret
 
@@ -1949,6 +2047,12 @@ web_dispatch_about:
     mov edi, str_web_info_url
     call web_str_eq_ci
     jc .go_info
+    mov edi, str_web_jsdemo_url
+    call web_str_eq_ci
+    jc .go_jsdemo
+    mov edi, str_web_console_url
+    call web_str_eq_ci
+    jc .go_console
     mov edi, str_web_help_url
     call web_str_eq_ci
     jc .go_help
@@ -2001,6 +2105,13 @@ web_dispatch_about:
     jmp .hp
 .go_info:
     call web_load_info_page
+    jmp .hp
+.go_jsdemo:
+    call web_load_jsdemo
+    call web_js_on_page_loaded
+    jmp .hp
+.go_console:
+    call web_load_console_page
     jmp .hp
 .go_help:
     call web_load_help_page
@@ -2158,6 +2269,7 @@ web_open_local_file:
 .lf_html:
     mov byte [web_view_mode], WEB_VIEW_HTML
     call web_extract_title
+    call web_js_on_page_loaded
     call web_fetch_page_images
 .done_ok:
     cmp byte [web_skip_hist], 1
@@ -2238,6 +2350,7 @@ web_restore_from_cache:
     mov ecx, 43
     call web_copy_bounded
     call web_extract_title
+    call web_js_on_page_loaded
     call web_fetch_page_images
     mov esi, web_saved_status
     mov edi, http_status_str
@@ -3119,6 +3232,7 @@ str_web_ck_maxage:  db "max-age=", 0
 str_web_ck_sec:     db "secure", 0
 str_web_ck_sep:     db "; ", 0
 str_web_gzip:       db "gzip", 0
+str_web_deflate:    db "deflate", 0
 str_web_img_pfx_m:  db "image/", 0
 str_web_mime_txt:   db "text/plain", 0
 str_web_mime_json:  db "application/json", 0
@@ -3177,3 +3291,460 @@ str_web_dnse_4:     db "</code><br>Error Code: <code>", 0
 str_web_dnse_5:     db "</code> | RCODE: <code>", 0
 str_web_dnse_6:     db '</code></p><p><a href="http://frogfind.com/?q=', 0
 str_web_dnse_7:     db '">[Search FrogFind]</a> &bull; <a href="about:cache">[Inspect DNS Cache]</a></p></body></html>', 0
+
+; ----------------------------------------------------------------------------
+; [Modern] Bridge Client (Chromium HKWB v1 / Reader Fallback on port 8095)
+; ----------------------------------------------------------------------------
+web_modern_toggle:
+    pushad
+    cmp byte [web_modern_mode], 1
+    je .turn_off
+    call web_modern_ping
+    jnc .no_srv
+    mov byte [web_modern_mode], 1
+    mov esi, str_wm_st_on
+    mov edi, http_status_str
+    mov ecx, 43
+    call web_copy_bounded
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+.no_srv:
+    mov byte [web_modern_mode], 0
+    mov esi, str_wm_st_nosrv
+    mov edi, http_status_str
+    mov ecx, 43
+    call web_copy_bounded
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+.turn_off:
+    mov byte [web_modern_mode], 0
+    mov byte [web_view_mode], WEB_VIEW_HTML
+    mov esi, str_wm_st_off
+    mov edi, http_status_str
+    mov ecx, 43
+    call web_copy_bounded
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+
+; Resolve bridge server IP: barn_host -> smb_host -> QEMU 10.0.2.2 fallback
+web_modern_resolve_ip:
+    call hkav_resolve_host
+    jc .ok
+    cmp byte [nic_present], 1
+    jne .fail
+    mov eax, 0x0202000A                 ; 10.0.2.2 (QEMU host loopback)
+    stc
+    ret
+.ok:
+    stc
+    ret
+.fail:
+    clc
+    ret
+
+; GET /web/ping -> sets web_modern_engine (1=playwright, 2=reader), CF=1 if reachable
+web_modern_ping:
+    pushad
+    call web_modern_resolve_ip
+    jnc .fail
+    mov [http_req_ip], eax
+    mov ax, [barn_port]
+    mov [http_req_port], ax
+    mov byte [http_req_use_tls], 0
+    mov dword [http_req_method], str_http_m_get
+    mov dword [http_req_host], str_wm_host_hdr
+    mov dword [http_req_path], str_wm_p_ping
+    mov dword [http_req_hdrs], 0
+    mov dword [http_req_body], 0
+    mov dword [http_req_body_len], 0
+    mov dword [http_req_timeout], 200
+    mov dword [http_raw_dst], WEB_CSS_EXT_BUF
+    mov dword [http_body_dst], WEB_CSS_EXT_BUF + 65536
+    mov dword [http_max_len], 4096
+    call net_http_request
+    jnc .fail
+    mov esi, str_wm_eng_pw
+    mov edi, WEB_CSS_EXT_BUF + 65536
+    mov ecx, [http_last_body_len]
+    call hkav_find_substr
+    jc .is_pw
+    mov byte [web_modern_engine], 2
+    popad
+    stc
+    ret
+.is_pw:
+    mov byte [web_modern_engine], 1
+    popad
+    stc
+    ret
+.fail:
+    mov byte [web_modern_engine], 0
+    popad
+    clc
+    ret
+
+; Fetch /web/nav|click|scroll|key|back|fwd|reload path (EDI=path) -> HKWB or Reader
+web_modern_fetch:
+    pushad
+    call web_modern_resolve_ip
+    jnc .fail
+    mov [http_req_ip], eax
+    mov ax, [barn_port]
+    mov [http_req_port], ax
+    mov byte [http_req_use_tls], 0
+    mov dword [http_req_method], str_http_m_get
+    mov dword [http_req_host], str_wm_host_hdr
+    mov [http_req_path], edi
+    mov dword [http_req_hdrs], 0
+    mov dword [http_req_body], 0
+    mov dword [http_req_body_len], 0
+    mov dword [http_req_timeout], 1200
+    cmp byte [web_modern_engine], 1
+    jne .reader_mode
+    mov dword [http_raw_dst], HTML_BUF_ADDR
+    mov dword [http_body_dst], WEB_MODERN_IMG_RAW
+    mov dword [http_max_len], 1040000
+    call net_http_request
+    jnc .fail
+    ; Parse HKWB v1 header: <4s "HKWB", u16 code, u16 w, u16 h, u16 tlen, u16 ulen, u32 jlen, u32 sy, u32 doch>
+    mov esi, WEB_MODERN_IMG_RAW
+    cmp dword [http_last_body_len], 26
+    jb .fail
+    cmp dword [esi], "HKWB"
+    jne .fail
+    movzx eax, word [esi + 4]
+    mov [web_last_code], eax
+    movzx eax, word [esi + 6]
+    mov [web_mod_w], eax
+    movzx eax, word [esi + 8]
+    mov [web_mod_h], eax
+    movzx ebx, word [esi + 10]          ; title_len
+    movzx ecx, word [esi + 12]          ; url_len
+    mov edx, [esi + 14]                 ; jpg_len
+    mov eax, [esi + 18]
+    mov [web_mod_scroll_y], eax
+    mov [web_scroll_y], eax
+    mov eax, [esi + 22]
+    mov [web_mod_doc_h], eax
+    mov [web_content_h], eax
+    ; Copy title & url
+    push ecx
+    push edx
+    lea esi, [WEB_MODERN_IMG_RAW + 26]
+    mov edi, web_page_title
+    mov eax, ebx
+    cmp eax, 62
+    jbe .tl_ok
+    mov eax, 62
+.tl_ok:
+    mov ecx, eax
+    rep movsb
+    mov byte [edi], 0
+    pop edx
+    pop ecx
+    push edx
+    lea esi, [WEB_MODERN_IMG_RAW + 26 + ebx]
+    mov edi, web_url_buf
+    mov eax, ecx
+    cmp eax, WEB_URL_MAX - 2
+    jbe .ul_ok
+    mov eax, WEB_URL_MAX - 2
+.ul_ok:
+    push eax
+    mov ecx, eax
+    rep movsb
+    mov byte [edi], 0
+    pop eax
+    mov [web_url_len], eax
+    mov [web_url_cursor], eax
+    pop edx
+    ; Decode JPEG into WEB_MODERN_FRAME at full viewport resolution!
+    lea esi, [WEB_MODERN_IMG_RAW + 26 + ebx + ecx]
+    mov ecx, edx
+    mov edi, WEB_MODERN_FRAME
+    mov eax, [web_mod_w]
+    mov ebx, [web_mod_h]
+    call img_decode_jpeg_to_buf
+    jnc .fail
+    mov [web_mod_w], eax
+    mov [web_mod_h], ebx
+    mov byte [web_view_mode], WEB_VIEW_MODERN
+    mov esi, str_wm_st_live
+    mov edi, http_status_str
+    mov ecx, 43
+    call web_copy_bounded
+    mov byte [gui_full_dirty], 1
+    popad
+    stc
+    ret
+
+.reader_mode:
+    mov dword [http_raw_dst], HTML_BUF_ADDR
+    mov dword [http_body_dst], HTML_BODY_BUF
+    mov dword [http_max_len], 1040000
+    call net_http_request
+    jnc .fail
+    mov eax, [http_last_body_len]
+    mov [html_body_len], eax
+    mov byte [HTML_BODY_BUF + eax], 0
+    mov dword [html_body_ptr], HTML_BODY_BUF
+    mov byte [web_view_mode], WEB_VIEW_HTML
+    call web_extract_title
+    call web_fetch_page_images
+    mov esi, str_wm_st_rdr
+    mov edi, http_status_str
+    mov ecx, 43
+    call web_copy_bounded
+    mov byte [gui_full_dirty], 1
+    popad
+    stc
+    ret
+.fail:
+    popad
+    clc
+    ret
+
+web_modern_nav:
+    pushad
+    mov edi, web_mod_path
+    mov esi, str_wm_p_nav
+    cmp byte [web_modern_engine], 1
+    je .go_p
+    mov esi, str_wm_p_rdr
+.go_p:
+    call copy_z_adv
+    mov esi, web_url_buf
+    call hkav_url_encode
+    mov esi, str_wm_q_w
+    call copy_z_adv
+    mov eax, [web_vp_w]
+    sub eax, WB_SB_W + 4
+    cmp eax, 320
+    jge .w_ok
+    mov eax, 640
+.w_ok:
+    call fmt_dec
+    push esi
+    mov esi, edi
+    call str_len
+    add edi, eax
+    pop esi
+    mov esi, str_wm_q_h
+    call copy_z_adv
+    mov eax, [web_vp_h]
+    sub eax, 4
+    cmp eax, 200
+    jge .h_ok
+    mov eax, 360
+.h_ok:
+    call fmt_dec
+    push esi
+    mov esi, edi
+    call str_len
+    add edi, eax
+    pop esi
+    mov byte [edi], 0
+    mov edi, web_mod_path
+    call web_modern_fetch
+    jnc .fail
+    popad
+    stc
+    ret
+.fail:
+    popad
+    clc
+    ret
+
+web_modern_click:
+    ; EAX = vp_rel_x, EBX = vp_rel_y
+    pushad
+    cmp byte [web_modern_engine], 1
+    jne .done
+    test eax, eax
+    jns .x_pos
+    xor eax, eax
+.x_pos:
+    test ebx, ebx
+    jns .y_pos
+    xor ebx, ebx
+.y_pos:
+    push eax
+    mov edi, web_mod_path
+    mov esi, str_wm_p_clk
+    call copy_z_adv
+    pop eax
+    call fmt_dec
+    push esi
+    mov esi, edi
+    call str_len
+    add edi, eax
+    pop esi
+    mov esi, str_wm_q_y
+    call copy_z_adv
+    mov eax, ebx
+    call fmt_dec
+    push esi
+    mov esi, edi
+    call str_len
+    add edi, eax
+    pop esi
+    mov esi, str_wm_q_w
+    call copy_z_adv
+    mov eax, [web_mod_w]
+    call fmt_dec
+    push esi
+    mov esi, edi
+    call str_len
+    add edi, eax
+    pop esi
+    mov esi, str_wm_q_h
+    call copy_z_adv
+    mov eax, [web_mod_h]
+    call fmt_dec
+    push esi
+    mov esi, edi
+    call str_len
+    add edi, eax
+    pop esi
+    mov byte [edi], 0
+    mov edi, web_mod_path
+    call web_modern_fetch
+.done:
+    popad
+    ret
+
+web_modern_scroll:
+    ; EAX = signed wheel delta
+    pushad
+    cmp byte [web_modern_engine], 1
+    jne .done
+    imul eax, 120
+    push eax
+    mov edi, web_mod_path
+    mov esi, str_wm_p_scr
+    call copy_z_adv
+    pop eax
+    test eax, eax
+    jns .pos
+    mov byte [edi], '-'
+    inc edi
+    neg eax
+.pos:
+    call fmt_dec
+    push esi
+    mov esi, edi
+    call str_len
+    add edi, eax
+    pop esi
+    mov byte [edi], 0
+    mov edi, web_mod_path
+    call web_modern_fetch
+.done:
+    popad
+    ret
+
+; web_modern_key: AL = HackOS ASCII/special key -> /web/key?k= or ?text=
+web_modern_key:
+    pushad
+    cmp byte [web_modern_engine], 1
+    jne .done
+    mov edi, web_mod_path
+    cmp al, 10
+    jne .k_bs
+    mov esi, str_wm_pk_ent
+    jmp .k_copy
+.k_bs:
+    cmp al, 8
+    jne .k_tab
+    mov esi, str_wm_pk_bs
+    jmp .k_copy
+.k_tab:
+    cmp al, 9
+    jne .k_esc
+    mov esi, str_wm_pk_tab
+    jmp .k_copy
+.k_esc:
+    cmp al, 27
+    jne .k_ch
+    mov esi, str_wm_pk_esc
+    jmp .k_copy
+.k_ch:
+    cmp al, 32
+    jb .done
+    cmp al, 126
+    ja .done
+    mov [web_mod_kch], al
+    mov byte [web_mod_kch + 1], 0
+    mov esi, str_wm_p_txt
+    call copy_z_adv
+    mov esi, web_mod_kch
+    call hkav_url_encode
+    mov byte [edi], 0
+    jmp .k_go
+.k_copy:
+    call copy_z_adv
+    mov byte [edi], 0
+.k_go:
+    mov edi, web_mod_path
+    call web_modern_fetch
+.done:
+    popad
+    ret
+
+; web_modern_hist: AL = 0 (back), 1 (fwd), 2 (reload)
+web_modern_hist:
+    pushad
+    cmp byte [web_modern_engine], 1
+    jne .fail
+    mov edi, str_wm_p_back
+    cmp al, 0
+    je .go
+    mov edi, str_wm_p_fwd
+    cmp al, 1
+    je .go
+    mov edi, str_wm_p_rel
+.go:
+    call web_modern_fetch
+    jnc .fail
+    popad
+    stc
+    ret
+.fail:
+    popad
+    clc
+    ret
+
+web_modern_mode:    db 0
+web_modern_engine:  db 0
+web_mod_kch:        db 0, 0
+web_mod_w:          dd 0
+web_mod_h:          dd 0
+web_mod_scroll_y:   dd 0
+web_mod_doc_h:      dd 0
+web_mod_path:       times 600 db 0
+str_wm_host_hdr:    db "hackos-bridge", 0
+str_wm_p_ping:      db "/web/ping", 0
+str_wm_p_nav:       db "/web/nav?url=", 0
+str_wm_p_rdr:       db "/web/reader?url=", 0
+str_wm_p_clk:       db "/web/click?x=", 0
+str_wm_p_scr:       db "/web/scroll?dy=", 0
+str_wm_p_txt:       db "/web/key?text=", 0
+str_wm_pk_ent:      db "/web/key?k=Enter", 0
+str_wm_pk_bs:       db "/web/key?k=Backspace", 0
+str_wm_pk_tab:      db "/web/key?k=Tab", 0
+str_wm_pk_esc:      db "/web/key?k=Escape", 0
+str_wm_p_back:      db "/web/back", 0
+str_wm_p_fwd:       db "/web/fwd", 0
+str_wm_p_rel:       db "/web/reload", 0
+str_wm_q_y:         db "&y=", 0
+str_wm_q_w:         db "&w=", 0
+str_wm_q_h:         db "&h=", 0
+str_wm_eng_pw:      db "engine=playwright", 0
+str_wm_st_on:       db "MODERN ENGINE ON", 0
+str_wm_st_off:      db "NATIVE ENGINE", 0
+str_wm_st_live:     db "MODERN [CHROMIUM]", 0
+str_wm_st_rdr:      db "MODERN [READER]", 0
+str_wm_st_nosrv:    db "ERR: No bridge (set barn host)", 0

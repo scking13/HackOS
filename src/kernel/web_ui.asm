@@ -14,6 +14,7 @@ WB_ADDR_H           equ 26
 WB_FAV_Y            equ 78
 WB_FAV_H            equ 22
 WB_FIND_H           equ 24
+WB_CONSOLE_H        equ 124
 WB_STATUS_H         equ 20
 WB_SB_W             equ 16
 
@@ -45,6 +46,10 @@ draw_client_web:
     jne .no_st1
     sub edx, WB_STATUS_H
 .no_st1:
+    cmp byte [web_js_console_open], 1
+    jne .no_jsc1
+    sub edx, WB_CONSOLE_H
+.no_jsc1:
     cmp edx, 40
     jge .vph_ok
     mov edx, 40
@@ -113,7 +118,7 @@ draw_client_web:
     mov edx, [web_vp_y]
     add edx, [web_vp_h]
     sub edx, 2
-    call gfx_set_clip
+    call gfx_push_clip
 
     cmp byte [web_edit_mode], 1
     je .v_src
@@ -123,6 +128,8 @@ draw_client_web:
     je .v_txt
     cmp byte [web_view_mode], WEB_VIEW_IMAGE
     je .v_img
+    cmp byte [web_view_mode], WEB_VIEW_MODERN
+    je .v_mod
     call web_render_html
     jmp .v_sb
 .v_src:
@@ -133,15 +140,20 @@ draw_client_web:
     jmp .v_sb
 .v_img:
     call web_render_direct_image
+    jmp .v_sb
+.v_mod:
+    call web_render_modern
 .v_sb:
-    ; Reset clip to full screen before drawing scrollbar & overlays
-    xor eax, eax
-    xor ebx, ebx
-    mov ecx, [screen_w]
-    mov edx, [screen_h]
-    call gfx_set_clip
+    ; Restore window client clip rect before drawing scrollbar & overlays
+    call gfx_pop_clip
     call web_draw_scrollbar
 
+    ; 6.5 Optional JS Console Drawer
+    cmp byte [web_js_console_open], 1
+    jne .chk_st_bar
+    call web_draw_js_console
+
+.chk_st_bar:
     ; 7. Optional 4-Pane Win95 Status Bar
     cmp byte [web_show_status], 1
     jne .overlays
@@ -158,8 +170,12 @@ draw_client_web:
     call web_draw_addr_dropdown
 .ov_dlg:
     cmp byte [web_save_dlg_open], 1
-    jne .done
+    jne .ov_alert
     call web_draw_save_dialog
+.ov_alert:
+    cmp byte [web_js_alert_open], 1
+    jne .done
+    call web_draw_js_alert
 .done:
     popad
     ret
@@ -372,6 +388,15 @@ web_draw_toolbar:
     mov ecx, 42
     mov esi, str_wb_tb_info
     mov bl, 1
+    call web_draw_tbtn
+
+    mov eax, 572
+    mov ecx, 50
+    mov esi, str_wb_tb_mod0
+    cmp byte [web_modern_mode], 1
+    jne .bmod
+    mov esi, str_wb_tb_mod1
+.bmod: mov bl, 1
     call web_draw_tbtn
 
     ; 26x26 Animated Win95 Throbber at right edge
@@ -688,18 +713,16 @@ web_draw_find_bar:
     add eax, 56
     mov ebx, [cli_y]
     add ebx, [wb_find_y_rel]
-    add ebx, 2
+    add ebx, 1
     mov ecx, 180
-    mov edx, 20
-    mov esi, COL_WHITE
-    call gfx_fill_rect
-    mov edi, 1
-    call gfx_bevel_95
-    add eax, 4
-    add ebx, 2
+    mov edx, 22
     mov esi, web_find_buf
-    mov edi, COL_BLACK
-    call gfx_draw_string
+    mov edi, UI_LD_LIGHT
+    cmp byte [web_find_focus], 1
+    jne .fb_draw
+    or edi, UI_LD_FOCUSED
+.fb_draw:
+    call ui_line_draw
 
     mov eax, 242
     mov ecx, 44
@@ -1059,6 +1082,15 @@ web_draw_status_bar:
     mov esi, web_num_tmp
     mov edi, [thm_btn_fg]
     call gfx_draw_string
+    add eax, 20
+    mov esi, str_wb_p4_js1
+    mov edi, 0x0000A040
+    cmp byte [web_js_enabled], 1
+    je .p4_jsd
+    mov esi, str_wb_p4_js0
+    mov edi, COL_DKGRAY
+.p4_jsd:
+    call gfx_draw_string
     popad
     ret
 
@@ -1081,13 +1113,7 @@ web_draw_popup_menu:
     mov [wb_mn_h], edx
     mov ecx, 176
     ; Shadow + beveled menu frame
-    push eax
-    push ebx
-    add eax, 3
-    add ebx, 3
-    call gfx_shadow_rect
-    pop ebx
-    pop eax
+    call gfx_draw_window_shadow
     mov esi, [thm_menu_bg]
     call gfx_fill_rect
     xor edi, edi
@@ -1159,12 +1185,12 @@ web_get_menu_info:
     jne .m6
     mov eax, 200
     mov esi, wb_menu_tools_tbl
-    mov ecx, 4
+    mov ecx, 6
     ret
 .m6:
     mov eax, 250
     mov esi, wb_menu_opts_tbl
-    mov ecx, 4
+    mov ecx, 5
     ret
 
 web_draw_addr_dropdown:
@@ -1231,13 +1257,7 @@ web_draw_save_dialog:
     mov [wb_dlg_y], ebx
     mov ecx, 300
     mov edx, 128
-    push eax
-    push ebx
-    add eax, 4
-    add ebx, 4
-    call gfx_shadow_rect
-    pop ebx
-    pop eax
+    call gfx_draw_window_shadow
     mov esi, [thm_frame]
     call gfx_fill_rect
     xor edi, edi
@@ -1267,19 +1287,13 @@ web_draw_save_dialog:
     mov edi, [thm_btn_fg]
     call gfx_draw_string
 
-    ; Filename box
+    ; Filename box (unified ui_line_draw with clip + caret)
     add ebx, 20
     mov ecx, 272
     mov edx, 22
-    mov esi, COL_WHITE
-    call gfx_fill_rect
-    mov edi, 1
-    call gfx_bevel_95
-    add eax, 4
-    add ebx, 3
     mov esi, web_save_fn
-    mov edi, COL_BLACK
-    call gfx_draw_string
+    mov edi, UI_LD_LIGHT | UI_LD_FOCUSED
+    call ui_line_draw
 
     ; Optional message
     cmp dword [web_save_msg_ptr], 0
@@ -1334,6 +1348,16 @@ web_draw_save_dialog:
 web_handle_click:
     ; EAX = client-relative X, EBX = client-relative Y
     pushad
+    ; 0. JS Alert Modal?
+    cmp byte [web_js_alert_open], 1
+    jne .chk_save_modal
+    add eax, [cli_x]
+    add ebx, [cli_y]
+    mov byte [web_js_alert_open], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.chk_save_modal:
     ; 1. Save Dialog modal?
     cmp byte [web_save_dlg_open], 1
     jne .chk_menu_open
@@ -1506,18 +1530,41 @@ web_handle_click:
     jle .tb_save
     cmp eax, 570
     jle .tb_info
+    cmp eax, 624
+    jle .tb_mod
     jmp .done
-.tb_back: call web_hist_go_back
+.tb_back:
+    cmp byte [web_view_mode], WEB_VIEW_MODERN
+    jne .tbb_nat
+    xor al, al
+    call web_modern_hist
+    jmp .done
+.tbb_nat:
+    call web_hist_go_back
     mov byte [gui_full_dirty], 1
     jmp .done
-.tb_fwd: call web_hist_go_fwd
+.tb_fwd:
+    cmp byte [web_view_mode], WEB_VIEW_MODERN
+    jne .tbf_nat
+    mov al, 1
+    call web_modern_hist
+    jmp .done
+.tbf_nat:
+    call web_hist_go_fwd
     mov byte [gui_full_dirty], 1
     jmp .done
 .tb_stop: mov byte [web_cancelled], 1
     mov byte [web_loading], 0
     mov byte [gui_full_dirty], 1
     jmp .done
-.tb_rel: call web_reload_current
+.tb_rel:
+    cmp byte [web_view_mode], WEB_VIEW_MODERN
+    jne .tbr_nat
+    mov al, 2
+    call web_modern_hist
+    jmp .done
+.tbr_nat:
+    call web_reload_current
     mov byte [gui_full_dirty], 1
     jmp .done
 .tb_home: mov esi, web_home_url
@@ -1568,6 +1615,10 @@ web_handle_click:
 .tb_info: mov esi, str_web_info_url
     call web_navigate_str
     mov byte [gui_full_dirty], 1
+    jmp .done
+.tb_mod:
+    call web_modern_toggle
+    jmp .done
     jmp .done
 
 .chk_addr_bar:
@@ -1696,6 +1747,56 @@ web_handle_click:
     jmp .done
 
 .chk_viewport:
+    ; Check JS Console drawer clicks (below viewport)
+    cmp byte [web_js_console_open], 1
+    jne .vp_real
+    mov edx, [web_vp_y]
+    sub edx, [cli_y]
+    add edx, [web_vp_h]
+    cmp ebx, edx
+    jl .vp_real
+    mov ecx, edx
+    add ecx, WB_CONSOLE_H
+    cmp ebx, ecx
+    jge .vp_real
+    sub ebx, edx                        ; EBX = drawer-relative Y
+    cmp ebx, 20
+    jge .jsc_body
+    ; Header buttons: [Clr] at w-76..w-40, [X] at w-36..w-4
+    mov ecx, [cli_w]
+    sub ecx, 36
+    cmp eax, ecx
+    jl .jsc_clr
+    mov byte [web_js_console_open], 0
+    mov byte [web_js_console_focus], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.jsc_clr:
+    sub ecx, 40
+    cmp eax, ecx
+    jl .done
+    call js_console_clear
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.jsc_body:
+    cmp ebx, WB_CONSOLE_H - 26
+    jl .done
+    mov ecx, [cli_w]
+    sub ecx, 48
+    cmp eax, ecx
+    jge .jsc_run
+    mov byte [web_js_console_focus], 1
+    mov byte [web_url_focus], 0
+    mov byte [web_find_focus], 0
+    mov dword [web_focus_ctrl], -1
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.jsc_run:
+    call web_js_repl_exec
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.vp_real:
     ; Convert to screen coordinates for scrollbar / form controls / links
     add eax, [cli_x]
     add ebx, [cli_y]
@@ -1705,7 +1806,7 @@ web_handle_click:
     add edx, [web_vp_w]
     sub edx, WB_SB_W
     cmp eax, edx
-    jl .chk_ctrls
+    jl .chk_mod_vp
     mov edx, [web_vp_y]
     add edx, 16
     cmp ebx, edx
@@ -1720,6 +1821,15 @@ web_handle_click:
     add dword [web_scroll_y], 160
     call web_clamp_scroll
     mov byte [gui_full_dirty], 1
+    jmp .done
+.chk_mod_vp:
+    cmp byte [web_view_mode], WEB_VIEW_MODERN
+    jne .chk_ctrls
+    sub eax, [web_vp_x]
+    sub eax, 2
+    sub ebx, [web_vp_y]
+    sub ebx, 2
+    call web_modern_click
     jmp .done
 .sb_up:
     cmp dword [web_scroll_y], 36
@@ -1760,6 +1870,8 @@ web_handle_click:
     movzx edx, byte [esi + WFC_KIND]
     cmp edx, WFC_SUBMIT
     je .c_sub
+    cmp edx, WFC_BUTTON
+    je .c_btn
     cmp edx, WFC_RESET
     je .c_rst
     cmp edx, WFC_CHECKBOX
@@ -1771,15 +1883,29 @@ web_handle_click:
     mov [web_focus_ctrl], ecx
     mov byte [web_url_focus], 0
     mov byte [web_find_focus], 0
+    mov byte [web_js_console_focus], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.c_btn:
+    mov eax, ecx
+    call js_dispatch_ctrl_click
     mov byte [gui_full_dirty], 1
     jmp .done
 .c_sel:
     call web_cycle_select_opt
+    mov eax, ecx
+    call js_dispatch_ctrl_change
     mov byte [gui_full_dirty], 1
     jmp .done
 .c_sub:
+    mov eax, ecx
+    call js_dispatch_ctrl_click
+    jc .c_sub_d
     movzx eax, byte [esi + WFC_FORM]
+    call js_dispatch_form_submit
+    jc .c_sub_d
     call web_submit_form
+.c_sub_d:
     mov byte [gui_full_dirty], 1
     jmp .done
 .c_rst:
@@ -1788,6 +1914,8 @@ web_handle_click:
     jmp .done
 .c_chk:
     xor byte [esi + WFC_CHK], 1
+    mov eax, ecx
+    call js_dispatch_ctrl_change
     mov byte [gui_full_dirty], 1
     jmp .done
 .c_rad:
@@ -1845,6 +1973,14 @@ web_handle_click:
     mov ecx, [esi + 20]
     mov esi, edx
     call web_resolve_url
+    cmp byte [web_nonnav_kind], 1
+    jne .lnk_nav
+    mov esi, edx
+    add esi, 11
+    call js_eval_url
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.lnk_nav:
     cmp byte [web_res_url], 0
     je .done
     mov esi, web_res_url
@@ -1855,8 +1991,11 @@ web_handle_click:
     inc ecx
     jmp .ll
 .vp_blur:
+    call js_dispatch_dom_click
+    jc .done
     mov byte [web_url_focus], 0
     mov byte [web_find_focus], 0
+    mov byte [web_js_console_focus], 0
     mov dword [web_focus_ctrl], -1
     mov byte [gui_full_dirty], 1
 .done:
@@ -1905,22 +2044,18 @@ web_exec_menu_item:
     cmp ecx, 0
     jne .me1
     mov esi, web_url_buf
-    mov edi, web_clip_url
-    mov ecx, WEB_URL_MAX
-    call web_copy_bounded
+    mov esi, web_url_buf
+    call sys_clip_copy_z
     ret
 .me1: cmp ecx, 1
     jne .me2
-    cmp byte [web_clip_url], 0
-    je .ret
-    mov esi, web_clip_url
     mov edi, web_url_buf
-    mov ecx, WEB_URL_MAX
-    call web_copy_bounded
-    mov esi, web_url_buf
-    call str_len
-    mov [web_url_len], eax
-    mov [web_url_cursor], eax
+    mov ebx, web_url_len
+    mov edx, web_url_cursor
+    mov ecx, WEB_URL_MAX - 1
+    xor eax, eax
+    call sys_clip_paste_at
+    mov byte [web_url_focus], 1
     ret
 .me2:
     mov byte [web_find_open], 1
@@ -1981,7 +2116,20 @@ web_exec_menu_item:
     call web_cookies_clear
     ret
 .mt3:
+    cmp ecx, 3
+    jne .mt4
     call net_dns_cache_flush
+    ret
+.mt4:
+    cmp ecx, 4
+    jne .mt5
+    xor byte [web_js_console_open], 1
+    mov al, [web_js_console_open]
+    mov [web_js_console_focus], al
+    ret
+.mt5:
+    mov esi, str_web_jsdemo_url
+    call web_navigate_str
     ret
 .mo:
     cmp ecx, 0
@@ -1996,8 +2144,12 @@ web_exec_menu_item:
     jne .mo3
     xor byte [web_show_favbar], 1
     ret
-.mo3:
+.mo3: cmp ecx, 3
+    jne .mo4
     xor byte [web_offline_mode], 1
+    ret
+.mo4:
+    xor byte [web_js_enabled], 1
 .ret:
     ret
 
@@ -2087,6 +2239,21 @@ web_reload_current:
 
 web_handle_key:
     pushad
+    ; 0. JS Alert modal input
+    cmp byte [web_js_alert_open], 1
+    jne .chk_save_k
+    cmp al, 10
+    je .al_ok
+    cmp al, 27
+    je .al_ok
+    cmp al, ' '
+    jne .done
+.al_ok:
+    mov byte [web_js_alert_open], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.chk_save_k:
     ; 1. Save Dialog input
     cmp byte [web_save_dlg_open], 1
     jne .chk_esc
@@ -2094,29 +2261,12 @@ web_handle_key:
     je .sv_esc
     cmp al, 10
     je .sv_go
-    cmp al, 8
-    je .sv_bs
-    cmp al, 32
-    jb .done
-    cmp al, 126
-    ja .done
-    mov ecx, [web_save_fn_len]
-    cmp ecx, 28
-    jae .done
-    mov [web_save_fn + ecx], al
-    inc ecx
-    mov byte [web_save_fn + ecx], 0
-    mov [web_save_fn_len], ecx
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.sv_bs:
-    mov ecx, [web_save_fn_len]
-    test ecx, ecx
-    jz .done
-    dec ecx
-    mov byte [web_save_fn + ecx], 0
-    mov [web_save_fn_len], ecx
-    mov byte [gui_full_dirty], 1
+    mov edi, web_save_fn
+    mov ebx, web_save_fn_len
+    xor edx, edx
+    mov ecx, 28
+    xor esi, esi
+    call ui_line_key
     jmp .done
 .sv_go:
     call web_save_page_to_hackfs
@@ -2137,6 +2287,7 @@ web_handle_key:
     mov byte [web_addr_dd_open], 0
     mov byte [web_find_open], 0
     mov byte [web_find_focus], 0
+    mov byte [web_js_console_focus], 0
     mov byte [web_cancelled], 1
     mov byte [gui_full_dirty], 1
     jmp .done
@@ -2164,93 +2315,59 @@ web_handle_key:
     je .sc_paste
     cmp byte [kbd_ctrl], 1
     jne .chk_find_focus
-    cmp al, 'l'
+    cmp al, 0x0A                        ; Ctrl+J
+    je .sc_jsc
+    cmp al, 0x0C                        ; Ctrl+L
     je .sc_addr
-    cmp al, 'L'
-    je .sc_addr
-    cmp al, 'r'
-    je .sc_rel
-    cmp al, 'R'
-    je .sc_rel
-    cmp al, 'f'
+    cmp al, 0x06                        ; Ctrl+F
     je .sc_find
-    cmp al, 'F'
-    je .sc_find
-    cmp al, 'g'
-    je .sc_fnxt
-    cmp al, 'G'
-    je .sc_fnxt
-    cmp al, 'd'
-    je .sc_fav
-    cmp al, 'D'
-    je .sc_fav
-    cmp al, 'h'
-    je .sc_hist
-    cmp al, 'H'
-    je .sc_hist
-    cmp al, 'u'
+    cmp al, 0x12                        ; Ctrl+R
+    je .sc_rel
+    cmp al, 0x15                        ; Ctrl+U
     je .sc_src
-    cmp al, 'U'
-    je .sc_src
-    cmp al, 's'
+    cmp al, 0x13                        ; Ctrl+S
     je .sc_save
-    cmp al, 'S'
-    je .sc_save
-    cmp al, 'c'
-    je .sc_copy
-    cmp al, 'C'
-    je .sc_copy
-    cmp al, 'v'
-    je .sc_paste
-    cmp al, 'V'
-    je .sc_paste
+    cmp al, 0x04                        ; Ctrl+D
+    je .sc_fav
+    cmp al, 0x08                        ; Ctrl+H
+    je .sc_hist
+    cmp al, 0x07                        ; Ctrl+G
+    je .sc_fnxt
     jmp .chk_find_focus
 .sc_copy:
-    cmp byte [web_find_focus], 1
-    jne .sc_c_url
-    mov esi, web_find_buf
-    call sys_clip_copy_z
-    jmp .done
-.sc_c_url:
-    mov esi, web_url_buf
-    call sys_clip_copy_z
-    jmp .done
 .sc_cut:
-    cmp byte [web_find_focus], 1
-    jne .sc_x_url
-    mov esi, web_find_buf
-    call sys_clip_copy_z
-    mov byte [web_find_buf], 0
-    mov dword [web_find_len], 0
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.sc_x_url:
-    mov esi, web_url_buf
-    call sys_clip_copy_z
-    mov byte [web_url_buf], 0
-    mov dword [web_url_len], 0
-    mov dword [web_url_cursor], 0
-    mov dword [web_url_hscroll], 0
-    mov byte [gui_full_dirty], 1
-    jmp .done
 .sc_paste:
+    ; Route clipboard to the ACTUALLY focused browser field!
+    cmp byte [web_js_console_focus], 1
+    je .jsc_key
     cmp byte [web_find_focus], 1
-    jne .sc_p_url
-    mov edi, web_find_buf
-    mov ebx, web_find_len
-    mov ecx, 60
-    call sys_clip_paste_line
-    call web_find_scan
-    jmp .done
-.sc_p_url:
+    je .fn_key
+    cmp dword [web_focus_ctrl], 0
+    jge .cf_key_disp
+    ; Default: Address Bar
     mov edi, web_url_buf
     mov ebx, web_url_len
+    mov edx, web_url_cursor
     mov ecx, WEB_URL_MAX - 1
-    call sys_clip_paste_line
-    mov eax, [web_url_len]
-    mov [web_url_cursor], eax
+    xor esi, esi
+    call ui_line_key
+    cmp al, 0x16
+    jne .sc_clip_d
     mov byte [web_url_focus], 1
-    mov byte [gui_full_dirty], 1
+.sc_clip_d:
+    jmp .done
+.cf_key_disp:
+    mov ecx, [web_focus_ctrl]
+    cmp ecx, [web_ctrl_cnt]
+    jae .done
+    imul edi, ecx, WEB_CTRL_SZ
+    add edi, web_form_ctrls
+    lea edi, [edi + WFC_VAL]
+    xor ebx, ebx
+    xor edx, edx
+    mov ecx, 90
+    xor esi, esi
+    call ui_line_key
     jmp .done
 .sc_addr: mov byte [web_url_focus], 1
     mov byte [web_find_focus], 0
@@ -2283,6 +2400,15 @@ web_handle_key:
 .sc_srcd: mov dword [web_scroll_y], 0
     mov byte [gui_full_dirty], 1
     jmp .done
+.sc_jsc:
+    xor byte [web_js_console_open], 1
+    mov al, [web_js_console_open]
+    mov [web_js_console_focus], al
+    mov byte [web_url_focus], 0
+    mov byte [web_find_focus], 0
+    mov dword [web_focus_ctrl], -1
+    mov byte [gui_full_dirty], 1
+    jmp .done
 .sc_save: call web_suggest_save_fn
     mov byte [web_save_dlg_open], 1
     mov dword [web_save_msg_ptr], 0
@@ -2290,41 +2416,50 @@ web_handle_key:
     jmp .done
 
 .chk_find_focus:
+    cmp byte [web_js_console_focus], 1
+    jne .chk_find_f2
+    cmp al, 10
+    je .jsc_k_run
+.jsc_key:
+    mov edi, JS_REPL_BUF
+    mov ebx, web_js_repl_len
+    xor edx, edx
+    mov ecx, 240
+    xor esi, esi
+    call ui_line_key
+    jmp .done
+.jsc_k_run:
+    call web_js_repl_exec
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.chk_find_f2:
     cmp byte [web_find_focus], 1
     jne .chk_ctrl_focus
     cmp al, 10
     je .fn_go
-    cmp al, 8
-    je .fn_bs
-    cmp al, 32
-    jb .done
-    cmp al, 126
-    ja .done
-    mov ecx, [web_find_len]
-    cmp ecx, 60
-    jae .done
-    mov [web_find_buf + ecx], al
-    inc ecx
-    mov byte [web_find_buf + ecx], 0
-    mov [web_find_len], ecx
+.fn_key:
+    mov edi, web_find_buf
+    mov ebx, web_find_len
+    xor edx, edx
+    mov ecx, 60
+    xor esi, esi
+    call ui_line_key
+    jnc .done
+    cmp ah, 1
+    jne .done
     call web_find_scan
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.fn_bs:
-    mov ecx, [web_find_len]
-    test ecx, ecx
-    jz .done
-    dec ecx
-    mov byte [web_find_buf + ecx], 0
-    mov [web_find_len], ecx
-    call web_find_scan
-    mov byte [gui_full_dirty], 1
     jmp .done
 .fn_go:
     call web_find_next
     jmp .done
 
 .chk_ctrl_focus:
+    cmp byte [web_view_mode], WEB_VIEW_MODERN
+    jne .cf_nat
+    call web_modern_key
+    jmp .done
+.cf_nat:
     mov ecx, [web_focus_ctrl]
     test ecx, ecx
     js .chk_nav_keys
@@ -2628,6 +2763,8 @@ str_wb_tb_src:      db "Src", 0
 str_wb_tb_view:     db "Web", 0
 str_wb_tb_save:     db "Save", 0
 str_wb_tb_info:     db "Info", 0
+str_wb_tb_mod0:     db "Mod", 0
+str_wb_tb_mod1:     db "MOD*", 0
 
 str_wb_addr_lbl:    db "Address:", 0
 str_wb_btn_dd:      db "v", 0
@@ -2662,6 +2799,13 @@ str_wb_z_local:     db "Local", 0
 str_wb_z_http:      db "HTTP", 0
 str_wb_z_tls:       db "[TLS1.3]", 0
 str_wb_p4_img:      db "IMG:", 0
+str_wb_p4_js1:      db "JS", 0
+str_wb_p4_js0:      db "--", 0
+str_wb_jsc_hdr:     db "JS Console (^J)", 0
+str_wb_jsc_clr:     db "Clr", 0
+str_wb_jsc_run:     db "Run", 0
+str_wb_al_title:    db "JavaScript Alert", 0
+str_wb_al_ok:       db "OK", 0
 
 str_wb_sv_title:    db "Save Page As... (HackFS)", 0
 str_wb_sv_lbl:      db "Filename:", 0
@@ -2672,8 +2816,8 @@ wb_menu_page_tbl:   dd str_wb_mp0, str_wb_mp1, str_wb_mp2, str_wb_mp3, str_wb_mp
 wb_menu_edit_tbl:   dd str_wb_me0, str_wb_me1, str_wb_me2
 wb_menu_go_tbl:     dd str_wb_mg0, str_wb_mg1, str_wb_mg2, str_wb_mg3, str_wb_mg4
 wb_menu_favs_tbl:   dd str_wb_mf0, str_wb_mf1, str_wb_mf2
-wb_menu_tools_tbl:  dd str_wb_mt0, str_wb_mt1, str_wb_mt2, str_wb_mt3
-wb_menu_opts_tbl:   dd str_wb_mo0, str_wb_mo1, str_wb_mo2, str_wb_mo3
+wb_menu_tools_tbl:  dd str_wb_mt0, str_wb_mt1, str_wb_mt2, str_wb_mt3, str_wb_mt4, str_wb_mt5
+wb_menu_opts_tbl:   dd str_wb_mo0, str_wb_mo1, str_wb_mo2, str_wb_mo3, str_wb_mo4
 
 str_wb_mp0:         db "Home Page", 0
 str_wb_mp1:         db "Save Page As...  ^S", 0
@@ -2695,7 +2839,297 @@ str_wb_mt0:         db "Cache / Cookies / DNS", 0
 str_wb_mt1:         db "Clear RAM Cache", 0
 str_wb_mt2:         db "Clear Cookies", 0
 str_wb_mt3:         db "Flush DNS Cache", 0
+str_wb_mt4:         db "JS Console       ^J", 0
+str_wb_mt5:         db "JS Playground", 0
 str_wb_mo0:         db "Toggle Images", 0
 str_wb_mo1:         db "Toggle Paper Mode", 0
 str_wb_mo2:         db "Toggle Links Bar", 0
 str_wb_mo3:         db "Toggle Work Offline", 0
+str_wb_mo4:         db "Toggle JavaScript", 0
+
+; ----------------------------------------------------------------------------
+; JS Console Drawer & Win95 Alert Modal
+; ----------------------------------------------------------------------------
+web_js_repl_exec:
+    pushad
+    cmp dword [web_js_repl_len], 0
+    je .d
+    mov edi, js_str_tmp_buf
+    mov word [edi], '> '
+    add edi, 2
+    mov esi, JS_REPL_BUF
+    mov ecx, 240
+    call web_copy_bounded
+    mov esi, js_str_tmp_buf
+    mov al, 3
+    call js_console_log_z
+    mov esi, JS_REPL_BUF
+    call js_eval_z
+    cmp dword [js_err_flag], 0
+    jne .clr
+    mov esi, js_last_result
+    call js_val_to_str
+    mov edi, js_str_tmp_buf
+    mov dword [edi], '=>  '
+    add edi, 3
+    lea esi, [eax + JS_STR_DATA]
+    mov ecx, 240
+    call web_copy_bounded
+    mov esi, js_str_tmp_buf
+    xor al, al
+    call js_console_log_z
+.clr:
+    mov byte [JS_REPL_BUF], 0
+    mov dword [web_js_repl_len], 0
+    call js_run_pending_nav
+.d: popad
+    ret
+
+web_draw_js_console:
+    pushad
+    mov eax, [web_vp_x]
+    mov ebx, [web_vp_y]
+    add ebx, [web_vp_h]
+    mov ecx, [web_vp_w]
+    mov edx, WB_CONSOLE_H
+    mov esi, [thm_frame]
+    call gfx_fill_rect
+    xor edi, edi
+    call gfx_bevel_95
+
+    ; Header strip
+    push eax
+    push ebx
+    mov edx, 20
+    mov esi, [thm_title_act]
+    mov edi, [thm_title_act2]
+    call gfx_hgradient_rect
+    add eax, 6
+    add ebx, 2
+    mov esi, str_wb_jsc_hdr
+    mov edi, [thm_title_fg]
+    call gfx_draw_string
+    ; [Clr] & [X]
+    mov eax, [web_vp_x]
+    add eax, [web_vp_w]
+    sub eax, 76
+    mov ebx, [web_vp_y]
+    add ebx, [web_vp_h]
+    add ebx, 2
+    mov ecx, 36
+    mov edx, 16
+    mov esi, [thm_btn_bg]
+    call gfx_fill_rect
+    xor edi, edi
+    call gfx_bevel_95
+    add eax, 6
+    mov esi, str_wb_jsc_clr
+    mov edi, [thm_btn_fg]
+    call gfx_draw_string
+    mov eax, [web_vp_x]
+    add eax, [web_vp_w]
+    sub eax, 36
+    mov ecx, 30
+    mov esi, [thm_btn_bg]
+    call gfx_fill_rect
+    xor edi, edi
+    call gfx_bevel_95
+    add eax, 10
+    mov esi, str_wb_btn_x
+    mov edi, [thm_btn_fg]
+    call gfx_draw_string
+    pop ebx
+    pop eax
+
+    ; Log area (4 lines)
+    push eax
+    push ebx
+    add eax, 4
+    add ebx, 22
+    sub ecx, 8
+    mov edx, 72
+    mov esi, 0x00081018
+    call gfx_fill_rect
+    mov edi, 1
+    call gfx_bevel_95
+    ; Draw last 4 console lines
+    mov ecx, [js_con_line_cnt]
+    mov edx, 0
+    cmp ecx, 4
+    jbe .sc_ok
+    mov edx, ecx
+    sub edx, 4
+.sc_ok:
+    mov edi, ebx
+    add edi, 4
+.ll:
+    cmp edx, ecx
+    jae .ld
+    push eax
+    push ebx
+    push ecx
+    push edx
+    mov esi, [JS_CONSOLE_IDX + edx*8 + 0]
+    mov ebx, [JS_CONSOLE_IDX + edx*8 + 4]
+    lea esi, [JS_CONSOLE_BUF + esi]
+    mov eax, [web_vp_x]
+    add eax, 10
+    mov ebp, 0x00D8F4FF
+    cmp ebx, 1
+    jne .c2
+    mov ebp, 0x00FFE040
+    jmp .cd
+.c2: cmp ebx, 2
+    jne .c3
+    mov ebp, 0x00FF6060
+    jmp .cd
+.c3: cmp ebx, 3
+    jne .cd
+    mov ebp, 0x0060D0FF
+.cd:
+    mov ebx, edi
+    mov ecx, [web_vp_w]
+    shr ecx, 3
+    sub ecx, 3
+    push edi
+    mov edi, ebp
+    call gfx_draw_string_trunc
+    pop edi
+    pop edx
+    pop ecx
+    pop ebx
+    pop eax
+    add edi, 16
+    inc edx
+    jmp .ll
+.ld:
+    pop ebx
+    pop eax
+
+    ; REPL input bar via unified ui_line_draw (clipped + tail-scroll + caret!)
+    add eax, 4
+    add ebx, WB_CONSOLE_H - 26
+    mov ecx, [web_vp_w]
+    sub ecx, 56
+    mov edx, 22
+    mov esi, JS_REPL_BUF
+    mov edi, UI_LD_LIGHT
+    cmp byte [web_js_console_focus], 1
+    jne .jr_draw
+    or edi, UI_LD_FOCUSED
+.jr_draw:
+    call ui_line_draw
+    ; [Run] button
+    mov eax, [web_vp_x]
+    add eax, [web_vp_w]
+    sub eax, 48
+    mov ebx, [web_vp_y]
+    add ebx, [web_vp_h]
+    add ebx, WB_CONSOLE_H - 26
+    mov ecx, 42
+    mov edx, 22
+    mov esi, [thm_btn_bg]
+    call gfx_fill_rect
+    xor edi, edi
+    call gfx_bevel_95
+    add eax, 9
+    add ebx, 3
+    mov esi, str_wb_jsc_run
+    mov edi, [thm_btn_fg]
+    call gfx_draw_string
+    popad
+    ret
+
+web_clear_input:
+    cmp byte [web_save_dlg_open], 1
+    jne .wci_jsc
+    mov byte [web_save_fn], 0
+    mov dword [web_save_fn_len], 0
+    ret
+.wci_jsc:
+    cmp byte [web_js_console_focus], 1
+    jne .wci_fnd
+    mov byte [JS_REPL_BUF], 0
+    mov dword [web_js_repl_len], 0
+    ret
+.wci_fnd:
+    cmp byte [web_find_focus], 1
+    jne .wci_ctrl
+    mov byte [web_find_buf], 0
+    mov dword [web_find_len], 0
+    ret
+.wci_ctrl:
+    mov ecx, [web_focus_ctrl]
+    test ecx, ecx
+    js .wci_url
+    cmp ecx, [web_ctrl_cnt]
+    jae .wci_url
+    imul edi, ecx, WEB_CTRL_SZ
+    add edi, web_form_ctrls
+    mov byte [edi + WFC_VAL], 0
+    ret
+.wci_url:
+    mov byte [web_url_buf], 0
+    mov dword [web_url_len], 0
+    mov dword [web_url_cursor], 0
+    mov dword [web_url_hscroll], 0
+    ret
+
+web_draw_js_alert:
+    pushad
+    mov eax, [cli_w]
+    sub eax, 320
+    shr eax, 1
+    add eax, [cli_x]
+    mov ebx, [cli_h]
+    sub ebx, 112
+    shr ebx, 1
+    add ebx, [cli_y]
+    mov ecx, 320
+    mov edx, 112
+    call gfx_draw_window_shadow
+    mov esi, [thm_frame]
+    call gfx_fill_rect
+    xor edi, edi
+    call gfx_bevel_95
+    push eax
+    push ebx
+    add eax, 3
+    add ebx, 3
+    mov ecx, 314
+    mov edx, 20
+    mov esi, [thm_title_act]
+    mov edi, [thm_title_act2]
+    call gfx_hgradient_rect
+    add eax, 6
+    add ebx, 2
+    mov esi, str_wb_al_title
+    mov edi, [thm_title_fg]
+    call gfx_draw_string
+    pop ebx
+    pop eax
+    push eax
+    push ebx
+    add eax, 14
+    add ebx, 36
+    mov esi, JS_ALERT_BUF
+    mov ecx, 36
+    mov edi, [thm_btn_fg]
+    call gfx_draw_string_trunc
+    pop ebx
+    pop eax
+    add eax, 124
+    add ebx, 76
+    mov ecx, 72
+    mov edx, 24
+    mov esi, [thm_btn_bg]
+    call gfx_fill_rect
+    xor edi, edi
+    call gfx_bevel_95
+    add eax, 28
+    add ebx, 4
+    mov esi, str_wb_al_ok
+    mov edi, [thm_btn_fg]
+    call gfx_draw_string
+    popad
+    ret

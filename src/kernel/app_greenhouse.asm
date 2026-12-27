@@ -114,6 +114,10 @@ gh_tick_1hz:
     pushad
     cmp byte [ssh_tcp_open], 1
     je .done
+    cmp byte [hkav_active], 1
+    je .done
+    cmp byte [smb_connected], 1
+    je .done
     cmp byte [win_table + WIN_GREENHOUSE*WIN_STRUCT_SZ + WF_STATE], 1
     jne .done
     cmp byte [gh_auto_poll], 1
@@ -2048,48 +2052,14 @@ gh_handle_key:
     jmp .done
 
 .edit_url:
-    cmp al, 0x03
-    jne .eu_cut
-    mov esi, gh_url_buf
-    call sys_clip_copy_z
-    jmp .done
-.eu_cut:
-    cmp al, 0x18
-    jne .eu_paste
-    mov esi, gh_url_buf
-    call sys_clip_copy_z
-    mov byte [gh_url_buf], 0
-    mov dword [gh_url_len], 0
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.eu_paste:
-    cmp al, 0x16
-    jne .eu_esc
-    mov edi, gh_url_buf
-    mov ebx, gh_url_len
-    mov ecx, GH_URL_MAX - 1
-    call sys_clip_paste_line
-    jmp .done
-.eu_esc:
     cmp al, 27                          ; Esc cancels
-    jne .eu_bs
-    mov byte [gh_edit_url], 0
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.eu_bs:
-    cmp al, 8
     jne .eu_ent
-    mov ecx, [gh_url_len]
-    test ecx, ecx
-    jz .done
-    dec ecx
-    mov byte [gh_url_buf + ecx], 0
-    mov [gh_url_len], ecx
+    mov byte [gh_edit_url], 0
     mov byte [gui_full_dirty], 1
     jmp .done
 .eu_ent:
     cmp al, 10
-    jne .eu_ch
+    jne .eu_edit
     mov byte [gh_edit_url], 0
     mov esi, str_gh_st_conn
     mov edi, gh_status_msg
@@ -2098,21 +2068,20 @@ gh_handle_key:
     call gh_fetch_status
     mov byte [gui_full_dirty], 1
     jmp .done
-.eu_ch:
-    cmp al, 32
-    jb .done
-    cmp al, 126
-    ja .done
-    mov ecx, [gh_url_len]
-    cmp ecx, GH_URL_MAX - 1
-    jae .done
-    mov [gh_url_buf + ecx], al
-    inc ecx
-    mov byte [gh_url_buf + ecx], 0
-    mov [gh_url_len], ecx
-    mov byte [gui_full_dirty], 1
+.eu_edit:
+    mov edi, gh_url_buf
+    mov ebx, gh_url_len
+    xor edx, edx
+    mov ecx, GH_URL_MAX - 1
+    xor esi, esi
+    call ui_line_key
 .done:
     popad
+    ret
+
+gh_clear_input:
+    mov byte [gh_url_buf], 0
+    mov dword [gh_url_len], 0
     ret
 
 gh_reparse_cached:
@@ -2292,48 +2261,9 @@ gh_adv_nul:
 .d:
     ret
 
-; Case-insensitive exact match ESI vs EDI -> CF=1
+; Case-insensitive exact match ESI vs EDI -> CF=1 (delegates to ui_kit)
 gh_str_eq_ci:
-    push eax
-    push ebx
-    push esi
-    push edi
-.l:
-    mov al, [esi]
-    mov bl, [edi]
-    cmp al, 'A'
-    jb .a
-    cmp al, 'Z'
-    ja .a
-    add al, 32
-.a:
-    cmp bl, 'A'
-    jb .b
-    cmp bl, 'Z'
-    ja .b
-    add bl, 32
-.b:
-    cmp al, bl
-    jne .no
-    test al, al
-    jz .yes
-    inc esi
-    inc edi
-    jmp .l
-.yes:
-    pop edi
-    pop esi
-    pop ebx
-    pop eax
-    stc
-    ret
-.no:
-    pop edi
-    pop esi
-    pop ebx
-    pop eax
-    clc
-    ret
+    jmp sys_str_eq_ci
 
 ; gh_fmt_fixed0: signed EAX (x100) -> rounded integer string at EDI
 gh_fmt_fixed0:
@@ -2400,27 +2330,7 @@ gh_fmt_fixed2:
 
 ; gh_draw_str_clip: EAX=x, EBX=y, ESI=str, EDI=fg, ECX=max_chars
 gh_draw_str_clip:
-    pushad
-    mov edx, esi
-    mov esi, edi
-.l:
-    test ecx, ecx
-    jz .d
-    push ecx
-    mov cl, [edx]
-    test cl, cl
-    jz .d2
-    call gfx_draw_char
-    add eax, 8
-    inc edx
-    pop ecx
-    dec ecx
-    jmp .l
-.d2:
-    pop ecx
-.d:
-    popad
-    ret
+    jmp gfx_draw_string_trunc
 
 ; gh_draw_str_2x: bold 16x32 string (narrower dot advance for crisp readouts)
 ; EAX=x, EBX=y, ESI=str, EDI=fg
@@ -2562,45 +2472,20 @@ draw_client_greenhouse:
     mov edi, GH_COL_EMERALD_LT
     call gfx_draw_string
 
-    ; Editable URL box (x=120..500, y=6..30)
+    ; Editable URL box (x=120..500, y=6..30) via unified ui_line_draw
     mov eax, [cli_x]
     add eax, 120
     mov ebx, [cli_y]
     add ebx, 6
     mov ecx, 380
     mov edx, 24
-    mov esi, GH_COL_PLOT
-    call gfx_fill_rect
-    mov esi, GH_COL_BORDER
-    cmp byte [gh_edit_url], 1
-    jne .ub_o
-    mov esi, GH_COL_CYAN
-.ub_o:
-    call gfx_rect_outline
-    add eax, 6
-    add ebx, 4
     mov esi, gh_url_buf
-    mov edx, [gh_url_len]
-    cmp edx, 45
-    jbe .ub_t
-    add esi, edx
-    sub esi, 45
-    mov edx, 45
-.ub_t:
-    mov edi, GH_COL_TEXT
-    call gfx_draw_string
+    xor edi, edi
     cmp byte [gh_edit_url], 1
-    jne .ub_btns
-    cmp dword [cur_win_active], 1
-    jne .ub_btns
-    cmp byte [cursor_blink], 1
-    jne .ub_btns
-    lea eax, [eax + edx*8]
-    mov ecx, 2
-    mov edx, 16
-    mov esi, GH_COL_CYAN
-    call gfx_fill_rect
-
+    jne .ub_draw
+    mov edi, UI_LD_FOCUSED
+.ub_draw:
+    call ui_line_draw
 .ub_btns:
     ; [Refresh] (506, w=74)
     mov eax, 506

@@ -166,6 +166,8 @@ wifi_recompute_pmk:
 ; Recompute PMK, reconnect Intel 2915ABG, and run DHCP if associated
 wifi_apply_and_connect:
     pushad
+    mov byte [iwi_want_connect], 1
+    mov dword [iwi_reconn_backoff], 3
     call wifi_recompute_pmk
     call fs_save_wifi
     call iwi_probe_init

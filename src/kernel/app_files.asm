@@ -1,291 +1,1345 @@
 ; ============================================================================
-; HackOS Kernel - HackFS File Manager App (v0.6)
+; HackOS 95 - Modern File Explorer with Integrated Samba/SMB2 Sidebar (v0.18)
 ; ============================================================================
-; Client area: 500 x 338
-; Features:
-;   - Shows ATA drive model, size (MB), and HackFS mount status / file count
-;   - [Open] (opens .htm/.html in Cyber Browser, others in Notepad)
-;   - [New] creates an empty file with the typed filename
-;   - [Del] deletes selected file
-;   - [SaveAll] persists wifi.cfg, wacom.cal, calendar.dat, notes.txt
-;   - [Refresh] reloads HackFS from disk
-;   - [Format] 2-step confirmation ([Format] -> [CONFIRM?])
-;   - Clickable file list (10 visible rows x 19px) with [Up]/[Dn] scroll
+; External ABI preserved:
+;   files_init, files_handle_key, files_handle_click, files_handle_wheel,
+;   files_clear_input, draw_client_files (no pushad, exits popad; ret!),
+;   files_mode, files_get_nth_entry, files_classify_ext, files_open_web_html
 ; ============================================================================
 
-FILES_VISIBLE   equ 10
+FM_SIDEBAR_W    equ 158
+FM_SB_W         equ 15
+FM_ADDR_H       equ 30
+FM_RIBBON_H     equ 28
+FM_HDR_H        equ 22
+FM_ROW_H        equ 22
+FM_TILE_W       equ 156
+FM_TILE_H       equ 44
+FM_TILE_GAP     equ 4
+FM_STATUS_H     equ 22
+FM_HIST_MAX     equ 16
 
+; Focus targets (files_focus):
+;   0=none, 1=smb_host, 2=smb_share, 3=smb_user, 4=smb_pass,
+;   5=address bar, 6=search filter, 7=new file name
+
+; ----------------------------------------------------------------------------
+; files_init
+; ----------------------------------------------------------------------------
 files_init:
     pushad
+    mov byte [files_mode], 0
+    mov byte [files_focus], 0
+    mov byte [files_smb_drawer], 0
+    mov byte [files_new_bar], 0
+    mov byte [files_view_grid], 0
+    mov byte [files_cat_filter], 0
+    mov byte [files_sort_col], 0
+    mov byte [files_sort_desc], 0
+    mov byte [files_fmt_arm], 0
+    mov byte [files_inst_arm], 0
     mov dword [files_sel_idx], 0
     mov dword [files_scroll], 0
-    mov byte [files_in_focus], 0
-    mov byte [files_in_buf], 0
     mov dword [files_in_len], 0
-    mov byte [files_fmt_arm], 0
+    mov byte [files_in_buf], 0
+    mov dword [fm_addr_len], 0
+    mov byte [fm_addr_buf], 0
+    mov dword [fm_search_len], 0
+    mov byte [fm_search_buf], 0
+    mov dword [fm_disp_cnt], 0
+    mov dword [fm_hist_cnt], 0
+    mov dword [fm_hist_idx], -1
     mov dword [files_status_ptr], str_fm_ready
+    call fm_hist_push
     popad
     ret
 
-files_handle_key:
-    pushad
+; ----------------------------------------------------------------------------
+; Layout Geometry Helpers
+; ----------------------------------------------------------------------------
+; EAX = content_top (below Address Bar + Ribbon + optional Drawer/New bar)
+fm_content_top:
+    mov eax, FM_ADDR_H + FM_RIBBON_H    ; 58
     cmp byte [files_mode], 1
-    jne .loc_key
-    call files_smb_key
-    popad
-    ret
-.loc_key:
-    cmp al, 0x83                        ; Up Arrow
-    je .sel_up
-    cmp al, 0x84                        ; Down Arrow
-    je .sel_dn
-    cmp byte [files_in_focus], 1
+    jne .loc
+    cmp byte [files_smb_drawer], 1
     jne .done
-    cmp al, 0x03
-    je .fi_copy
-    cmp al, 0x18
-    je .fi_cut
-    cmp al, 0x16
-    je .fi_paste
-    cmp al, 8                           ; Backspace
-    je .bs
-    cmp al, 10                          ; Enter -> create new file
-    je .do_new
-    cmp al, 32
-    jb .done
-    cmp al, 126
-    ja .done
-    jmp .fi_ins
-.fi_copy:
-    mov esi, files_in_buf
-    call sys_clip_copy_z
-    jmp .done
-.fi_cut:
-    mov esi, files_in_buf
-    call sys_clip_copy_z
-    mov byte [files_in_buf], 0
-    mov dword [files_in_len], 0
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.fi_paste:
-    mov edi, files_in_buf
-    mov ebx, files_in_len
-    mov ecx, 30
-    call sys_clip_paste_line
-    jmp .done
-.fi_ins:
-    mov ecx, [files_in_len]
-    cmp ecx, 30
-    jae .done
-    mov [files_in_buf + ecx], al
-    inc ecx
-    mov byte [files_in_buf + ecx], 0
-    mov [files_in_len], ecx
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.bs:
-    mov ecx, [files_in_len]
-    test ecx, ecx
-    jz .done
-    dec ecx
-    mov byte [files_in_buf + ecx], 0
-    mov [files_in_len], ecx
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.sel_up:
-    cmp dword [files_sel_idx], 0
-    je .done
-    dec dword [files_sel_idx]
-    mov eax, [files_sel_idx]
-    cmp eax, [files_scroll]
-    jae .su_ok
-    mov [files_scroll], eax
-.su_ok:
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.sel_dn:
-    mov eax, [files_sel_idx]
-    inc eax
-    cmp eax, [fs_file_count]
-    jae .done
-    mov [files_sel_idx], eax
-    mov ebx, [files_scroll]
-    add ebx, FILES_VISIBLE
-    cmp eax, ebx
-    jb .sd_ok
-    inc dword [files_scroll]
-.sd_ok:
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.do_new:
-    call files_create_new
+    add eax, 56                         ; 114
+    ret
+.loc:
+    cmp byte [files_new_bar], 1
+    jne .done
+    add eax, 28                         ; 86
 .done:
-    popad
     ret
 
-; Dynamic visible rows helper: returns EAX = max(4, (cli_h - 134) / 19)
-files_get_vis_rows:
-    push edx
-    mov eax, [cli_h]
-    sub eax, 134
-    cmp eax, 76
+; EAX = main pane X (client-relative)
+fm_pane_x:
+    mov eax, FM_SIDEBAR_W + 1
+    ret
+
+; EAX = main pane width (excludes sidebar & scrollbar)
+fm_pane_w:
+    mov eax, [cli_w]
+    sub eax, FM_SIDEBAR_W + 1 + FM_SB_W + 1
+    cmp eax, 160
     jge .ok
-    mov eax, 76
+    mov eax, 160
 .ok:
-    xor edx, edx
+    ret
+
+; EAX = visible row count in Details view (or tile rows in Grid view)
+fm_vis_rows:
+    push edx
     push ecx
-    mov ecx, 19
+    call fm_content_top
+    mov edx, [cli_h]
+    sub edx, FM_STATUS_H
+    sub edx, eax
+    cmp byte [files_view_grid], 1
+    je .grid
+    sub edx, FM_HDR_H
+    cmp edx, FM_ROW_H
+    jge .d_ok
+    mov edx, FM_ROW_H
+.d_ok:
+    mov eax, edx
+    xor edx, edx
+    mov ecx, FM_ROW_H
+    div ecx
+    pop ecx
+    pop edx
+    ret
+.grid:
+    sub edx, 6
+    cmp edx, FM_TILE_H + FM_TILE_GAP
+    jge .g_ok
+    mov edx, FM_TILE_H + FM_TILE_GAP
+.g_ok:
+    mov eax, edx
+    xor edx, edx
+    mov ecx, FM_TILE_H + FM_TILE_GAP
     div ecx
     pop ecx
     pop edx
     ret
 
-; Responsive wheel handler for Local HackFS and all 3 SMB LAN views (EAX=delta)
+; EAX = tile columns in Grid view
+fm_tile_cols:
+    push edx
+    push ecx
+    call fm_pane_w
+    sub eax, 8
+    cmp eax, FM_TILE_W
+    jge .div
+    mov eax, 1
+    pop ecx
+    pop edx
+    ret
+.div:
+    xor edx, edx
+    mov ecx, FM_TILE_W + FM_TILE_GAP
+    div ecx
+    test eax, eax
+    jnz .ok
+    mov eax, 1
+.ok:
+    pop ecx
+    pop edx
+    ret
+
+; Current active list scroll ptr -> ESI, sel ptr -> EDI, count -> EBX
+fm_get_list_ptrs:
+    cmp byte [files_mode], 1
+    je .smb
+    mov esi, files_scroll
+    mov edi, files_sel_idx
+    mov ebx, [fm_disp_cnt]
+    ret
+.smb:
+    cmp byte [smb_ui_view], 1
+    je .h
+    cmp byte [smb_ui_view], 2
+    je .s
+    mov esi, smb_dir_scroll
+    mov edi, smb_dir_sel
+    mov ebx, [fm_disp_cnt]
+    ret
+.h:
+    mov esi, smb_host_scroll
+    mov edi, smb_host_sel
+    mov ebx, [fm_disp_cnt]
+    ret
+.s:
+    mov esi, smb_share_scroll
+    mov edi, smb_share_sel
+    mov ebx, [fm_disp_cnt]
+    ret
+
+; ----------------------------------------------------------------------------
+; Navigation History Stack (16 entries: mode, smb_ui_view)
+; ----------------------------------------------------------------------------
+fm_hist_push:
+    pushad
+    mov eax, [fm_hist_idx]
+    ; Skip consecutive identical (mode, view)
+    test eax, eax
+    js .do_push
+    mov dl, [files_mode]
+    cmp dl, [fm_hist_mode + eax]
+    jne .do_push
+    mov dl, [smb_ui_view]
+    cmp dl, [fm_hist_view + eax]
+    je .done
+.do_push:
+    inc eax
+    cmp eax, FM_HIST_MAX
+    jb .ok
+    mov ecx, FM_HIST_MAX - 1
+    xor ebx, ebx
+.sh:
+    mov dl, [fm_hist_mode + ebx + 1]
+    mov [fm_hist_mode + ebx], dl
+    mov dl, [fm_hist_view + ebx + 1]
+    mov [fm_hist_view + ebx], dl
+    inc ebx
+    dec ecx
+    jnz .sh
+    mov eax, FM_HIST_MAX - 1
+.ok:
+    mov [fm_hist_idx], eax
+    mov dl, [files_mode]
+    mov [fm_hist_mode + eax], dl
+    mov dl, [smb_ui_view]
+    mov [fm_hist_view + eax], dl
+    inc eax
+    mov [fm_hist_cnt], eax
+.done:
+    popad
+    ret
+
+fm_hist_back:
+    pushad
+    cmp dword [fm_hist_idx], 0
+    jle .done
+    dec dword [fm_hist_idx]
+    mov eax, [fm_hist_idx]
+    mov dl, [fm_hist_mode + eax]
+    mov [files_mode], dl
+    mov dl, [fm_hist_view + eax]
+    mov [smb_ui_view], dl
+    mov byte [gui_full_dirty], 1
+.done:
+    popad
+    ret
+
+fm_hist_fwd:
+    pushad
+    mov eax, [fm_hist_idx]
+    inc eax
+    cmp eax, [fm_hist_cnt]
+    jae .done
+    mov [fm_hist_idx], eax
+    mov dl, [fm_hist_mode + eax]
+    mov [files_mode], dl
+    mov dl, [fm_hist_view + eax]
+    mov [smb_ui_view], dl
+    mov byte [gui_full_dirty], 1
+.done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; Filtering & Sorting Index Builder (populates fm_disp_idx[0..fm_disp_cnt-1])
+; ----------------------------------------------------------------------------
+; Returns CF=1 if NUL-term ESI contains case-insensitive substring EDI
+fm_str_contains_ci:
+    push eax
+    push ebx
+    push ecx
+    push esi
+    push edi
+    cmp byte [edi], 0
+    je .yes
+.outer:
+    cmp byte [esi], 0
+    je .no
+    push esi
+    push edi
+.inner:
+    mov bh, [edi]
+    test bh, bh
+    jz .m_yes
+    mov bl, [esi]
+    test bl, bl
+    jz .m_no
+    cmp bl, 'A'
+    jb .b1
+    cmp bl, 'Z'
+    ja .b1
+    add bl, 32
+.b1:
+    cmp bh, 'A'
+    jb .b2
+    cmp bh, 'Z'
+    ja .b2
+    add bh, 32
+.b2:
+    cmp bl, bh
+    jne .m_no
+    inc esi
+    inc edi
+    jmp .inner
+.m_yes:
+    pop edi
+    pop esi
+    jmp .yes
+.m_no:
+    pop edi
+    pop esi
+    inc esi
+    jmp .outer
+.yes:
+    pop edi
+    pop esi
+    pop ecx
+    pop ebx
+    pop eax
+    stc
+    ret
+.no:
+    pop edi
+    pop esi
+    pop ecx
+    pop ebx
+    pop eax
+    clc
+    ret
+
+; Build filtered + sorted list of visible indices into fm_disp_idx (max 64)
+fm_rebuild_list:
+    pushad
+    mov dword [fm_disp_cnt], 0
+    cmp byte [files_mode], 1
+    je .smb_build
+
+    ; --- Local HackFS ---
+    cmp byte [fs_mounted], 1
+    jne .done
+    xor ecx, ecx                        ; ordinal 0..fs_file_count-1
+.loc_l:
+    cmp ecx, [fs_file_count]
+    jae .sort_loc
+    cmp dword [fm_disp_cnt], 64
+    jae .sort_loc
+    mov eax, ecx
+    call files_get_nth_entry
+    jnc .loc_nx
+    ; Category filter check
+    mov al, [files_cat_filter]
+    test al, al
+    jz .loc_srch
+    push eax
+    mov esi, edi
+    call files_classify_ext
+    mov dl, al
+    pop eax
+    cmp al, 1                           ; Docs & Code (type 0)
+    jne .cf2
+    cmp dl, 0
+    jne .loc_nx
+    jmp .loc_srch
+.cf2:
+    cmp al, 2                           ; Media A/V (type 1 or 5)
+    jne .cf3
+    cmp dl, 1
+    je .loc_srch
+    cmp dl, 5
+    jne .loc_nx
+    jmp .loc_srch
+.cf3:
+    ; Web & Images (type 2, 3, 4)
+    cmp dl, 2
+    je .loc_srch
+    cmp dl, 3
+    je .loc_srch
+    cmp dl, 4
+    jne .loc_nx
+.loc_srch:
+    mov esi, edi
+    mov edi, fm_search_buf
+    call fm_str_contains_ci
+    jnc .loc_nx
+    mov eax, [fm_disp_cnt]
+    mov [fm_disp_idx + eax*4], ecx
+    inc dword [fm_disp_cnt]
+.loc_nx:
+    inc ecx
+    jmp .loc_l
+
+.sort_loc:
+    ; Simple bubble sort on fm_disp_idx when sort_col != 0 or sort_desc != 0
+    mov ebp, [fm_disp_cnt]
+    cmp ebp, 2
+    jb .done
+    dec ebp                             ; outer limit
+.sl_o:
+    xor ebx, ebx
+    xor edx, edx                        ; swapped flag
+.sl_i:
+    cmp ebx, ebp
+    jae .sl_chk
+    push ebx
+    push edx
+    mov eax, [fm_disp_idx + ebx*4]
+    call files_get_nth_entry
+    mov esi, edi
+    mov eax, [fm_disp_idx + ebx*4 + 4]
+    call files_get_nth_entry
+    call fm_cmp_loc_entries             ; CF=1 if swap needed
+    pop edx
+    pop ebx
+    jnc .sl_ns
+    mov eax, [fm_disp_idx + ebx*4]
+    mov ecx, [fm_disp_idx + ebx*4 + 4]
+    mov [fm_disp_idx + ebx*4], ecx
+    mov [fm_disp_idx + ebx*4 + 4], eax
+    mov edx, 1
+.sl_ns:
+    inc ebx
+    jmp .sl_i
+.sl_chk:
+    test edx, edx
+    jz .done
+    dec ebp
+    jnz .sl_o
+    jmp .done
+
+    ; --- SMB LAN ---
+.smb_build:
+    cmp byte [smb_ui_view], 1
+    je .sb_hosts
+    cmp byte [smb_ui_view], 2
+    je .sb_shares
+    xor ecx, ecx
+.sbf_l:
+    cmp ecx, [smb_dir_count]
+    jae .sort_smb
+    cmp dword [fm_disp_cnt], 64
+    jae .sort_smb
+    imul esi, ecx, SMB_DIR_ENT_SZ
+    add esi, SMB_DIR_TABLE
+    mov edi, fm_search_buf
+    call fm_str_contains_ci
+    jnc .sbf_nx
+    mov eax, [fm_disp_cnt]
+    mov [fm_disp_idx + eax*4], ecx
+    inc dword [fm_disp_cnt]
+.sbf_nx:
+    inc ecx
+    jmp .sbf_l
+.sort_smb:
+    ; Keep dirs above files when sorting by Name/Size
+    mov ebp, [fm_disp_cnt]
+    cmp ebp, 2
+    jb .done
+    dec ebp
+.ss_o:
+    xor ebx, ebx
+    xor edx, edx
+.ss_i:
+    cmp ebx, ebp
+    jae .ss_chk
+    push ebx
+    push edx
+    mov eax, [fm_disp_idx + ebx*4]
+    imul esi, eax, SMB_DIR_ENT_SZ
+    add esi, SMB_DIR_TABLE
+    mov eax, [fm_disp_idx + ebx*4 + 4]
+    imul edi, eax, SMB_DIR_ENT_SZ
+    add edi, SMB_DIR_TABLE
+    call fm_cmp_smb_entries             ; CF=1 if swap
+    pop edx
+    pop ebx
+    jnc .ss_ns
+    mov eax, [fm_disp_idx + ebx*4]
+    mov ecx, [fm_disp_idx + ebx*4 + 4]
+    mov [fm_disp_idx + ebx*4], ecx
+    mov [fm_disp_idx + ebx*4 + 4], eax
+    mov edx, 1
+.ss_ns:
+    inc ebx
+    jmp .ss_i
+.ss_chk:
+    test edx, edx
+    jz .done
+    dec ebp
+    jnz .ss_o
+    jmp .done
+
+.sb_hosts:
+    xor ecx, ecx
+.sbh_l:
+    cmp ecx, [smb_host_count]
+    jae .done
+    cmp dword [fm_disp_cnt], 64
+    jae .done
+    imul esi, ecx, SMB_HOST_ENT_SZ
+    add esi, SMB_HOST_TABLE + 36
+    mov edi, fm_search_buf
+    call fm_str_contains_ci
+    jc .sbh_add
+    imul esi, ecx, SMB_HOST_ENT_SZ
+    add esi, SMB_HOST_TABLE + 4
+    call fm_str_contains_ci
+    jnc .sbh_nx
+.sbh_add:
+    mov eax, [fm_disp_cnt]
+    mov [fm_disp_idx + eax*4], ecx
+    inc dword [fm_disp_cnt]
+.sbh_nx:
+    inc ecx
+    jmp .sbh_l
+
+.sb_shares:
+    xor ecx, ecx
+.sbs_l:
+    cmp ecx, [smb_share_count]
+    jae .done
+    cmp dword [fm_disp_cnt], 64
+    jae .done
+    imul esi, ecx, SMB_SHARE_ENT_SZ
+    add esi, SMB_SHARE_TABLE
+    mov edi, fm_search_buf
+    call fm_str_contains_ci
+    jnc .sbs_nx
+    mov eax, [fm_disp_cnt]
+    mov [fm_disp_idx + eax*4], ecx
+    inc dword [fm_disp_cnt]
+.sbs_nx:
+    inc ecx
+    jmp .sbs_l
+.done:
+    popad
+    ret
+
+; Compare two HackFS entries ESI, EDI -> CF=1 if should swap
+fm_cmp_loc_entries:
+    push eax
+    push ebx
+    push esi
+    push edi
+    mov al, [files_sort_col]
+    cmp al, 2                           ; Size
+    je .sz
+    cmp al, 1                           ; Type
+    je .tp
+    call fm_strcmp_ci                   ; EAX <0,0,>0
+    jmp .eval
+.sz:
+    mov eax, [esi + FSE_SIZE]
+    sub eax, [edi + FSE_SIZE]
+    jmp .eval
+.tp:
+    call files_classify_ext
+    mov bl, al
+    push esi
+    mov esi, edi
+    call files_classify_ext
+    pop esi
+    movzx eax, bl
+    movzx ebx, al
+    sub eax, ebx
+.eval:
+    cmp byte [files_sort_desc], 1
+    jne .asc
+    neg eax
+.asc:
+    test eax, eax
+    jg .swap
+    pop edi
+    pop esi
+    pop ebx
+    pop eax
+    clc
+    ret
+.swap:
+    pop edi
+    pop esi
+    pop ebx
+    pop eax
+    stc
+    ret
+
+; Compare two SMB dir entries ESI, EDI (dirs always first!) -> CF=1 if should swap
+fm_cmp_smb_entries:
+    push eax
+    push ebx
+    push esi
+    push edi
+    mov al, [esi + 108]
+    mov bl, [edi + 108]
+    cmp al, bl
+    je .same_kind
+    cmp al, 1
+    je .no_swap
+    jmp .swap
+.same_kind:
+    mov al, [files_sort_col]
+    cmp al, 2                           ; Size
+    je .sz
+    call fm_strcmp_ci
+    jmp .eval
+.sz:
+    mov eax, [esi + 96]
+    sub eax, [edi + 96]
+.eval:
+    cmp byte [files_sort_desc], 1
+    jne .asc
+    neg eax
+.asc:
+    test eax, eax
+    jg .swap
+.no_swap:
+    pop edi
+    pop esi
+    pop ebx
+    pop eax
+    clc
+    ret
+.swap:
+    pop edi
+    pop esi
+    pop ebx
+    pop eax
+    stc
+    ret
+
+; ASCII CI compare ESI vs EDI -> EAX signed (<0, 0, >0)
+fm_strcmp_ci:
+    push ebx
+    push esi
+    push edi
+.l:
+    mov al, [esi]
+    mov bl, [edi]
+    cmp al, 'A'
+    jb .a1
+    cmp al, 'Z'
+    ja .a1
+    add al, 32
+.a1:
+    cmp bl, 'A'
+    jb .b1
+    cmp bl, 'Z'
+    ja .b1
+    add bl, 32
+.b1:
+    cmp al, bl
+    jne .diff
+    test al, al
+    jz .eq
+    inc esi
+    inc edi
+    jmp .l
+.diff:
+    movzx eax, al
+    movzx ebx, bl
+    sub eax, ebx
+    pop edi
+    pop esi
+    pop ebx
+    ret
+.eq:
+    xor eax, eax
+    pop edi
+    pop esi
+    pop ebx
+    ret
+
+; Format byte count EAX as human-readable "123 B", "45 KB", "12 MB" into EDI
+fmt_human_size:
+    pushad
+    cmp eax, 1024
+    jae .kb
+    call fmt_dec
+    push esi
+    mov esi, edi
+    call str_len
+    add edi, eax
+    pop esi
+    mov word [edi], ' B'
+    mov byte [edi + 2], 0
+    popad
+    ret
+.kb:
+    cmp eax, 1048576
+    jae .mb
+    shr eax, 10
+    call fmt_dec
+    push esi
+    mov esi, edi
+    call str_len
+    add edi, eax
+    pop esi
+    mov dword [edi], " KB"
+    popad
+    ret
+.mb:
+    shr eax, 20
+    call fmt_dec
+    push esi
+    mov esi, edi
+    call str_len
+    add edi, eax
+    pop esi
+    mov dword [edi], " MB"
+    popad
+    ret
+
+; Build display string for Address Bar into term_tmp_line
+fm_build_addr_display:
+    pushad
+    mov edi, term_tmp_line
+    cmp byte [files_mode], 1
+    je .smb
+    mov esi, str_fe_bc_c
+    call copy_z_adv
+    mov byte [edi], 0
+    popad
+    ret
+.smb:
+    cmp byte [smb_ui_view], 1
+    je .net_root
+    mov esi, str_fe_bc_unc
+    call copy_z_adv
+    mov esi, smb_host
+    call copy_z_adv
+    cmp byte [smb_ui_view], 2
+    je .done
+    cmp byte [smb_share], 0
+    je .done
+    mov byte [edi], '\'
+    inc edi
+    mov esi, smb_share
+    call copy_z_adv
+    cmp byte [smb_cwd], 0
+    je .done
+    mov byte [edi], '\'
+    inc edi
+    mov esi, smb_cwd
+    call copy_z_adv
+.done:
+    mov byte [edi], 0
+    popad
+    ret
+.net_root:
+    mov esi, str_fe_bc_net
+    call copy_z_adv
+    mov byte [edi], 0
+    popad
+    ret
+
+; Parse Address Bar input (C:, \\host, \\host\share) and navigate!
+fm_exec_address_bar:
+    pushad
+    mov esi, fm_addr_buf
+    ; Skip leading spaces
+.sk:
+    cmp byte [esi], ' '
+    jne .ck
+    inc esi
+    jmp .sk
+.ck:
+    cmp byte [esi], 0
+    je .done
+    ; Check "C:" / "c:" / "local" / "hackfs"
+    mov al, [esi]
+    cmp al, 'C'
+    je .is_c
+    cmp al, 'c'
+    je .is_c
+    ; Check "\\" UNC path
+    cmp word [esi], '\\'
+    je .is_unc
+    ; Treat bare IP/hostname as SMB host
+    jmp .parse_host_only
+.is_c:
+    cmp byte [esi + 1], ':'
+    jne .parse_host_only
+    mov byte [files_mode], 0
+    mov byte [files_smb_drawer], 0
+    mov dword [files_sel_idx], 0
+    mov dword [files_scroll], 0
+    call fm_hist_push
+    jmp .done
+.is_unc:
+    add esi, 2
+.parse_host_only:
+    mov edi, smb_host
+    mov ecx, 62
+.ph:
+    lodsb
+    test al, al
+    jz .ph_d
+    cmp al, '\'
+    je .ph_sh
+    cmp al, '/'
+    je .ph_sh
+    test ecx, ecx
+    jz .ph
+    mov [edi], al
+    inc edi
+    dec ecx
+    jmp .ph
+.ph_d:
+    mov byte [edi], 0
+    mov byte [smb_share], 0
+    mov byte [files_mode], 1
+    call term_live_flush
+    call smb_enum_shares
+    jnc .done
+    mov byte [smb_ui_view], 2
+    mov byte [files_smb_drawer], 0
+    call fm_hist_push
+    jmp .done
+.ph_sh:
+    mov byte [edi], 0
+    mov edi, smb_share
+    mov ecx, 46
+.ps:
+    lodsb
+    test al, al
+    jz .ps_d
+    cmp al, '\'
+    je .ps_d
+    cmp al, '/'
+    je .ps_d
+    test ecx, ecx
+    jz .ps
+    mov [edi], al
+    inc edi
+    dec ecx
+    jmp .ps
+.ps_d:
+    mov byte [edi], 0
+    mov byte [files_mode], 1
+    call term_live_flush
+    cmp byte [smb_share], 0
+    jne .ps_conn
+    call smb_enum_shares
+    jnc .done
+    mov byte [smb_ui_view], 2
+    mov byte [files_smb_drawer], 0
+    call fm_hist_push
+    jmp .done
+.ps_conn:
+    call smb_connect_share
+    jnc .done
+    mov byte [smb_ui_view], 0
+    mov byte [files_smb_drawer], 0
+    call fm_hist_push
+.done:
+    mov byte [files_focus], 0
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; Keyboard Handler
+; ----------------------------------------------------------------------------
+files_smb_get_field:
+    cmp byte [files_focus], 1
+    jne .f2
+    mov edi, smb_host
+    mov ebx, 62
+    ret
+.f2: cmp byte [files_focus], 2
+    jne .f3
+    mov edi, smb_share
+    mov ebx, 46
+    ret
+.f3: cmp byte [files_focus], 3
+    jne .f4
+    mov edi, smb_user
+    mov ebx, 46
+    ret
+.f4:
+    mov edi, smb_pass
+    mov ebx, 46
+    ret
+
+files_handle_key:
+    pushad
+    movzx edx, byte [files_focus]
+    test edx, edx
+    jz .nav_key
+
+    ; Esc unfocuses / closes drawer
+    cmp al, 27
+    jne .chk_tab
+    mov byte [files_focus], 0
+    mov byte [files_new_bar], 0
+    mov byte [files_smb_drawer], 0
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+
+.chk_tab:
+    cmp al, 9                           ; Tab cycles drawer fields 1..4
+    jne .chk_ent
+    cmp dl, 1
+    jb .done
+    cmp dl, 4
+    ja .done
+    inc byte [files_focus]
+    cmp byte [files_focus], 4
+    jbe .tb_ok
+    mov byte [files_focus], 1
+.tb_ok:
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+
+.chk_ent:
+    cmp al, 10
+    jne .edit_char
+    cmp dl, 5
+    jne .e_new
+    call fm_exec_address_bar
+    popad
+    ret
+.e_new:
+    cmp dl, 7
+    jne .e_smb
+    call files_create_new
+    mov byte [files_new_bar], 0
+    mov byte [files_focus], 0
+    popad
+    ret
+.e_smb:
+    cmp dl, 6
+    je .e_unfoc
+    mov byte [files_focus], 0
+    call term_live_flush
+    cmp byte [smb_share], 0
+    jne .es_conn
+    call smb_enum_shares
+    jnc .e_unfoc
+    mov byte [smb_ui_view], 2
+    mov byte [files_smb_drawer], 0
+    call fm_hist_push
+    jmp .e_unfoc
+.es_conn:
+    call smb_connect_share
+    jnc .e_unfoc
+    mov byte [smb_ui_view], 0
+    mov byte [files_smb_drawer], 0
+    call fm_hist_push
+.e_unfoc:
+    mov byte [files_focus], 0
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+
+.edit_char:
+    cmp dl, 5
+    jne .ec_s
+    mov edi, fm_addr_buf
+    mov ebx, fm_addr_len
+    xor edx, edx
+    mov ecx, 250
+    xor esi, esi
+    call ui_line_key
+    popad
+    ret
+.ec_s:
+    cmp dl, 6
+    jne .ec_n
+    mov edi, fm_search_buf
+    mov ebx, fm_search_len
+    xor edx, edx
+    mov ecx, 46
+    xor esi, esi
+    call ui_line_key
+    mov dword [files_sel_idx], 0
+    mov dword [files_scroll], 0
+    mov dword [smb_dir_sel], 0
+    mov dword [smb_dir_scroll], 0
+    popad
+    ret
+.ec_n:
+    cmp dl, 7
+    jne .ec_smb
+    mov edi, files_in_buf
+    mov ebx, files_in_len
+    xor edx, edx
+    mov ecx, 30
+    xor esi, esi
+    call ui_line_key
+    popad
+    ret
+.ec_smb:
+    call files_smb_get_field
+    mov ecx, ebx
+    xor ebx, ebx
+    xor edx, edx
+    xor esi, esi
+    call ui_line_key
+    popad
+    ret
+
+.nav_key:
+    cmp al, 0x83                        ; Up
+    je .k_up
+    cmp al, 0x84                        ; Down
+    je .k_dn
+    cmp al, 10                          ; Enter
+    je .k_open
+    cmp al, 8                           ; Backspace -> Up dir
+    je .k_parent
+    jmp .done
+
+.k_up:
+    call fm_get_list_ptrs               ; ESI=scroll, EDI=sel
+    cmp dword [edi], 0
+    je .done
+    dec dword [edi]
+    mov eax, [edi]
+    cmp eax, [esi]
+    jae .ku_ok
+    mov [esi], eax
+.ku_ok:
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.k_dn:
+    call fm_get_list_ptrs               ; ESI=scroll, EDI=sel, EBX=cnt
+    mov eax, [edi]
+    inc eax
+    cmp eax, ebx
+    jae .done
+    mov [edi], eax
+    push eax
+    call fm_vis_rows
+    mov ecx, eax
+    pop eax
+    cmp byte [files_view_grid], 1
+    jne .kd_chk
+    push eax
+    call fm_tile_cols
+    imul ecx, eax
+    pop eax
+.kd_chk:
+    mov edx, [esi]
+    add edx, ecx
+    cmp eax, edx
+    jb .kd_ok
+    inc dword [esi]
+.kd_ok:
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.k_open:
+    call fm_activate_current
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.k_parent:
+    call fm_go_up
+    mov byte [gui_full_dirty], 1
+.done:
+    popad
+    ret
+
+files_clear_input:
+    movzx edx, byte [files_focus]
+    cmp dl, 5
+    jne .ci6
+    mov byte [fm_addr_buf], 0
+    mov dword [fm_addr_len], 0
+    ret
+.ci6:
+    cmp dl, 6
+    jne .ci7
+    mov byte [fm_search_buf], 0
+    mov dword [fm_search_len], 0
+    ret
+.ci7:
+    cmp dl, 7
+    jne .cis
+    mov byte [files_in_buf], 0
+    mov dword [files_in_len], 0
+    ret
+.cis:
+    cmp dl, 1
+    jb .done
+    cmp dl, 4
+    ja .done
+    call files_smb_get_field
+    mov byte [edi], 0
+.done:
+    ret
+
+; Wheel scrolling (EAX=delta)
 files_handle_wheel:
     pushad
     mov ebp, eax
-    call files_get_vis_rows
-    mov ecx, eax                        ; vis_rows
-    cmp byte [files_mode], 1
-    je .fw_smb
-    mov esi, files_scroll
-    mov ebx, [fs_file_count]
-    jmp .fw_apply
-.fw_smb:
-    cmp byte [smb_ui_view], 1
-    je .fw_h
-    cmp byte [smb_ui_view], 2
-    je .fw_s
-    mov esi, smb_dir_scroll
-    mov ebx, [smb_dir_count]
-    jmp .fw_apply
-.fw_h:
-    mov esi, smb_host_scroll
-    mov ebx, [smb_host_count]
-    jmp .fw_apply
-.fw_s:
-    mov esi, smb_share_scroll
-    mov ebx, [smb_share_count]
-.fw_apply:
+    call fm_rebuild_list
+    call fm_vis_rows
+    mov ecx, eax
+    cmp byte [files_view_grid], 1
+    jne .w_go
+    call fm_tile_cols
+    imul ecx, eax
+.w_go:
+    call fm_get_list_ptrs               ; ESI=scroll, EBX=count
     mov eax, [esi]
     add eax, ebp
     cmp eax, 0
-    jge .fw_lo
+    jge .lo
     xor eax, eax
-.fw_lo:
-    sub ebx, ecx                        ; max_scroll = count - vis_rows
-    jns .fw_mx
+.lo:
+    sub ebx, ecx
+    jns .mx
     xor ebx, ebx
-.fw_mx:
+.mx:
     cmp eax, ebx
-    jle .fw_st
+    jle .st
     mov eax, ebx
-.fw_st:
+.st:
     mov [esi], eax
     mov byte [gui_full_dirty], 1
     popad
     ret
 
-; Client-relative click handler (EAX=cx, EBX=cy)
+; Go Up one level
+fm_go_up:
+    pushad
+    cmp byte [files_mode], 1
+    jne .done
+    cmp byte [smb_ui_view], 0
+    jne .chk_s
+    cmp byte [smb_cwd], 0
+    je .to_sh
+    call smb_cd_up
+    call smb_list_dir
+    mov dword [smb_dir_sel], 0
+    mov dword [smb_dir_scroll], 0
+    jmp .done
+.to_sh:
+    cmp dword [smb_share_count], 0
+    je .to_h
+    mov byte [smb_ui_view], 2
+    call fm_hist_push
+    jmp .done
+.chk_s:
+    cmp byte [smb_ui_view], 2
+    jne .done
+.to_h:
+    mov byte [smb_ui_view], 1
+    call fm_hist_push
+.done:
+    popad
+    ret
+
+; Activate currently selected item (mapped through fm_disp_idx!)
+fm_activate_current:
+    pushad
+    call fm_rebuild_list
+    cmp byte [files_mode], 1
+    je .smb
+    mov eax, [files_sel_idx]
+    cmp eax, [fm_disp_cnt]
+    jae .done
+    mov eax, [fm_disp_idx + eax*4]
+    call files_open_ordinal
+    popad
+    ret
+.smb:
+    cmp byte [smb_ui_view], 1
+    je .act_host
+    cmp byte [smb_ui_view], 2
+    je .act_share
+    mov eax, [smb_dir_sel]
+    cmp eax, [fm_disp_cnt]
+    jae .done
+    mov eax, [fm_disp_idx + eax*4]
+    mov [smb_dir_sel], eax
+    call files_smb_open_sel
+    popad
+    ret
+.act_host:
+    mov eax, [smb_host_sel]
+    cmp eax, [fm_disp_cnt]
+    jae .done
+    mov eax, [fm_disp_idx + eax*4]
+    mov [smb_host_sel], eax
+    call files_smb_select_host
+    call term_live_flush
+    call smb_enum_shares
+    jnc .done
+    mov byte [smb_ui_view], 2
+    mov byte [files_smb_drawer], 0
+    call fm_hist_push
+    jmp .done
+.act_share:
+    mov eax, [smb_share_sel]
+    cmp eax, [fm_disp_cnt]
+    jae .done
+    mov eax, [fm_disp_idx + eax*4]
+    mov [smb_share_sel], eax
+    call files_smb_select_share
+    call term_live_flush
+    call smb_connect_share
+    jnc .done
+    mov byte [smb_ui_view], 0
+    mov byte [files_smb_drawer], 0
+    call fm_hist_push
+.done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; Mouse Click Handler (EAX=cx, EBX=cy)
+; ----------------------------------------------------------------------------
 files_handle_click:
     pushad
-    ; Top-right mode toggle pills anchored to cli_w:
-    ;   [Local]   x = cli_w - 156 .. cli_w - 92, y = 4..22
-    ;   [SMB LAN] x = cli_w - 88  .. cli_w - 8,  y = 4..22
-    cmp ebx, 24
-    jge .not_mode
-    mov ecx, [cli_w]
-    sub ecx, 156
-    cmp eax, ecx
-    jl .not_mode
-    add ecx, 64
-    cmp eax, ecx
-    jge .m_smb
-    mov byte [files_mode], 0
-    mov byte [gui_full_dirty], 1
-    popad
-    ret
-.m_smb:
-    add ecx, 84
-    cmp eax, ecx
-    jg .not_mode
-    mov byte [files_mode], 1
-    mov byte [gui_full_dirty], 1
-    popad
-    ret
-.not_mode:
-    cmp byte [files_mode], 1
-    jne .loc_click
-    call files_smb_click
-    popad
-    ret
-.loc_click:
-    ; Toolbar row y in [48..72)
-    cmp ebx, 48
-    jl .done
-    cmp ebx, 72
-    jge .chk_in_box
-    ; [Open] x=10..60
-    cmp eax, 10
-    jl .done
-    cmp eax, 60
-    jge .b_new
-    mov byte [files_fmt_arm], 0
-    call files_open_selected
+    call fm_rebuild_list
+
+    ; --- Row 1: Navigation, Address Bar & Search Box (y=0..30) ---
+    cmp ebx, FM_ADDR_H
+    jge .chk_ribbon
+    cmp eax, 30
+    jge .r1_fwd
+    call fm_hist_back
+    jmp .done
+.r1_fwd:
+    cmp eax, 56
+    jge .r1_up
+    call fm_hist_fwd
+    jmp .done
+.r1_up:
+    cmp eax, 82
+    jge .r1_ref
+    call fm_go_up
     mov byte [gui_full_dirty], 1
     jmp .done
-.b_new:
-    ; [New] x=64..108
-    cmp eax, 64
-    jl .done
+.r1_ref:
     cmp eax, 108
-    jge .b_del
-    mov byte [files_fmt_arm], 0
-    call files_create_new
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.b_del:
-    ; [Del] x=112..152
-    cmp eax, 112
-    jl .done
-    cmp eax, 152
-    jge .b_save
-    mov byte [files_fmt_arm], 0
-    call files_delete_selected
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.b_save:
-    ; [SaveAll] x=156..228
-    cmp eax, 156
-    jl .done
-    cmp eax, 228
-    jge .b_ref
-    mov byte [files_fmt_arm], 0
-    cmp byte [fs_mounted], 1
-    jne .not_mnt
-    call fs_save_all_state
-    mov dword [files_status_ptr], str_fm_saved
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.b_ref:
-    ; [Refresh] x=232..300
-    cmp eax, 232
-    jl .done
-    cmp eax, 300
-    jge .b_fmt
-    mov byte [files_fmt_arm], 0
+    jge .r1_addr
+    cmp byte [files_mode], 1
+    je .ref_smb
     call fs_init
     mov dword [files_sel_idx], 0
     mov dword [files_scroll], 0
     mov dword [files_status_ptr], str_fm_ref
+    jmp .r1_ok
+.ref_smb:
+    cmp byte [smb_ui_view], 0
+    jne .r1_ok
+    call term_live_flush
+    call smb_list_dir
+.r1_ok:
     mov byte [gui_full_dirty], 1
     jmp .done
-.b_fmt:
-    ; [Format] / [CONFIRM?] x=304..396
-    cmp eax, 304
+.r1_addr:
+    mov ecx, [cli_w]
+    sub ecx, 160
+    cmp eax, ecx
+    jge .r1_srch
+    cmp eax, 114
     jl .done
-    cmp eax, 396
-    jge .b_up
+    call fm_build_addr_display
+    mov esi, term_tmp_line
+    mov edi, fm_addr_buf
+    mov ecx, 248
+    call sys_copy_bounded
+    mov esi, fm_addr_buf
+    call str_len
+    mov [fm_addr_len], eax
+    mov byte [files_focus], 5
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.r1_srch:
+    mov byte [files_focus], 6
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+    ; --- Row 2: Context Command Ribbon (y=30..58) ---
+.chk_ribbon:
+    cmp ebx, FM_ADDR_H + FM_RIBBON_H
+    jge .chk_drawer
+    mov byte [files_focus], 0
+    ; Right-aligned [List|Grid] toggle: x = cli_w - 96 .. cli_w - 8
+    mov ecx, [cli_w]
+    sub ecx, 96
+    cmp eax, ecx
+    jl .rib_left
+    add ecx, 44
+    cmp eax, ecx
+    jge .rib_grid
+    mov byte [files_view_grid], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.rib_grid:
+    mov byte [files_view_grid], 1
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.rib_left:
+    cmp byte [files_mode], 1
+    je .rib_smb
+    ; Local Ribbon: [+New] 8..60, [Open] 64..114, [Del] 118..158,
+    ;               [SaveAll] 162..230, [Format] 234..316, [InstHDD] 320..412
+    cmp eax, 8
+    jl .done
+    cmp eax, 60
+    jge .rl_open
+    xor byte [files_new_bar], 1
+    cmp byte [files_new_bar], 1
+    jne .rl_nf
+    mov byte [files_focus], 7
+.rl_nf:
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.rl_open:
+    cmp eax, 114
+    jge .rl_del
+    mov byte [files_fmt_arm], 0
+    call fm_activate_current
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.rl_del:
+    cmp eax, 158
+    jge .rl_save
+    mov byte [files_fmt_arm], 0
+    mov eax, [files_sel_idx]
+    cmp eax, [fm_disp_cnt]
+    jae .done
+    mov eax, [fm_disp_idx + eax*4]
+    mov [files_sel_idx], eax
+    call files_delete_selected
+    mov dword [files_sel_idx], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.rl_save:
+    cmp eax, 230
+    jge .rl_fmt
+    mov byte [files_fmt_arm], 0
+    cmp byte [fs_mounted], 1
+    jne .rl_nm
+    call fs_save_all_state
+    mov dword [files_status_ptr], str_fm_saved
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.rl_nm:
+    mov dword [files_status_ptr], str_fm_nomnt
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.rl_fmt:
+    cmp eax, 316
+    jge .rl_inst
     cmp byte [files_fmt_arm], 1
     je .do_fmt
     mov byte [files_fmt_arm], 1
@@ -305,111 +1359,491 @@ files_handle_click:
     mov dword [files_status_ptr], str_fm_fmterr
     mov byte [gui_full_dirty], 1
     jmp .done
-.b_up:
-    ; Scroll [Up] right-aligned at cli_w - 84 .. cli_w - 50
-    mov ecx, [cli_w]
-    sub ecx, 84
-    cmp eax, ecx
-    jl .done
-    add ecx, 36
-    cmp eax, ecx
-    jge .b_dn
-    mov eax, -1
-    call files_handle_wheel
-    jmp .done
-.b_dn:
-    ; Scroll [Dn] right-aligned at cli_w - 44 .. cli_w - 10
-    add ecx, 38
-    cmp eax, ecx
-    jg .done
-    mov eax, 1
-    call files_handle_wheel
-    jmp .done
-
-.chk_in_box:
-    ; Filename input box y in [78..100), x in [10..cli_w - 190)
-    cmp ebx, 78
-    jl .done
-    cmp ebx, 100
-    jge .chk_list
-    mov ecx, [cli_w]
-    sub ecx, 190
-    cmp eax, 10
-    jl .done
-    cmp eax, ecx
-    jge .chk_inst_btn
-    mov byte [files_in_focus], 1
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.chk_inst_btn:
-    ; [InstHDD] / [CONF HDD?] right-aligned at cli_w - 114 .. cli_w - 10
-    mov ecx, [cli_w]
-    sub ecx, 114
-    cmp eax, ecx
-    jl .done
-    add ecx, 104
-    cmp eax, ecx
+.rl_inst:
+    cmp eax, 412
     jg .done
     cmp byte [files_inst_arm], 1
-    je .do_inst_hdd
+    je .do_inst
     mov byte [files_inst_arm], 1
     mov dword [files_status_ptr], str_fm_inst_arm
     mov byte [gui_full_dirty], 1
     jmp .done
-.do_inst_hdd:
+.do_inst:
     mov byte [files_inst_arm], 0
     xor eax, eax
     call hdd_install_to_drive
     mov eax, [hi_status_ptr]
     mov [files_status_ptr], eax
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.rib_smb:
+    ; SMB Ribbon: [Scan LAN] 8..84, [Connect...] 88..178, [Shares] 182..242,
+    ;             [Open] 246..298, [->HackFS] 302..382
+    cmp eax, 8
+    jl .done
+    cmp eax, 84
+    jge .rs_conn
+    call term_live_flush
+    xor eax, eax
+    call smb_scan_lan
+    mov byte [smb_ui_view], 1
+    call fm_hist_push
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.rs_conn:
+    cmp eax, 178
+    jge .rs_sh
+    xor byte [files_smb_drawer], 1
+    cmp byte [files_smb_drawer], 1
+    jne .rs_cd
+    mov byte [files_focus], 1
+.rs_cd:
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.rs_sh:
+    cmp eax, 242
+    jge .rs_open
+    call term_live_flush
+    call smb_enum_shares
+    jnc .rs_shd
+    mov byte [smb_ui_view], 2
+    mov byte [files_smb_drawer], 0
+    call fm_hist_push
+.rs_shd:
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.rs_open:
+    cmp eax, 298
+    jge .rs_get
+    call fm_activate_current
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.rs_get:
+    cmp eax, 382
+    jg .done
+    cmp byte [smb_ui_view], 0
+    jne .done
+    mov eax, [smb_dir_sel]
+    cmp eax, [fm_disp_cnt]
+    jae .done
+    mov eax, [fm_disp_idx + eax*4]
+    mov [smb_dir_sel], eax
+    call files_smb_save_local
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+    ; --- Optional Collapsible Drawer / Inline New File Bar ---
+.chk_drawer:
+    mov edx, eax                        ; save client-relative mouse X
+    call fm_content_top
+    cmp ebx, eax
+    mov eax, edx                        ; restore mouse X without affecting flags
+    jge .chk_body
+    cmp byte [files_mode], 1
+    je .drw_smb_click
+    ; Inline New File bar (y=58..86): input x=62..cli_w-132, [Create] cli_w-126..cli_w-56, [X] cli_w-50..cli_w-12
+    mov ecx, [cli_w]
+    sub ecx, 132
+    cmp eax, ecx
+    jge .nb_cr
+    cmp eax, 62
+    jl .done
+    mov byte [files_focus], 7
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.nb_cr:
+    add ecx, 76
+    cmp eax, ecx
+    jge .nb_cls
+    call files_create_new
+    mov byte [files_new_bar], 0
+    mov byte [files_focus], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.nb_cls:
+    mov byte [files_new_bar], 0
+    mov byte [files_focus], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.drw_smb_click:
+    ; SMB drawer (y=58..114):
+    ;   Row1 y=62..82: Host (52..half-4), Share (half+48..cli_w-102), [Connect] (cli_w-96..cli_w-12)
+    ;   Row2 y=86..106: User (52..half-4), Pass (half+48..cli_w-102), [Save] (cli_w-96..cli_w-38), [X] (cli_w-34..cli_w-12)
+    mov ecx, [cli_w]
+    sub ecx, 102
+    mov ebp, ecx
+    shr ebp, 1
+    cmp ebx, 85
+    jge .drw_r2
+    cmp eax, ecx
+    jge .drw_conn_btn
+    cmp eax, 52
+    jl .done
+    cmp eax, ebp
+    jge .drw_sh
+    mov byte [files_focus], 1
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.drw_sh:
+    mov byte [files_focus], 2
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.drw_conn_btn:
+    mov byte [files_focus], 0
+    call term_live_flush
+    cmp byte [smb_share], 0
+    jne .dc_go
+    call smb_enum_shares
+    jnc .dc_d
+    mov byte [smb_ui_view], 2
+    mov byte [files_smb_drawer], 0
+    call fm_hist_push
+    jmp .dc_d
+.dc_go:
+    call smb_connect_share
+    jnc .dc_d
+    mov byte [smb_ui_view], 0
+    mov byte [files_smb_drawer], 0
+    call fm_hist_push
+.dc_d:
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.drw_r2:
+    mov ecx, [cli_w]
+    sub ecx, 102
+    cmp eax, ecx
+    jge .drw_sav_btn
+    cmp eax, 52
+    jl .done
+    cmp eax, ebp
+    jge .drw_pw
+    mov byte [files_focus], 3
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.drw_pw:
+    mov byte [files_focus], 4
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.drw_sav_btn:
+    mov ecx, [cli_w]
+    sub ecx, 36
+    cmp eax, ecx
+    jge .drw_x
+    call fs_save_smb
+    mov dword [smb_status_ptr], str_smb_st_sav
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.drw_x:
+    mov byte [files_smb_drawer], 0
+    mov byte [files_focus], 0
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+    ; --- Main Split Body (below content_top, above status bar) ---
+.chk_body:
+    mov ecx, [cli_h]
+    sub ecx, FM_STATUS_H
+    cmp ebx, ecx
+    jge .done
+    mov byte [files_focus], 0
+
+    push eax
+    call fm_content_top
+    sub ebx, eax                        ; ebx = rel_y inside body
+    pop eax                             ; restore client-relative mouse X
+
+    ; Left Navigation Sidebar?
+    cmp eax, FM_SIDEBAR_W
+    jge .chk_scrollbar
+    call fm_sidebar_click
+    jmp .done
+
+.chk_scrollbar:
+    mov ecx, [cli_w]
+    sub ecx, FM_SB_W
+    cmp eax, ecx
+    jl .chk_main_pane
+    ; Click scrollbar track: top half scrolls up, bottom half scrolls down
+    mov edx, [cli_h]
+    sub edx, FM_STATUS_H
+    call fm_content_top
+    sub edx, eax
+    shr edx, 1
+    cmp ebx, edx
+    jl .sb_up
+    mov eax, 3
+    call files_handle_wheel
+    jmp .done
+.sb_up:
+    mov eax, -3
+    call files_handle_wheel
+    jmp .done
+
+.chk_main_pane:
+    sub eax, FM_SIDEBAR_W + 1           ; eax = pane_x
+    cmp byte [files_view_grid], 1
+    je .click_grid
+
+    ; Details view: column headers at rel_y in [0..FM_HDR_H)
+    cmp ebx, FM_HDR_H
+    jge .click_rows
+    call fm_pane_w
+    mov ecx, eax                        ; pane_w
+    mov eax, [mouse_x]
+    sub eax, [cli_x]
+    sub eax, FM_SIDEBAR_W + 1
+    sub ecx, 180
+    cmp eax, ecx
+    jge .hdr_sz
+    sub ecx, 72
+    cmp eax, ecx
+    jge .hdr_tp
+    mov dl, 0                           ; Name
+    jmp .toggle_sort
+.hdr_tp:
+    mov dl, 1                           ; Type
+    jmp .toggle_sort
+.hdr_sz:
+    mov dl, 2                           ; Size
+.toggle_sort:
+    cmp [files_sort_col], dl
+    jne .ts_new
+    xor byte [files_sort_desc], 1
+    jmp .ts_d
+.ts_new:
+    mov [files_sort_col], dl
+    mov byte [files_sort_desc], 0
+.ts_d:
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.click_rows:
+    sub ebx, FM_HDR_H
+    mov eax, ebx
+    xor edx, edx
+    mov ecx, FM_ROW_H
+    div ecx
+    call fm_get_list_ptrs               ; ESI=scroll, EDI=sel, EBX=cnt
+    add eax, [esi]
+    cmp eax, ebx
+    jae .done
+    mov [edi], eax
+    push ebx
+    push ecx
+    push esi
+    mov ebx, [mouse_x]
+    mov ecx, [mouse_y]
+    mov esi, files_dbl_state
+    call ui_is_dblclick
+    pop esi
+    pop ecx
+    pop ebx
+    jnc .row_sel
+    call fm_activate_current
+.row_sel:
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
+.click_grid:
+    ; Grid tile hit test
+    sub ebx, 4
+    jl .done
+    push eax
+    call fm_tile_cols
+    mov ebp, eax                        ; cols
+    pop eax
+    sub eax, 4
+    jl .done
+    xor edx, edx
+    mov ecx, FM_TILE_W + FM_TILE_GAP
+    div ecx                             ; col
+    cmp eax, ebp
+    jae .done
+    push eax                            ; save col
+    mov eax, ebx
+    xor edx, edx
+    mov ecx, FM_TILE_H + FM_TILE_GAP
+    div ecx                             ; row
+    imul eax, ebp
+    pop ecx
+    add eax, ecx                        ; tile idx on screen
+    call fm_get_list_ptrs
+    add eax, [esi]
+    cmp eax, ebx
+    jae .done
+    mov [edi], eax
+    push ebx
+    push ecx
+    push esi
+    mov ebx, [mouse_x]
+    mov ecx, [mouse_y]
+    mov esi, files_dbl_state
+    call ui_is_dblclick
+    pop esi
+    pop ecx
+    pop ebx
+    jnc .row_sel
+    call fm_activate_current
+    jmp .row_sel
+
+.done:
+    popad
+    ret
+
+; Left Navigation Sidebar Click (EBX = rel_y below content_top)
+fm_sidebar_click:
+    pushad
+    ; THIS PC items:
+    ;   Header: 4..20
+    ;   HackFS (C:): 22..42
+    ;   All Files: 44..62
+    ;   Docs & Code: 64..82
+    ;   Media (A/V): 84..102
+    ;   Web & Images: 104..122
+    cmp ebx, 22
+    jl .done
+    cmp ebx, 42
+    jge .c_f0
+    mov byte [files_mode], 0
+    mov byte [files_cat_filter], 0
+    mov dword [files_sel_idx], 0
+    mov dword [files_scroll], 0
+    call fm_hist_push
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.c_f0:
+    cmp ebx, 62
+    jge .c_f1
+    mov byte [files_mode], 0
+    mov byte [files_cat_filter], 0
+    jmp .cat_done
+.c_f1:
+    cmp ebx, 82
+    jge .c_f2
+    mov byte [files_mode], 0
+    mov byte [files_cat_filter], 1
+    jmp .cat_done
+.c_f2:
+    cmp ebx, 102
+    jge .c_f3
+    mov byte [files_mode], 0
+    mov byte [files_cat_filter], 2
+    jmp .cat_done
+.c_f3:
+    cmp ebx, 122
+    jge .c_net
+    mov byte [files_mode], 0
+    mov byte [files_cat_filter], 3
+.cat_done:
     mov dword [files_sel_idx], 0
     mov dword [files_scroll], 0
     mov byte [gui_full_dirty], 1
     jmp .done
 
-.chk_list:
-    mov byte [files_in_focus], 0
-    ; Dynamic file list rows y in [108 .. cli_h - 26), 19px per row
-    cmp ebx, 108
+.c_net:
+    ; NETWORK (SMB) items start at rel_y = 148:
+    ;   148..168: Discover LAN
+    ;   170..190: Saved server (if smb_host != 0)
+    ;   192..232: Discovered hosts (up to 2 x 20px)
+    ;   234..314: Disk shares tree (up to 4 x 20px)
+    ;   316..340: + Add / Creds...
+    cmp ebx, 148
     jl .done
-    mov ecx, [cli_h]
-    sub ecx, 26
-    cmp ebx, ecx
-    jge .done
-    sub ebx, 108
+    cmp ebx, 168
+    jge .c_saved
+    mov byte [files_mode], 1
+    mov byte [smb_ui_view], 1
+    call term_live_flush
+    xor eax, eax
+    call smb_scan_lan
+    call fm_hist_push
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.c_saved:
+    cmp ebx, 190
+    jge .c_hosts
+    cmp byte [smb_host], 0
+    je .open_drw
+    mov byte [files_mode], 1
+    call term_live_flush
+    cmp byte [smb_share], 0
+    jne .cs_conn
+    call smb_enum_shares
+    jnc .done
+    mov byte [smb_ui_view], 2
+    call fm_hist_push
+    jmp .done
+.cs_conn:
+    call smb_connect_share
+    jnc .done
+    mov byte [smb_ui_view], 0
+    call fm_hist_push
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.c_hosts:
+    cmp ebx, 232
+    jge .c_shares
+    sub ebx, 192
     mov eax, ebx
     xor edx, edx
-    mov ecx, 19
+    mov ecx, 20
     div ecx
-    add eax, [files_scroll]
-    cmp eax, [fs_file_count]
+    cmp eax, [smb_host_count]
     jae .done
-    cmp eax, [files_sel_idx]
-    je .loc_dbl_open
-    mov [files_sel_idx], eax
-    mov byte [files_fmt_arm], 0
+    mov [smb_host_sel], eax
+    call files_smb_select_host
+    mov byte [files_mode], 1
+    call term_live_flush
+    call smb_enum_shares
+    jnc .done
+    mov byte [smb_ui_view], 2
+    call fm_hist_push
     mov byte [gui_full_dirty], 1
     jmp .done
-.loc_dbl_open:
-    call files_open_selected
+.c_shares:
+    cmp ebx, 314
+    jge .open_drw
+    sub ebx, 234
+    mov eax, ebx
+    xor edx, edx
+    mov ecx, 20
+    div ecx
+    cmp eax, [smb_share_count]
+    jae .done
+    mov [smb_share_sel], eax
+    call files_smb_select_share
+    mov byte [files_mode], 1
+    call term_live_flush
+    call smb_connect_share
+    jnc .done
+    mov byte [smb_ui_view], 0
+    call fm_hist_push
     mov byte [gui_full_dirty], 1
     jmp .done
-
-.not_mnt:
-    mov dword [files_status_ptr], str_fm_nomnt
+.open_drw:
+    mov byte [files_mode], 1
+    xor byte [files_smb_drawer], 1
+    cmp byte [files_smb_drawer], 1
+    jne .od_ok
+    mov byte [files_focus], 1
+.od_ok:
     mov byte [gui_full_dirty], 1
 .done:
     popad
     ret
 
-; Helper: return EDI = FS_DIR_BUF entry ptr for Nth active file (EAX=index), CF=1
+; ----------------------------------------------------------------------------
+; File Operations (HackFS & SMB2)
+; ----------------------------------------------------------------------------
 files_get_nth_entry:
     push ecx
     push edx
     cmp byte [fs_mounted], 1
     jne .nf
-    mov edx, eax                        ; target ordinal
-    xor ecx, ecx                        ; slot
+    mov edx, eax
+    xor ecx, ecx
     mov edi, FS_DIR_BUF
 .l:
     cmp ecx, FS_MAX_FILES
@@ -448,7 +1882,6 @@ files_create_new:
     jnc .err
     mov byte [files_in_buf], 0
     mov dword [files_in_len], 0
-    mov byte [files_in_focus], 0
     mov dword [files_status_ptr], str_fm_created
     mov byte [gui_full_dirty], 1
     popad
@@ -458,7 +1891,7 @@ files_create_new:
     popad
     ret
 .noname:
-    mov byte [files_in_focus], 1
+    mov byte [files_focus], 7
     mov dword [files_status_ptr], str_fm_type
     popad
     ret
@@ -475,17 +1908,6 @@ files_delete_selected:
     mov esi, edi
     call fs_delete_file
     jnc .err
-    mov eax, [fs_file_count]
-    test eax, eax
-    jz .z
-    cmp [files_sel_idx], eax
-    jb .ok
-    dec eax
-    mov [files_sel_idx], eax
-    jmp .ok
-.z:
-    mov dword [files_sel_idx], 0
-.ok:
     mov dword [files_status_ptr], str_fm_del
     popad
     ret
@@ -494,30 +1916,26 @@ files_delete_selected:
     popad
     ret
 
-; ----------------------------------------------------------------------------
 ; files_classify_ext: ESI = filename -> AL = type code
 ;   0=Text, 1=Audio, 2=HTML, 3=BMP, 4=WebImg(GIF/PNG/JPG/JPEG), 5=Video, 6=Bin
-; ----------------------------------------------------------------------------
 files_classify_ext:
     push ebx
     push ecx
     push esi
     push edi
-    ; Find last '.' in filename
     mov edi, esi
-    xor ebx, ebx                        ; last dot ptr
+    xor ebx, ebx
 .fd:
     lodsb
     test al, al
     jz .got
     cmp al, '.'
     jne .fd
-    mov ebx, esi                        ; points right AFTER '.'
+    mov ebx, esi
     jmp .fd
 .got:
     test ebx, ebx
     jz .ret_txt
-    ; Lowercase up to 5 chars of extension into [files_ext_tmp]
     mov esi, ebx
     mov edi, files_ext_tmp
     mov ecx, 5
@@ -538,7 +1956,6 @@ files_classify_ext:
 .lcd:
     mov byte [edi], 0
     mov esi, files_ext_tmp
-    ; Scan extension lookup table: (type_byte, NUL-term ext_z)
     mov edi, files_ext_tbl
 .tl:
     mov bl, [edi]
@@ -583,9 +2000,9 @@ files_ext_tbl:
     db 5, "flv", 0, 5, "ts", 0, 5, "wmv", 0
     db 6, "zip", 0, 6, "iso", 0, 6, "bin", 0, 6, "exe", 0, 6, "pdf", 0
     db 6, "tar", 0, 6, "gz", 0, 6, "7z", 0, 6, "rar", 0, 6, "img", 0
+    db 10, "hpk", 0
     db 0xFF
 
-; files_open_web_html: ESI = label URL, EAX = html byte len in HTML_BODY_BUF
 files_open_web_html:
     pushad
     mov byte [HTML_BODY_BUF + eax], 0
@@ -603,12 +2020,12 @@ files_open_web_html:
     mov byte [web_edit_mode], 0
     mov dword [web_scroll_y], 0
     call web_extract_title
+    call web_js_on_page_loaded
     mov edi, WIN_WEB
     call win_restore_and_focus
     popad
     ret
 
-; files_open_web_image: ESI = filename, EAX = raw img bytes in IMG_BODY_BUF -> CF=1 on OK
 files_open_web_image:
     pushad
     push esi
@@ -616,12 +2033,12 @@ files_open_web_image:
     call img_cache_clear
     mov esi, str_fm_localimg_u
     call img_cache_alloc
-    pop ecx                             ; raw len
+    pop ecx
     jnc .fail_pop
     mov esi, IMG_BODY_BUF
     call img_decode_into_slot
     jnc .fail_pop
-    pop esi                             ; filename
+    pop esi
     mov edi, HTML_BODY_BUF
     push esi
     mov esi, str_fm_img_h1
@@ -639,7 +2056,7 @@ files_open_web_image:
     mov byte [edi], 0
     sub edi, HTML_BODY_BUF
     mov eax, edi
-    pop esi                             ; filename
+    pop esi
     mov byte [web_img_enabled], 1
     call files_open_web_html
     popad
@@ -651,17 +2068,11 @@ files_open_web_image:
     clc
     ret
 
-str_fm_localimg_u: db "about:localimg", 0
-str_fm_img_h1:     db "<html><head><title>", 0
-str_fm_img_h2:     db "</title></head><body><h3>", 0
-str_fm_img_h3:     db "</h3><p><img src=", 34, "about:localimg", 34, "></p></body></html>", 0
-
-files_open_selected:
+files_open_ordinal:
     pushad
-    mov eax, [files_sel_idx]
     call files_get_nth_entry
     jnc .err
-    mov esi, edi                        ; filename ptr
+    mov esi, edi
     call files_classify_ext
     cmp al, 1
     je .open_audio
@@ -675,14 +2086,26 @@ files_open_selected:
     je .open_vid
     cmp al, 6
     je .open_bin
+    cmp al, 10
+    je .open_hpk
     jmp .open_note
-
+.open_hpk:
+    call pkg_install_and_launch_fs
+    jnc .open_hpk_err
+    mov dword [files_status_ptr], str_fm_opened_pkg
+    popad
+    ret
+.open_hpk_err:
+    mov eax, [pkg_err_ptr]
+    mov [files_status_ptr], eax
+    popad
+    ret
 .open_audio:
     push esi
     mov edi, MEDIA_FILE_BUF
     mov ecx, MEDIA_FILE_MAX
     call fs_read_large
-    pop edx                             ; EDX = filename ptr
+    pop edx
     jnc .err
     mov esi, MEDIA_FILE_BUF
     mov ecx, eax
@@ -698,7 +2121,6 @@ files_open_selected:
     mov [files_status_ptr], eax
     popad
     ret
-
 .open_html:
     push esi
     mov edi, HTML_BODY_BUF
@@ -710,7 +2132,6 @@ files_open_selected:
     mov dword [files_status_ptr], str_fm_opened_w
     popad
     ret
-
 .open_bmp:
     call paint_load_named
     mov edi, WIN_PAINT
@@ -718,7 +2139,6 @@ files_open_selected:
     mov dword [files_status_ptr], str_fm_opened_p
     popad
     ret
-
 .open_webimg:
     push esi
     mov edi, IMG_BODY_BUF
@@ -731,7 +2151,6 @@ files_open_selected:
     mov dword [files_status_ptr], str_fm_opened_i
     popad
     ret
-
 .open_vid:
     push esi
     mov edi, MEDIA_FILE_BUF
@@ -753,12 +2172,10 @@ files_open_selected:
     mov [files_status_ptr], eax
     popad
     ret
-
 .open_bin:
     mov dword [files_status_ptr], str_smb_st_bin
     popad
     ret
-
 .open_note:
     call note_open_file
     jnc .err
@@ -772,860 +2189,6 @@ files_open_selected:
     popad
     ret
 
-; Returns CF=1 if filename at ESI ends in ".htm" or ".html" (case-insensitive)
-files_is_html:
-    push eax
-    push esi
-    push edi
-    call str_len
-    cmp eax, 4
-    jb .no
-    add esi, eax
-    sub esi, 4
-    mov edi, str_ext_htm
-    call str_icmp_exact
-    jc .yes
-    cmp eax, 5
-    jb .no
-    dec esi
-    mov edi, str_ext_html
-    call str_icmp_exact
-    jc .yes
-.no:
-    pop edi
-    pop esi
-    pop eax
-    clc
-    ret
-.yes:
-    pop edi
-    pop esi
-    pop eax
-    stc
-    ret
-
-; Returns CF=1 if filename at ESI ends in ".bmp" (case-insensitive)
-files_is_bmp:
-    push eax
-    push esi
-    push edi
-    call str_len
-    cmp eax, 4
-    jb .no
-    add esi, eax
-    sub esi, 4
-    mov edi, str_ext_bmp
-    call str_icmp_exact
-    jc .yes
-.no:
-    pop edi
-    pop esi
-    pop eax
-    clc
-    ret
-.yes:
-    pop edi
-    pop esi
-    pop eax
-    stc
-    ret
-
-; ----------------------------------------------------------------------------
-; draw_client_files: EAX=cx, EBX=cy, ECX=cw, EDX=ch
-; ----------------------------------------------------------------------------
-draw_client_files:
-    mov [cli_x], eax
-    mov [cli_y], ebx
-    mov [cli_w], ecx
-    mov [cli_h], edx
-
-    mov esi, [thm_panel_bg]
-    call gfx_fill_rect
-
-    ; Mode switcher pills (top-right, anchored to cli_w): [Local] [SMB LAN]
-    mov eax, [cli_w]
-    sub eax, 156
-    mov ebx, 4
-    mov ecx, 64
-    mov edx, 20
-    mov esi, str_fm_m_loc
-    xor edi, edi
-    cmp byte [files_mode], 0
-    jne .ml_n
-    mov edi, 1
-.ml_n:
-    call ui_draw_btn
-    mov eax, [cli_w]
-    sub eax, 88
-    mov ebx, 4
-    mov ecx, 80
-    mov edx, 20
-    mov esi, str_fm_m_smb
-    xor edi, edi
-    cmp byte [files_mode], 1
-    jne .ms_n
-    mov edi, 1
-.ms_n:
-    call ui_draw_btn
-
-    cmp byte [files_mode], 1
-    je draw_files_smb
-
-    ; Drive info banner (y=6..42)
-    mov eax, [cli_x]
-    add eax, 10
-    mov ebx, [cli_y]
-    add ebx, 6
-    mov esi, str_fm_ata
-    mov edi, [thm_accent]
-    call gfx_draw_string
-    add eax, 40
-    mov esi, ata_model_str
-    mov edi, [thm_panel_fg]
-    call gfx_draw_string
-
-    mov eax, [cli_x]
-    add eax, 10
-    mov ebx, [cli_y]
-    add ebx, 24
-    mov esi, str_fm_fs_m
-    mov edi, 0x0050E890
-    cmp byte [fs_mounted], 1
-    je .fs_hdr_d
-    mov esi, str_fm_fs_u
-    mov edi, 0x00FFB800
-    cmp byte [ata_present], 1
-    je .fs_hdr_d
-    mov esi, str_fm_fs_n
-    mov edi, 0x00FF5050
-.fs_hdr_d:
-    call gfx_draw_string
-
-    cmp byte [ata_present], 1
-    jne .toolbar
-    ; Show "<MB> MB | <N> files"
-    mov eax, [cli_x]
-    add eax, 290
-    push eax
-    mov eax, [ata_size_mb]
-    mov edi, num_buf
-    call fmt_dec
-    pop eax
-    mov esi, num_buf
-    mov edi, [thm_accent]
-    call gfx_draw_string
-    push eax
-    call str_len
-    pop edx
-    lea eax, [edx + eax*8]
-    mov esi, str_fm_mb_sep
-    mov edi, [thm_panel_fg]
-    call gfx_draw_string
-    add eax, 48
-    push eax
-    mov eax, [fs_file_count]
-    mov edi, num_buf
-    call fmt_dec
-    pop eax
-    mov esi, num_buf
-    mov edi, 0x0050E890
-    call gfx_draw_string
-    push eax
-    call str_len
-    pop edx
-    lea eax, [edx + eax*8]
-    mov esi, str_fm_files_s
-    mov edi, [thm_panel_fg]
-    call gfx_draw_string
-
-.toolbar:
-    mov eax, 10
-    mov ebx, 48
-    mov ecx, 50
-    mov esi, str_fm_b_open
-    call diag_draw_btn
-
-    mov eax, 64
-    mov ebx, 48
-    mov ecx, 44
-    mov esi, str_fm_b_new
-    call diag_draw_btn
-
-    mov eax, 112
-    mov ebx, 48
-    mov ecx, 40
-    mov esi, str_fm_b_del
-    call diag_draw_btn
-
-    mov eax, 156
-    mov ebx, 48
-    mov ecx, 72
-    mov esi, str_fm_b_save
-    call diag_draw_btn
-
-    mov eax, 232
-    mov ebx, 48
-    mov ecx, 68
-    mov esi, str_fm_b_ref
-    call diag_draw_btn
-
-    mov eax, 304
-    mov ebx, 48
-    mov ecx, 92
-    mov esi, str_fm_b_fmt
-    cmp byte [files_fmt_arm], 1
-    jne .fm_fb
-    mov esi, str_fm_b_conf
-.fm_fb:
-    call diag_draw_btn
-
-    mov eax, [cli_w]
-    sub eax, 84
-    mov ebx, 48
-    mov ecx, 34
-    mov esi, str_wb_up
-    call diag_draw_btn
-
-    mov eax, [cli_w]
-    sub eax, 44
-    mov ebx, 48
-    mov ecx, 34
-    mov esi, str_wb_dn
-    call diag_draw_btn
-
-    ; Filename input box (y=78..100, x=10..cli_w - 190)
-    mov eax, [cli_x]
-    add eax, 10
-    mov ebx, [cli_y]
-    add ebx, 78
-    mov ecx, [cli_w]
-    sub ecx, 200
-    mov edx, 22
-    mov esi, COL_WHITE
-    call gfx_fill_rect
-    mov esi, COL_DKGRAY
-    cmp byte [files_in_focus], 1
-    jne .fi_out
-    mov esi, [thm_accent]
-.fi_out:
-    call gfx_rect_outline
-    add eax, 4
-    add ebx, 3
-    mov esi, files_in_buf
-    mov edi, COL_BLACK
-    call gfx_draw_string
-    cmp byte [files_in_focus], 1
-    jne .fi_lbl
-    cmp dword [cur_win_active], 1
-    jne .fi_lbl
-    cmp byte [cursor_blink], 1
-    jne .fi_lbl
-    mov edx, [files_in_len]
-    lea eax, [eax + edx*8]
-    mov ecx, 2
-    mov edx, 16
-    mov esi, COL_BLACK
-    call gfx_fill_rect
-.fi_lbl:
-    mov eax, [cli_x]
-    add eax, [cli_w]
-    sub eax, 182
-    mov ebx, [cli_y]
-    add ebx, 81
-    mov esi, str_fm_new_hint
-    mov edi, 0x007090A0
-    call gfx_draw_string
-
-    mov eax, [cli_w]
-    sub eax, 114
-    mov ebx, 76
-    mov ecx, 104
-    mov esi, str_fm_b_inst
-    cmp byte [files_inst_arm], 1
-    jne .in_btn_d
-    mov esi, str_fm_b_icnf
-.in_btn_d:
-    call diag_draw_btn
-
-    ; Responsive File list panel (x=10, y=108, w=cli_w-20, h=cli_h-134)
-    mov eax, 10
-    mov ebx, 108
-    mov ecx, [cli_w]
-    sub ecx, 20
-    mov edx, [cli_h]
-    sub edx, 134
-    call ui_draw_panel
-
-    cmp byte [fs_mounted], 1
-    jne .list_empty_msg
-
-    call files_get_vis_rows
-    mov [fm_vis_rows], eax
-    xor ebp, ebp
-.f_row:
-    cmp ebp, [fm_vis_rows]
-    jae .status_bar
-    mov eax, [files_scroll]
-    add eax, ebp
-    cmp eax, [fs_file_count]
-    jae .status_bar
-    push eax
-    call files_get_nth_entry
-    pop eax
-    jnc .status_bar
-
-    ; Row Y position
-    mov ebx, ebp
-    imul ebx, 19
-    add ebx, [cli_y]
-    add ebx, 110
-
-    ; Highlight selected row
-    cmp eax, [files_sel_idx]
-    jne .no_hl
-    push eax
-    push ebx
-    mov eax, [cli_x]
-    add eax, 12
-    mov ecx, [cli_w]
-    sub ecx, 24
-    mov edx, 18
-    mov esi, 0x00003B5C
-    call gfx_fill_rect
-    pop ebx
-    pop eax
-.no_hl:
-    ; Filename (truncated dynamically to (cli_w - 252) / 8)
-    push edi
-    mov eax, [cli_x]
-    add eax, 16
-    mov ecx, [cli_w]
-    sub ecx, 252
-    cmp ecx, 96
-    jge .fn_w_ok
-    mov ecx, 96
-.fn_w_ok:
-    shr ecx, 3
-    mov esi, edi
-    mov edi, 0x00E0F0FF
-    call gfx_draw_string_trunc
-    pop edi
-
-    ; Size (bytes) right-aligned at cli_w - 224
-    push edi
-    mov eax, [edi + FSE_SIZE]
-    mov edi, num_buf
-    call fmt_dec
-    mov eax, [cli_x]
-    add eax, [cli_w]
-    sub eax, 224
-    mov esi, num_buf
-    mov edi, [thm_accent]
-    call gfx_draw_string
-    pop edi
-
-    ; Type tag right-aligned at cli_w - 136
-    push edi
-    mov esi, str_ft_sys
-    mov ecx, 0x00FFB800
-    cmp byte [edi + FSE_FLAGS], 3
-    je .ft_d
-    mov esi, edi
-    call files_classify_ext
-    cmp al, 2
-    jne .ft_bmp
-    mov esi, str_ft_htm
-    mov ecx, 0x0000F0FF
-    jmp .ft_d
-.ft_bmp:
-    cmp al, 3
-    je .ft_is_bmp
-    cmp al, 4
-    jne .ft_aud
-.ft_is_bmp:
-    mov esi, str_ft_bmp
-    mov ecx, 0x00FF2090
-    jmp .ft_d
-.ft_aud:
-    cmp al, 1
-    jne .ft_txt
-    mov esi, str_ft_aud
-    mov ecx, 0x0040F0FF
-    jmp .ft_d
-.ft_txt:
-    mov esi, str_ft_txt
-    mov ecx, 0x0050E890
-.ft_d:
-    mov eax, [cli_x]
-    add eax, [cli_w]
-    sub eax, 136
-    mov edi, ecx
-    call gfx_draw_string
-    pop edi
-
-    ; Date (YYYY-MM-DD) right-aligned at cli_w - 88
-    push edi
-    mov eax, [edi + FSE_DATE]
-    shr eax, 16
-    mov edi, num_buf
-    call fmt_dec
-    mov eax, [cli_x]
-    add eax, [cli_w]
-    sub eax, 88
-    mov esi, num_buf
-    mov edi, 0x0090A8B8
-    call gfx_draw_string
-    pop edi
-
-    inc ebp
-    jmp .f_row
-
-.list_empty_msg:
-    mov eax, [cli_x]
-    add eax, 20
-    mov ebx, [cli_y]
-    add ebx, 130
-    mov esi, str_fm_unfmt_msg
-    mov edi, 0x00FFB800
-    call gfx_draw_string
-
-.status_bar:
-    mov esi, [files_status_ptr]
-    xor edi, edi
-    call ui_draw_status_bar
-
-    popad
-    ret
-
-; ----------------------------------------------------------------------------
-; SMB LAN Share Mode UI & Handlers (inside File Manager)
-; ----------------------------------------------------------------------------
-files_smb_get_field:
-    ; Returns EDI=buf, EBX=max_len for [files_smb_focus] (1..4)
-    cmp byte [files_smb_focus], 1
-    jne .f2
-    mov edi, smb_host
-    mov ebx, 62
-    ret
-.f2: cmp byte [files_smb_focus], 2
-    jne .f3
-    mov edi, smb_share
-    mov ebx, 46
-    ret
-.f3: cmp byte [files_smb_focus], 3
-    jne .f4
-    mov edi, smb_user
-    mov ebx, 46
-    ret
-.f4:
-    mov edi, smb_pass
-    mov ebx, 46
-    ret
-
-files_smb_key:
-    pushad
-    cmp byte [files_smb_focus], 0
-    je .nav_only
-    cmp al, 27
-    jne .k_tab
-    mov byte [files_smb_focus], 0
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.k_tab:
-    cmp al, 9                           ; Tab cycles Host->Share->User->Pass
-    jne .k_ent
-    inc byte [files_smb_focus]
-    cmp byte [files_smb_focus], 4
-    jbe .tab_ok
-    mov byte [files_smb_focus], 1
-.tab_ok:
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.k_ent:
-    cmp al, 10                          ; Enter: smart connect or enum shares
-    jne .k_c
-    mov byte [files_smb_focus], 0
-    call term_live_flush
-    cmp byte [smb_share], 0
-    jne .k_ent_conn
-    cmp byte [smb_host], 0
-    je .k_ent_conn
-    call smb_enum_shares
-    jnc .k_ent_done
-    mov byte [smb_ui_view], 2
-    jmp .k_ent_done
-.k_ent_conn:
-    call smb_connect_share
-    jnc .k_ent_done
-    mov byte [smb_ui_view], 0
-.k_ent_done:
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.k_c:
-    cmp al, 0x03                        ; Ctrl+C
-    jne .k_x
-    call files_smb_get_field
-    mov esi, edi
-    call sys_clip_copy_z
-    jmp .done
-.k_x:
-    cmp al, 0x18                        ; Ctrl+X
-    jne .k_v
-    call files_smb_get_field
-    mov esi, edi
-    call sys_clip_copy_z
-    mov byte [edi], 0
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.k_v:
-    cmp al, 0x16                        ; Ctrl+V
-    jne .k_bs
-    call files_smb_get_field
-    mov esi, edi
-    call str_len
-    mov [smb_fl_tmp], eax
-    mov ecx, ebx
-    mov ebx, smb_fl_tmp
-    call sys_clip_paste_line
-    jmp .done
-.k_bs:
-    cmp al, 8
-    jne .k_ch
-    call files_smb_get_field
-    mov esi, edi
-    call str_len
-    test eax, eax
-    jz .done
-    mov byte [edi + eax - 1], 0
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.k_ch:
-    cmp al, 32
-    jb .done
-    cmp al, 126
-    ja .done
-    push eax
-    call files_smb_get_field
-    mov esi, edi
-    call str_len
-    mov ecx, eax
-    pop eax
-    cmp ecx, ebx
-    jae .done
-    mov [edi + ecx], al
-    mov byte [edi + ecx + 1], 0
-    mov byte [gui_full_dirty], 1
-    jmp .done
-
-.nav_only:
-    cmp al, 0x83
-    jne .n_dn
-    cmp byte [smb_ui_view], 1
-    je .nu_host
-    cmp byte [smb_ui_view], 2
-    je .nu_sh
-    cmp dword [smb_dir_sel], 0
-    je .done
-    dec dword [smb_dir_sel]
-    mov eax, [smb_dir_sel]
-    cmp eax, [smb_dir_scroll]
-    jae .n_ok
-    mov [smb_dir_scroll], eax
-.n_ok:
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.nu_host:
-    cmp dword [smb_host_sel], 0
-    je .done
-    dec dword [smb_host_sel]
-    mov eax, [smb_host_sel]
-    cmp eax, [smb_host_scroll]
-    jae .n_ok
-    mov [smb_host_scroll], eax
-    jmp .n_ok
-.nu_sh:
-    cmp dword [smb_share_sel], 0
-    je .done
-    dec dword [smb_share_sel]
-    mov eax, [smb_share_sel]
-    cmp eax, [smb_share_scroll]
-    jae .n_ok
-    mov [smb_share_scroll], eax
-    jmp .n_ok
-.n_dn:
-    cmp al, 0x84
-    jne .n_ent
-    call files_get_vis_rows
-    mov ecx, eax
-    cmp byte [smb_ui_view], 1
-    je .nd_host
-    cmp byte [smb_ui_view], 2
-    je .nd_sh
-    mov eax, [smb_dir_sel]
-    inc eax
-    cmp eax, [smb_dir_count]
-    jae .done
-    mov [smb_dir_sel], eax
-    mov ebx, [smb_dir_scroll]
-    add ebx, ecx
-    cmp eax, ebx
-    jb .n_ok
-    inc dword [smb_dir_scroll]
-    jmp .n_ok
-.nd_host:
-    mov eax, [smb_host_sel]
-    inc eax
-    cmp eax, [smb_host_count]
-    jae .done
-    mov [smb_host_sel], eax
-    mov ebx, [smb_host_scroll]
-    add ebx, ecx
-    cmp eax, ebx
-    jb .n_ok
-    inc dword [smb_host_scroll]
-    jmp .n_ok
-.nd_sh:
-    mov eax, [smb_share_sel]
-    inc eax
-    cmp eax, [smb_share_count]
-    jae .done
-    mov [smb_share_sel], eax
-    mov ebx, [smb_share_scroll]
-    add ebx, ecx
-    cmp eax, ebx
-    jb .n_ok
-    inc dword [smb_share_scroll]
-    jmp .n_ok
-.n_ent:
-    cmp al, 10
-    jne .done
-    call files_smb_activate_sel
-.done:
-    popad
-    ret
-
-files_smb_click:
-    pushad
-    ; 50/50 responsive split: half = cli_w / 2
-    mov ebp, [cli_w]
-    shr ebp, 1
-    ; Row 1 inputs y in [28..48): Host (48..half-4), Share (half+48..cli_w-10)
-    cmp ebx, 28
-    jl .done
-    cmp ebx, 48
-    jge .r2
-    cmp eax, 48
-    jl .done
-    mov ecx, ebp
-    sub ecx, 4
-    cmp eax, ecx
-    jge .c_sh
-    mov byte [files_smb_focus], 1
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.c_sh:
-    mov ecx, ebp
-    add ecx, 48
-    cmp eax, ecx
-    jl .done
-    mov byte [files_smb_focus], 2
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.r2:
-    ; Row 2 inputs y in [52..72): User (48..half-4), Pass (half+48..cli_w-10)
-    cmp ebx, 72
-    jge .btns
-    cmp eax, 48
-    jl .done
-    mov ecx, ebp
-    sub ecx, 4
-    cmp eax, ecx
-    jge .c_pw
-    mov byte [files_smb_focus], 3
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.c_pw:
-    mov ecx, ebp
-    add ecx, 48
-    cmp eax, ecx
-    jl .done
-    mov byte [files_smb_focus], 4
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.btns:
-    ; Action buttons row y in [78..102)
-    mov byte [files_smb_focus], 0
-    cmp ebx, 78
-    jl .done
-    cmp ebx, 102
-    jge .list
-    ; [Scan] x=10..58
-    cmp eax, 10
-    jl .done
-    cmp eax, 62
-    jge .b_shares
-    call term_live_flush
-    xor eax, eax
-    call smb_scan_lan
-    mov byte [smb_ui_view], 1
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.b_shares:
-    ; [Shares] x=62..120
-    cmp eax, 124
-    jge .b_conn
-    call term_live_flush
-    call smb_enum_shares
-    jnc .bsh_d
-    mov byte [smb_ui_view], 2
-.bsh_d:
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.b_conn:
-    ; [Conn] x=124..172 (smart: blank share -> enum shares)
-    cmp eax, 176
-    jge .b_updir
-    call term_live_flush
-    cmp byte [smb_share], 0
-    jne .bc_go
-    cmp byte [smb_host], 0
-    je .bc_go
-    call smb_enum_shares
-    jnc .bc_d
-    mov byte [smb_ui_view], 2
-    jmp .bc_d
-.bc_go:
-    call smb_connect_share
-    jnc .bc_d
-    mov byte [smb_ui_view], 0
-.bc_d:
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.b_updir:
-    ; [Up] x=176..210
-    cmp eax, 214
-    jge .b_open
-    cmp byte [smb_ui_view], 0
-    jne .bu_sh
-    cmp byte [smb_cwd], 0
-    je .bu_back_sh
-    call smb_cd_up
-    call smb_list_dir
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.bu_back_sh:
-    cmp dword [smb_share_count], 0
-    je .done
-    mov byte [smb_ui_view], 2
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.bu_sh:
-    cmp byte [smb_ui_view], 2
-    jne .done
-    cmp dword [smb_host_count], 0
-    je .done
-    mov byte [smb_ui_view], 1
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.b_open:
-    ; [Open] x=214..266
-    cmp eax, 270
-    jge .b_get
-    call files_smb_activate_sel
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.b_get:
-    ; [->FS] x=270..324
-    cmp eax, 328
-    jge .b_scfg
-    cmp byte [smb_ui_view], 0
-    jne .done
-    call files_smb_save_local
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.b_scfg:
-    ; [Save] x=328..378
-    mov ecx, [cli_w]
-    sub ecx, 84
-    cmp eax, ecx
-    jge .b_su
-    cmp eax, 382
-    jge .done
-    call fs_save_smb
-    mov dword [smb_status_ptr], str_smb_st_sav
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.b_su:
-    ; Scroll [Up] right-aligned at cli_w - 84 .. cli_w - 50
-    mov ecx, [cli_w]
-    sub ecx, 46
-    cmp eax, ecx
-    jge .b_sd
-    mov eax, -1
-    call files_handle_wheel
-    jmp .done
-.b_sd:
-    ; Scroll [Dn] right-aligned at cli_w - 46 .. cli_w - 10
-    mov eax, 1
-    call files_handle_wheel
-    jmp .done
-.list:
-    ; Dynamic list rows y in [108 .. cli_h - 26), 19px per row
-    cmp ebx, 108
-    jl .done
-    mov ecx, [cli_h]
-    sub ecx, 26
-    cmp ebx, ecx
-    jge .done
-    sub ebx, 110
-    cmp ebx, 0
-    jge .ly_ok
-    xor ebx, ebx
-.ly_ok:
-    mov eax, ebx
-    xor edx, edx
-    mov ecx, 19
-    div ecx
-    cmp byte [smb_ui_view], 1
-    je .lc_host
-    cmp byte [smb_ui_view], 2
-    je .lc_share
-    add eax, [smb_dir_scroll]
-    cmp eax, [smb_dir_count]
-    jae .done
-    cmp eax, [smb_dir_sel]
-    je .dbl_open
-    mov [smb_dir_sel], eax
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.lc_host:
-    add eax, [smb_host_scroll]
-    cmp eax, [smb_host_count]
-    jae .done
-    cmp eax, [smb_host_sel]
-    je .dbl_open
-    mov [smb_host_sel], eax
-    call files_smb_select_host
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.lc_share:
-    add eax, [smb_share_scroll]
-    cmp eax, [smb_share_count]
-    jae .done
-    cmp eax, [smb_share_sel]
-    je .dbl_open
-    mov [smb_share_sel], eax
-    call files_smb_select_share
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.dbl_open:
-    call files_smb_activate_sel
-    mov byte [gui_full_dirty], 1
-.done:
-    popad
-    ret
-
-; Copies selected LAN host IP[:port] into smb_host and clears smb_share
 files_smb_select_host:
     pushad
     mov eax, [smb_host_sel]
@@ -1634,11 +2197,11 @@ files_smb_select_host:
     imul esi, eax, SMB_HOST_ENT_SZ
     add esi, SMB_HOST_TABLE
     push esi
-    add esi, 36                         ; ip_str
+    add esi, 36
     mov edi, smb_host
     call copy_z_adv
     pop esi
-    movzx eax, word [esi + 54]          ; port
+    movzx eax, word [esi + 54]
     cmp eax, 445
     je .term
     test eax, eax
@@ -1655,7 +2218,6 @@ files_smb_select_host:
     popad
     ret
 
-; Copies selected share name into smb_share
 files_smb_select_share:
     pushad
     mov eax, [smb_share_sel]
@@ -1670,37 +2232,6 @@ files_smb_select_share:
     popad
     ret
 
-; View-aware activate (Open button / Enter / double-click)
-files_smb_activate_sel:
-    pushad
-    cmp byte [smb_ui_view], 1
-    je .act_host
-    cmp byte [smb_ui_view], 2
-    je .act_share
-    call files_smb_open_sel
-    popad
-    ret
-.act_host:
-    call files_smb_select_host
-    call term_live_flush
-    call smb_enum_shares
-    jnc .done
-    mov byte [smb_ui_view], 2
-    jmp .done
-.act_share:
-    call files_smb_select_share
-    call term_live_flush
-    call smb_connect_share
-    jnc .done
-    mov byte [smb_ui_view], 0
-.done:
-    popad
-    ret
-
-; Opens selected SMB entry:
-;   dir -> smb_cd_and_list (nested up & down!)
-;   audio -> Media Player 95, html -> Cyber Browser, bmp -> Paintbrush,
-;   gif/png/jpg/jpeg -> Browser Image Viewer, video/bin -> notice, text -> Notepad
 files_smb_open_sel:
     pushad
     mov eax, [smb_dir_sel]
@@ -1711,6 +2242,8 @@ files_smb_open_sel:
     cmp byte [esi + 108], 1
     jne .is_file
     call smb_cd_and_list
+    mov dword [smb_dir_sel], 0
+    mov dword [smb_dir_scroll], 0
     jmp .done
 .is_file:
     mov [smb_open_name], esi
@@ -1729,7 +2262,6 @@ files_smb_open_sel:
     je .open_vid
     cmp al, 6
     je .open_bin
-    ; Default: Text -> Notepad (max 64 KB)
     mov dword [smb_status_ptr], str_smb_st_ld
     call term_live_flush
     mov esi, SMB_WORK_BUF + SMBW_PATH_REL
@@ -1744,7 +2276,6 @@ files_smb_open_sel:
     mov dword [note_scroll_col], 0
     mov dword [note_sel_anchor], NOTE_NO_ANCHOR
     mov byte [note_dirty], 0
-    ; Copy filename into note_filename & update titlebar
     mov esi, [smb_open_name]
     mov edi, note_filename
     call copy_z_adv
@@ -1756,7 +2287,6 @@ files_smb_open_sel:
     mov edi, WIN_NOTEPAD
     call win_restore_and_focus
     jmp .done
-
 .open_html:
     mov dword [smb_status_ptr], str_smb_st_ld
     call term_live_flush
@@ -1769,7 +2299,6 @@ files_smb_open_sel:
     call files_open_web_html
     mov dword [smb_status_ptr], str_smb_st_web
     jmp .done
-
 .open_bmp:
     mov dword [smb_status_ptr], str_smb_st_ld
     call term_live_flush
@@ -1784,7 +2313,6 @@ files_smb_open_sel:
     mov edi, WIN_PAINT
     call win_restore_and_focus
     jmp .done
-
 .open_webimg:
     mov dword [smb_status_ptr], str_smb_st_ld
     call term_live_flush
@@ -1798,9 +2326,7 @@ files_smb_open_sel:
     jnc .rd_err
     mov dword [smb_status_ptr], str_smb_st_web
     jmp .done
-
 .open_audio:
-    ; 4 KB smart pre-flight probe: reject unsupported codecs without downloading full file!
     mov dword [smb_status_ptr], str_smb_st_ld
     call term_live_flush
     mov esi, SMB_WORK_BUF + SMBW_PATH_REL
@@ -1811,19 +2337,12 @@ files_smb_open_sel:
     mov [smb_aud_len], eax
     cmp dword [audio_forced_codec], 0
     jne .aud_full_chk
-    push esi
-    push ecx
     mov esi, MEDIA_FILE_BUF
     mov ecx, eax
     call audio_probe_mem
-    pop ecx
-    pop esi
     jc .aud_full_chk
-    ; Unsupported container/codec detected in first 4 KB: try live Barnmedia audio stream!
-    push ebx
     mov bl, 1
     call hkav_open_smb_file
-    pop ebx
     jnc .aud_unsup_err
     mov dword [smb_status_ptr], str_hkav_st_live
     mov edi, WIN_MEDIA
@@ -1834,17 +2353,6 @@ files_smb_open_sel:
     call ac97_stop_stream
     mov byte [media_state], MEDIA_STOPPED
     mov dword [audio_codec], CODEC_NONE
-    mov dword [audio_total_frames], 0
-    mov dword [audio_play_frame], 0
-    mov edi, media_vis_pcm
-    xor eax, eax
-    mov ecx, 64
-    rep stosd
-    mov esi, [smb_open_name]
-    mov edi, media_ext_track
-    call copy_z_adv
-    mov byte [edi], 0
-    mov dword [media_track_ptr], media_ext_track
     mov eax, [audio_err_ptr]
     mov [media_status_ptr], eax
     mov [smb_status_ptr], eax
@@ -1852,7 +2360,6 @@ files_smb_open_sel:
     call win_restore_and_focus
     jmp .done
 .aud_full_chk:
-    ; If file is larger than MEDIA_FILE_MAX (16 MB), stream live audio via Barnmedia
     cmp dword [smb_cur_eof_hi], 0
     jne .aud_try_live
     cmp dword [smb_cur_eof_lo], MEDIA_FILE_MAX
@@ -1868,7 +2375,6 @@ files_smb_open_sel:
 .aud_live_fb:
     call smb_ensure_connected
 .aud_chk_4k:
-    ; If file is larger than 4 KB, download the full file (up to MEDIA_FILE_MAX)
     cmp dword [smb_cur_eof_lo], 4096
     jbe .aud_play_go
     mov esi, SMB_WORK_BUF + SMBW_PATH_REL
@@ -1891,9 +2397,7 @@ files_smb_open_sel:
     mov eax, [audio_err_ptr]
     mov [smb_status_ptr], eax
     jmp .done
-
 .open_vid:
-    ; Try live Barnmedia A/V transcode stream first (supports any MKV/AVI/HEVC/1080p!)
     mov dword [smb_status_ptr], str_smb_st_ld
     call term_live_flush
     mov bl, 0
@@ -1905,7 +2409,6 @@ files_smb_open_sel:
     jmp .done
 .vid_direct_fb:
     call smb_ensure_connected
-    ; Fallback: 4 KB pre-flight probe for direct SMB2 H.264 Baseline playback (<= 16 MB)
     mov esi, SMB_WORK_BUF + SMBW_PATH_REL
     mov edi, MEDIA_FILE_BUF
     mov ecx, 4096
@@ -1915,16 +2418,16 @@ files_smb_open_sel:
     mov esi, MEDIA_FILE_BUF
     mov ecx, eax
     call h264_probe_mem
-    jnc .vid_unsupported
+    jnc .vid_unsup
     cmp dword [smb_cur_eof_lo], 4096
-    jbe .vid_play_go
+    jbe .vid_play
     mov esi, SMB_WORK_BUF + SMBW_PATH_REL
     mov edi, MEDIA_FILE_BUF
     mov ecx, MEDIA_FILE_MAX
     call smb_read_file
     jnc .rd_err
     mov [smb_aud_len], eax
-.vid_play_go:
+.vid_play:
     mov esi, MEDIA_FILE_BUF
     mov ecx, [smb_aud_len]
     mov edx, [smb_open_name]
@@ -1938,7 +2441,7 @@ files_smb_open_sel:
     mov eax, [h264_err_ptr]
     mov [smb_status_ptr], eax
     jmp .done
-.vid_unsupported:
+.vid_unsup:
     mov dword [smb_status_ptr], str_smb_st_vid
     jmp .done
 .open_bin:
@@ -1950,9 +2453,6 @@ files_smb_open_sel:
     popad
     ret
 
-smb_aud_len: dd 0
-
-; Downloads selected SMB file -> local HackFS (up to MEDIA_FILE_MAX)
 files_smb_save_local:
     pushad
     mov eax, [smb_dir_sel]
@@ -1984,616 +2484,1506 @@ files_smb_save_local:
     popad
     ret
 
-; Returns CF=1 if NUL-terminated filename ESI ends in .mp3/.wav/.qoa/.mod/.adp
-files_is_audio:
-    push eax
-    push esi
-    call str_len
-    cmp eax, 4
-    jb .no
-    add esi, eax
-    sub esi, 4
-    mov eax, [esi]
-    or eax, 0x20202000                  ; lowercase letters
-    cmp eax, ".mp3"
-    je .yes
-    cmp eax, ".wav"
-    je .yes
-    cmp eax, ".qoa"
-    je .yes
-    cmp eax, ".mod"
-    je .yes
-    cmp eax, ".adp"
-    je .yes
-.no:
-    pop esi
-    pop eax
-    clc
+; ----------------------------------------------------------------------------
+; Procedural 12x12 File Explorer Icon Drawer
+;   EAX=screen_x, EBX=screen_y, CL=kind:
+;   0=text, 1=audio, 2=html, 3/4=image, 5=video, 6=bin, 7=folder, 8=host, 9=share
+; ----------------------------------------------------------------------------
+fm_draw_item_icon:
+    pushad
+    cmp cl, 7
+    je .folder
+    cmp cl, 8
+    je .host
+    cmp cl, 9
+    je .share
+    cmp cl, 10
+    je .pkg
+    cmp cl, 1
+    je .audio
+    cmp cl, 5
+    je .video
+    cmp cl, 3
+    je .image
+    cmp cl, 4
+    je .image
+    cmp cl, 2
+    je .html
+    ; Default document
+    add eax, 2
+    mov ecx, 8
+    mov edx, 11
+    mov esi, 0x00DCE8F0
+    call gfx_fill_rect
+    mov esi, 0x00406078
+    call gfx_rect_outline
+    add eax, 2
+    add ebx, 3
+    mov ecx, 4
+    mov esi, 0x005080A0
+    call gfx_hline
+    add ebx, 3
+    call gfx_hline
+    popad
     ret
-.yes:
-    pop esi
-    pop eax
-    stc
+.pkg:
+    mov ecx, 19
+    call draw_mini_icon
+    popad
+    ret
+.folder:
+    add eax, 1
+    mov ecx, 5
+    mov edx, 2
+    mov esi, 0x00F0C040
+    call gfx_fill_rect
+    add ebx, 2
+    mov ecx, 11
+    mov edx, 8
+    call gfx_fill_rect
+    mov esi, 0x00A87810
+    call gfx_rect_outline
+    popad
+    ret
+.host:
+    add eax, 1
+    mov ecx, 10
+    mov edx, 8
+    mov esi, 0x00183858
+    call gfx_fill_rect
+    mov esi, [thm_accent]
+    call gfx_rect_outline
+    add eax, 3
+    add ebx, 8
+    mov ecx, 4
+    mov edx, 2
+    mov esi, 0x0080A8C0
+    call gfx_fill_rect
+    popad
+    ret
+.share:
+    add eax, 1
+    add ebx, 2
+    mov ecx, 10
+    mov edx, 7
+    mov esi, 0x00145850
+    call gfx_fill_rect
+    mov esi, 0x0050E890
+    call gfx_rect_outline
+    add eax, 2
+    add ebx, 2
+    mov ecx, 2
+    mov edx, 2
+    call gfx_fill_rect
+    popad
+    ret
+.audio:
+    add eax, 2
+    add ebx, 2
+    mov ecx, 8
+    mov edx, 8
+    mov esi, 0x00106080
+    call gfx_fill_rect
+    mov esi, 0x0040F0FF
+    call gfx_rect_outline
+    add eax, 2
+    add ebx, 2
+    mov ecx, 4
+    mov edx, 4
+    mov esi, 0x0040F0FF
+    call gfx_fill_rect
+    popad
+    ret
+.video:
+    add eax, 1
+    add ebx, 1
+    mov ecx, 10
+    mov edx, 9
+    mov esi, 0x00501850
+    call gfx_fill_rect
+    mov esi, 0x00FF2090
+    call gfx_rect_outline
+    add eax, 3
+    add ebx, 2
+    mov ecx, 4
+    mov edx, 5
+    mov esi, 0x00FF80C0
+    call gfx_fill_rect
+    popad
+    ret
+.image:
+    add eax, 1
+    add ebx, 1
+    mov ecx, 10
+    mov edx, 9
+    mov esi, 0x00381848
+    call gfx_fill_rect
+    mov esi, 0x00FF80D0
+    call gfx_rect_outline
+    add eax, 2
+    add ebx, 2
+    mov ecx, 3
+    mov edx, 3
+    mov esi, 0x00FFE040
+    call gfx_fill_rect
+    popad
+    ret
+.html:
+    add eax, 1
+    add ebx, 1
+    mov ecx, 10
+    mov edx, 9
+    mov esi, 0x00083858
+    call gfx_fill_rect
+    mov esi, 0x0000F0FF
+    call gfx_rect_outline
+    popad
     ret
 
-; Draw SMB LAN Share panel (tail-jumped from draw_client_files -> ends popad; ret!)
-draw_files_smb:
-    ; Dynamic header with live SMB path breadcrumb in Files view
-    mov esi, str_smb_hdr_h
-    cmp byte [smb_ui_view], 1
-    je .hdr_d
-    mov esi, str_smb_hdr_s
-    cmp byte [smb_ui_view], 2
-    je .hdr_d
-    ; View 0: "SMB2: \" + smb_cwd
-    mov edi, term_tmp_line
-    mov esi, str_smb_pfx_bc
-    call copy_z_adv
-    mov esi, smb_cwd
-    call copy_z_adv
-    mov byte [edi], 0
-    mov esi, term_tmp_line
-.hdr_d:
+; ----------------------------------------------------------------------------
+; draw_client_files: Modern File Explorer renderer
+;   Tail-jumped from gui.asm (already pushad'd) -> MUST end popad; ret!
+; ----------------------------------------------------------------------------
+draw_client_files:
+    mov [cli_x], eax
+    mov [cli_y], ebx
+    mov [cli_w], ecx
+    mov [cli_h], edx
+
+    call fm_rebuild_list
+
+    ; Background fill
+    mov esi, [thm_panel_bg]
+    call gfx_fill_rect
+
+    ; === Row 1: Navigation + Address Bar + Search Box (y=0..30) ===
     mov eax, [cli_x]
-    add eax, 10
     mov ebx, [cli_y]
-    add ebx, 6
     mov ecx, [cli_w]
-    sub ecx, 176
-    cmp ecx, 96
-    jge .hdr_cw
-    mov ecx, 96
-.hdr_cw:
-    shr ecx, 3
-    mov edi, [thm_accent]
-    call gfx_draw_string_trunc
+    mov edx, FM_ADDR_H
+    mov esi, [thm_frame]
+    call gfx_fill_rect
+    add ebx, FM_ADDR_H - 1
+    mov esi, [thm_bevel_lo]
+    call gfx_hline
 
-    ; 50/50 responsive input row split
-    mov ebp, [cli_w]
-    shr ebp, 1                          ; half width
-    mov [fm_half], ebp
+    mov eax, 6
+    mov ebx, 4
+    mov ecx, 22
+    mov edx, 22
+    mov esi, str_fe_b_back
+    xor edi, edi
+    call ui_draw_btn
+    mov eax, 31
+    mov esi, str_fe_b_fwd
+    call ui_draw_btn
+    mov eax, 56
+    mov esi, str_fe_b_up
+    call ui_draw_btn
+    mov eax, 81
+    mov esi, str_fe_b_ref
+    call ui_draw_btn
 
-    ; Row 1: Host + Share
+    ; Address Bar
+    mov eax, [cli_x]
+    add eax, 112
+    mov ebx, [cli_y]
+    add ebx, 4
+    mov ecx, [cli_w]
+    sub ecx, 272
+    cmp ecx, 100
+    jge .ab_ok
+    mov ecx, 100
+.ab_ok:
+    mov edx, 22
+    cmp byte [files_focus], 5
+    jne .ab_disp
+    mov esi, fm_addr_buf
+    mov edi, UI_LD_LIGHT | UI_LD_FOCUSED
+    call ui_line_draw
+    jmp .draw_search
+.ab_disp:
+    call fm_build_addr_display
+    mov esi, term_tmp_line
+    mov edi, UI_LD_LIGHT
+    call ui_line_draw
+
+.draw_search:
+    mov eax, [cli_x]
+    add eax, [cli_w]
+    sub eax, 152
+    mov ebx, [cli_y]
+    add ebx, 4
+    mov ecx, 146
+    mov edx, 22
+    mov esi, fm_search_buf
+    mov edi, UI_LD_LIGHT
+    cmp byte [files_focus], 6
+    jne .sr_draw
+    or edi, UI_LD_FOCUSED
+.sr_draw:
+    call ui_line_draw
+    cmp byte [fm_search_buf], 0
+    jne .draw_ribbon
+    cmp byte [files_focus], 6
+    je .draw_ribbon
+    add eax, 6
+    add ebx, 3
+    mov esi, str_fe_srch_ph
+    mov edi, 0x00808890
+    call gfx_draw_string
+
+    ; === Row 2: Context Command Ribbon (y=30..58) ===
+.draw_ribbon:
+    mov eax, [cli_x]
+    mov ebx, [cli_y]
+    add ebx, FM_ADDR_H
+    mov ecx, [cli_w]
+    mov edx, FM_RIBBON_H
+    mov esi, [thm_menu_bg]
+    call gfx_fill_rect
+    add ebx, FM_RIBBON_H - 1
+    mov esi, [thm_bevel_lo]
+    call gfx_hline
+
+    cmp byte [files_mode], 1
+    je .rb_smb
+    mov eax, 8
+    mov ebx, 32
+    mov ecx, 50
+    mov edx, 22
+    mov esi, str_fe_r_new
+    xor edi, edi
+    cmp byte [files_new_bar], 1
+    jne .rn1
+    mov edi, 1
+.rn1: call ui_draw_btn
+    mov eax, 62
+    mov ecx, 48
+    mov esi, str_fm_b_open
+    xor edi, edi
+    call ui_draw_btn
+    mov eax, 114
+    mov ecx, 40
+    mov esi, str_fm_b_del
+    call ui_draw_btn
+    mov eax, 158
+    mov ecx, 68
+    mov esi, str_fm_b_save
+    call ui_draw_btn
+    mov eax, 230
+    mov ecx, 82
+    mov esi, str_fm_b_fmt
+    cmp byte [files_fmt_arm], 1
+    jne .rfm
+    mov esi, str_fm_b_conf
+    mov edi, 2
+.rfm: call ui_draw_btn
+    mov eax, 316
+    mov ecx, 92
+    mov esi, str_fm_b_inst
+    xor edi, edi
+    cmp byte [files_inst_arm], 1
+    jne .rin
+    mov esi, str_fm_b_icnf
+    mov edi, 2
+.rin: call ui_draw_btn
+    jmp .rb_view_tog
+
+.rb_smb:
+    mov eax, 8
+    mov ebx, 32
+    mov ecx, 74
+    mov edx, 22
+    mov esi, str_fe_r_scan
+    xor edi, edi
+    call ui_draw_btn
+    mov eax, 86
+    mov ecx, 88
+    mov esi, str_fe_r_conn
+    xor edi, edi
+    cmp byte [files_smb_drawer], 1
+    jne .rcn
+    mov edi, 1
+.rcn: call ui_draw_btn
+    mov eax, 178
+    mov ecx, 60
+    mov esi, str_smb_b_sh
+    xor edi, edi
+    call ui_draw_btn
+    mov eax, 242
+    mov ecx, 52
+    mov esi, str_fm_b_open
+    call ui_draw_btn
+    mov eax, 298
+    mov ecx, 80
+    mov esi, str_fe_r_get
+    call ui_draw_btn
+
+.rb_view_tog:
+    mov eax, [cli_w]
+    sub eax, 96
+    mov ebx, 32
+    mov ecx, 42
+    mov edx, 22
+    mov esi, str_fe_v_lst
+    xor edi, edi
+    cmp byte [files_view_grid], 0
+    jne .vl1
+    mov edi, 1
+.vl1: call ui_draw_btn
+    mov eax, [cli_w]
+    sub eax, 50
+    mov esi, str_fe_v_grd
+    xor edi, edi
+    cmp byte [files_view_grid], 1
+    jne .vg1
+    mov edi, 1
+.vg1: call ui_draw_btn
+
+    ; === Optional Collapsible Drawer / Inline New Bar ===
+    call fm_content_top
+    mov [fm_top_cache], eax
+    cmp byte [files_mode], 1
+    je .drw_smb
+    cmp byte [files_new_bar], 1
+    jne .draw_sidebar
+    ; Local inline +New file bar (y=58..86)
+    mov eax, [cli_x]
+    mov ebx, [cli_y]
+    add ebx, 58
+    mov ecx, [cli_w]
+    mov edx, 28
+    mov esi, [thm_frame]
+    call gfx_fill_rect
+    add eax, 10
+    add ebx, 6
+    mov esi, str_fe_new_l
+    mov edi, [thm_btn_fg]
+    call gfx_draw_string
+    mov eax, [cli_x]
+    add eax, 62
+    mov ebx, [cli_y]
+    add ebx, 61
+    mov ecx, [cli_w]
+    sub ecx, 198
+    mov edx, 22
+    mov esi, files_in_buf
+    mov edi, UI_LD_LIGHT
+    cmp byte [files_focus], 7
+    jne .nb_f
+    or edi, UI_LD_FOCUSED
+.nb_f: call ui_line_draw
+    mov eax, [cli_w]
+    sub eax, 128
+    mov ebx, 61
+    mov ecx, 68
+    mov edx, 22
+    mov esi, str_fe_b_cr
+    xor edi, edi
+    call ui_draw_btn
+    mov eax, [cli_w]
+    sub eax, 54
+    mov ecx, 42
+    mov esi, str_fe_b_x
+    call ui_draw_btn
+    jmp .draw_sidebar
+
+.drw_smb:
+    cmp byte [files_smb_drawer], 1
+    jne .draw_sidebar
+    mov eax, [cli_x]
+    mov ebx, [cli_y]
+    add ebx, 58
+    mov ecx, [cli_w]
+    mov edx, 56
+    mov esi, [thm_frame]
+    call gfx_fill_rect
+    add ebx, 55
+    mov esi, [thm_bevel_lo]
+    call gfx_hline
+    ; Split inputs
+    mov eax, [cli_w]
+    sub eax, 102
+    shr eax, 1
+    mov [fm_half], eax
+    ; Row 1: Host + Share + [Connect]
     mov eax, [cli_x]
     add eax, 10
     mov ebx, [cli_y]
-    add ebx, 31
+    add ebx, 64
     mov esi, str_smb_l_host
-    mov edi, [thm_panel_fg]
+    mov edi, [thm_btn_fg]
     call gfx_draw_string
-    mov eax, 48
-    mov ebx, 28
+    mov eax, 52
+    mov ebx, 62
     mov ecx, [fm_half]
-    sub ecx, 52
+    sub ecx, 56
     mov esi, smb_host
     mov dl, 1
-    call .smb_box
-
+    call fm_draw_smb_box
     mov eax, [cli_x]
     add eax, [fm_half]
     add eax, 4
     mov ebx, [cli_y]
-    add ebx, 31
+    add ebx, 64
     mov esi, str_smb_l_sh
-    mov edi, [thm_panel_fg]
+    mov edi, [thm_btn_fg]
     call gfx_draw_string
     mov eax, [fm_half]
     add eax, 48
-    mov ebx, 28
+    mov ebx, 62
     mov ecx, [cli_w]
+    sub ecx, 102
     sub ecx, eax
-    sub ecx, 10
     mov esi, smb_share
     mov dl, 2
-    call .smb_box
-
-    ; Row 2: User + Pass
+    call fm_draw_smb_box
+    mov eax, [cli_w]
+    sub eax, 94
+    mov ebx, 62
+    mov ecx, 82
+    mov edx, 22
+    mov esi, str_fe_b_conn
+    xor edi, edi
+    call ui_draw_btn
+    ; Row 2: User + Pass + [Save] + [X]
     mov eax, [cli_x]
     add eax, 10
     mov ebx, [cli_y]
-    add ebx, 55
+    add ebx, 88
     mov esi, str_smb_l_usr
-    mov edi, [thm_panel_fg]
+    mov edi, [thm_btn_fg]
     call gfx_draw_string
-    mov eax, 48
-    mov ebx, 52
+    mov eax, 52
+    mov ebx, 86
     mov ecx, [fm_half]
-    sub ecx, 52
+    sub ecx, 56
     mov esi, smb_user
     mov dl, 3
-    call .smb_box
-
+    call fm_draw_smb_box
     mov eax, [cli_x]
     add eax, [fm_half]
     add eax, 4
     mov ebx, [cli_y]
-    add ebx, 55
+    add ebx, 88
     mov esi, str_smb_l_pw
-    mov edi, [thm_panel_fg]
+    mov edi, [thm_btn_fg]
     call gfx_draw_string
     mov eax, [fm_half]
     add eax, 48
-    mov ebx, 52
+    mov ebx, 86
     mov ecx, [cli_w]
+    sub ecx, 102
     sub ecx, eax
-    sub ecx, 10
-    mov esi, smb_mask
-    cmp byte [smb_pass], 0
-    jne .pw_m
     mov esi, smb_pass
-.pw_m:
     mov dl, 4
-    call .smb_box
-
-    ; Buttons row (y=78..102)
-    mov eax, 10
-    mov ebx, 78
-    mov ecx, 48
-    mov esi, str_smb_b_scan
-    call diag_draw_btn
-    mov eax, 62
-    mov ecx, 58
-    mov esi, str_smb_b_sh
-    call diag_draw_btn
-    mov eax, 124
-    mov ecx, 48
-    mov esi, str_smb_b_conn
-    call diag_draw_btn
-    mov eax, 176
-    mov ecx, 34
-    mov esi, str_smb_b_up
-    call diag_draw_btn
-    mov eax, 214
-    mov ecx, 52
-    mov esi, str_smb_b_open
-    call diag_draw_btn
-    mov eax, 270
+    call fm_draw_smb_box
+    mov eax, [cli_w]
+    sub eax, 94
+    mov ebx, 86
     mov ecx, 54
-    mov esi, str_smb_b_get
-    call diag_draw_btn
-    mov eax, 328
-    mov ecx, 50
+    mov edx, 22
     mov esi, str_smb_b_scfg
-    call diag_draw_btn
+    xor edi, edi
+    call ui_draw_btn
     mov eax, [cli_w]
-    sub eax, 84
-    mov ecx, 34
-    mov esi, str_wb_up
-    call diag_draw_btn
-    mov eax, [cli_w]
-    sub eax, 46
-    mov ecx, 34
-    mov esi, str_wb_dn
-    call diag_draw_btn
+    sub eax, 36
+    mov ecx, 24
+    mov esi, str_fe_b_x
+    call ui_draw_btn
 
-    ; Responsive List Panel (x=10, y=108, w=cli_w-20, h=cli_h-134)
-    mov eax, 10
-    mov ebx, 108
-    mov ecx, [cli_w]
-    sub ecx, 20
+    ; === Left Navigation Sidebar ===
+.draw_sidebar:
+    mov eax, [cli_x]
+    mov ebx, [cli_y]
+    add ebx, [fm_top_cache]
+    mov ecx, FM_SIDEBAR_W
     mov edx, [cli_h]
-    sub edx, 134
-    call ui_draw_panel
+    sub edx, [fm_top_cache]
+    sub edx, FM_STATUS_H
+    mov esi, [thm_cell_dim]
+    call gfx_fill_rect
+    ; Right etched divider
+    add eax, FM_SIDEBAR_W
+    mov esi, [thm_grid_line]
+    call gfx_vline
 
-    call files_get_vis_rows
-    mov [fm_vis_rows], eax
+    ; Section 1: THIS PC
+    mov eax, [cli_x]
+    add eax, 8
+    mov ebx, [cli_y]
+    add ebx, [fm_top_cache]
+    add ebx, 6
+    mov esi, str_fe_sec_pc
+    mov edi, [thm_accent]
+    call gfx_draw_string
 
+    ; HackFS (C:)
+    mov ebx, [cli_y]
+    add ebx, [fm_top_cache]
+    add ebx, 24
+    cmp byte [files_mode], 0
+    jne .sb_c_nh
+    cmp byte [files_cat_filter], 0
+    jne .sb_c_nh
+    call fm_draw_sb_hl
+.sb_c_nh:
+    mov eax, [cli_x]
+    add eax, 10
+    mov ecx, 9
+    push ebx
+    add ebx, 4
+    mov cl, 9
+    call fm_draw_item_icon
+    pop ebx
+    add eax, 18
+    add ebx, 2
+    mov esi, str_fe_sb_c
+    mov edi, [thm_panel_fg]
+    call gfx_draw_string
+
+    ; Category filters
+    mov edx, 1
+    mov esi, str_fe_sb_all
+    mov ebx, 44
+    call fm_draw_sb_cat
+    mov edx, 2
+    mov esi, str_fe_sb_doc
+    mov ebx, 64
+    call fm_draw_sb_cat
+    mov edx, 3
+    mov esi, str_fe_sb_med
+    mov ebx, 84
+    call fm_draw_sb_cat
+    mov edx, 4
+    mov esi, str_fe_sb_web
+    mov ebx, 104
+    call fm_draw_sb_cat
+
+    ; Section 2: NETWORK (SMB)
+    mov eax, [cli_x]
+    add eax, 8
+    mov ebx, [cli_y]
+    add ebx, [fm_top_cache]
+    add ebx, 130
+    mov esi, str_fe_sec_net
+    mov edi, [thm_accent]
+    call gfx_draw_string
+
+    ; Discover LAN
+    mov ebx, [cli_y]
+    add ebx, [fm_top_cache]
+    add ebx, 148
+    cmp byte [files_mode], 1
+    jne .sb_d_nh
     cmp byte [smb_ui_view], 1
-    je .draw_hosts
-    cmp byte [smb_ui_view], 2
-    je .draw_shares
-
-    ; --- View 0: Files ---
-    cmp dword [smb_dir_count], 0
-    jne .sd_start
-    cmp byte [smb_connected], 1
-    je .sd_st
+    jne .sb_d_nh
+    call fm_draw_sb_hl
+.sb_d_nh:
     mov eax, [cli_x]
-    add eax, 20
-    mov ebx, [cli_y]
-    add ebx, 130
-    mov esi, str_smb_hint_f
-    mov edi, 0x00FFB800
-    call gfx_draw_string
-    jmp .sd_st
-.sd_start:
-    xor ebp, ebp
-.sd_l:
-    cmp ebp, [fm_vis_rows]
-    jae .sd_st
-    mov eax, [smb_dir_scroll]
-    add eax, ebp
-    cmp eax, [smb_dir_count]
-    jae .sd_st
-    imul esi, eax, SMB_DIR_ENT_SZ
-    add esi, SMB_DIR_TABLE
-    mov ebx, ebp
-    imul ebx, 19
-    add ebx, [cli_y]
-    add ebx, 110
-    cmp eax, [smb_dir_sel]
-    jne .sd_nh
-    push eax
+    add eax, 10
     push ebx
-    push esi
-    mov eax, [cli_x]
-    add eax, 12
-    mov ecx, [cli_w]
-    sub ecx, 24
-    mov edx, 18
-    mov esi, 0x00003B5C
-    call gfx_fill_rect
-    pop esi
+    add ebx, 4
+    mov cl, 8
+    call fm_draw_item_icon
     pop ebx
-    pop eax
-.sd_nh:
-    push esi
-    mov eax, [cli_x]
-    add eax, 16
-    mov ecx, [cli_w]
-    sub ecx, 184
-    cmp ecx, 120
-    jge .sd_cw
-    mov ecx, 120
-.sd_cw:
-    shr ecx, 3
-    mov edi, 0x00E0F0FF
-    cmp byte [esi + 108], 1
-    jne .sd_f
-    mov edi, 0x0000F0FF
-.sd_f:
-    call gfx_draw_string_trunc
-    pop esi
-    cmp byte [esi + 108], 1
-    jne .sd_sz
-    mov eax, [cli_x]
-    add eax, [cli_w]
-    sub eax, 152
-    mov esi, str_smb_dir_tag
-    mov edi, 0x0000F0FF
+    add eax, 18
+    add ebx, 2
+    mov esi, str_fe_sb_scan
+    mov edi, [thm_panel_fg]
     call gfx_draw_string
-    jmp .sd_nx
-.sd_sz:
-    mov eax, [esi + 96]
-    mov edi, num_buf
-    call fmt_dec
-    mov eax, [cli_x]
-    add eax, [cli_w]
-    sub eax, 152
-    mov esi, num_buf
-    mov edi, 0x00A0C0D4
-    call gfx_draw_string
-.sd_nx:
-    inc ebp
-    jmp .sd_l
 
-    ; --- View 1: Discovered LAN SMB Servers ---
-.draw_hosts:
-    cmp dword [smb_host_count], 0
-    jne .dh_go
-    mov eax, [cli_x]
-    add eax, 20
+    ; Saved Server shortcut
+    cmp byte [smb_host], 0
+    je .sb_hosts
     mov ebx, [cli_y]
-    add ebx, 130
-    mov esi, str_smb_no_h
-    mov edi, 0x00FFB800
-    call gfx_draw_string
-    jmp .sd_st
-.dh_go:
+    add ebx, [fm_top_cache]
+    add ebx, 170
+    mov eax, [cli_x]
+    add eax, 14
+    push ebx
+    add ebx, 4
+    mov cl, 8
+    call fm_draw_item_icon
+    pop ebx
+    add eax, 16
+    add ebx, 2
+    mov esi, smb_host
+    mov edi, 0x0050E890
+    mov ecx, 15
+    call gfx_draw_string_trunc
+
+.sb_hosts:
     xor ebp, ebp
-.dh_l:
-    cmp ebp, [fm_vis_rows]
-    jae .sd_st
-    mov eax, [smb_host_scroll]
-    add eax, ebp
-    cmp eax, [smb_host_count]
-    jae .sd_st
-    imul esi, eax, SMB_HOST_ENT_SZ
+.sbh_l:
+    cmp ebp, 2
+    jae .sb_shares
+    cmp ebp, [smb_host_count]
+    jae .sb_shares
+    mov ebx, ebp
+    imul ebx, 20
+    add ebx, [cli_y]
+    add ebx, [fm_top_cache]
+    add ebx, 192
+    imul esi, ebp, SMB_HOST_ENT_SZ
     add esi, SMB_HOST_TABLE
-    mov ebx, ebp
-    imul ebx, 19
-    add ebx, [cli_y]
-    add ebx, 110
-    cmp eax, [smb_host_sel]
-    jne .dh_nh
-    push eax
+    mov eax, [cli_x]
+    add eax, 14
     push ebx
-    push esi
-    mov eax, [cli_x]
-    add eax, 12
-    mov ecx, [cli_w]
-    sub ecx, 24
-    mov edx, 18
-    mov esi, 0x00003B5C
-    call gfx_fill_rect
-    pop esi
+    add ebx, 4
+    mov cl, 8
+    call fm_draw_item_icon
     pop ebx
-    pop eax
-.dh_nh:
-    push eax
-    push esi
-    lea esi, [esi + 36]
-    mov edi, term_tmp_line
-    call copy_z_adv
-    pop esi
-    push esi
-    movzx eax, word [esi + 54]
-    cmp eax, 445
-    je .dh_ipd
-    test eax, eax
-    jz .dh_ipd
-    mov byte [edi], ':'
-    inc edi
-    call fmt_dec
-    jmp .dh_ipp
-.dh_ipd:
-    mov byte [edi], 0
-.dh_ipp:
-    mov eax, [cli_x]
     add eax, 16
-    mov esi, term_tmp_line
-    mov edi, 0x0000F0FF
-    mov ecx, 20
-    call gfx_draw_string_trunc
-    pop esi
+    add ebx, 2
     push esi
     add esi, 4
     cmp byte [esi], 0
-    jne .dh_nm
-    mov esi, str_smb_srv_d
-.dh_nm:
-    mov eax, [cli_x]
-    add eax, 176
-    mov edi, 0x00E0F0FF
-    mov ecx, 24
+    jne .sh_nm
+    pop esi
+    push esi
+    add esi, 36
+.sh_nm:
+    mov edi, [thm_panel_fg]
+    mov ecx, 15
     call gfx_draw_string_trunc
     pop esi
-    pop eax
-    cmp eax, [smb_host_sel]
-    jne .dh_nx
-    mov eax, [cli_x]
-    add eax, [cli_w]
-    sub eax, 108
-    mov esi, str_smb_go_sh
-    mov edi, 0x0050E890
-    call gfx_draw_string
-.dh_nx:
     inc ebp
-    jmp .dh_l
+    jmp .sbh_l
 
-    ; --- View 2: Enumerated Shares on Host ---
-.draw_shares:
-    cmp dword [smb_share_count], 0
-    jne .ds_go
+.sb_shares:
+    xor ebp, ebp
+.sbs_l:
+    cmp ebp, 4
+    jae .sb_add
+    cmp ebp, [smb_share_count]
+    jae .sb_add
+    mov ebx, ebp
+    imul ebx, 20
+    add ebx, [cli_y]
+    add ebx, [fm_top_cache]
+    add ebx, 234
+    imul esi, ebp, SMB_SHARE_ENT_SZ
+    add esi, SMB_SHARE_TABLE
     mov eax, [cli_x]
     add eax, 20
-    mov ebx, [cli_y]
-    add ebx, 130
-    mov esi, str_smb_no_s
-    mov edi, 0x00FFB800
-    call gfx_draw_string
-    jmp .sd_st
-.ds_go:
-    xor ebp, ebp
-.ds_l:
-    cmp ebp, [fm_vis_rows]
-    jae .sd_st
-    mov eax, [smb_share_scroll]
-    add eax, ebp
-    cmp eax, [smb_share_count]
-    jae .sd_st
-    imul esi, eax, SMB_SHARE_ENT_SZ
-    add esi, SMB_SHARE_TABLE
-    mov ebx, ebp
-    imul ebx, 19
-    add ebx, [cli_y]
-    add ebx, 110
-    cmp eax, [smb_share_sel]
-    jne .ds_nh
-    push eax
     push ebx
-    push esi
-    mov eax, [cli_x]
-    add eax, 12
-    mov ecx, [cli_w]
-    sub ecx, 24
-    mov edx, 18
-    mov esi, 0x00003B5C
-    call gfx_fill_rect
-    pop esi
+    add ebx, 4
+    mov cl, 9
+    call fm_draw_item_icon
     pop ebx
-    pop eax
-.ds_nh:
-    push esi
-    mov edi, 0x0050E890
-    cmp dword [esi + 88], 0
-    je .ds_nc
-    mov edi, 0x008090A0
-.ds_nc:
-    mov eax, [cli_x]
     add eax, 16
-    mov ecx, 20
-    call gfx_draw_string_trunc
-    pop esi
-    push esi
-    mov eax, [esi + 88]
-    mov esi, str_smb_t_dsk
+    add ebx, 2
     mov edi, 0x0000F0FF
-    test eax, eax
-    jz .ds_tg
-    test eax, 0x80000000
-    jnz .ds_hid
-    cmp eax, 1
-    jne .ds_chk_ipc
-    mov esi, str_smb_t_prn
-    mov edi, 0x0090A0B0
-    jmp .ds_tg
-.ds_chk_ipc:
-    mov esi, str_smb_t_ipc
-    mov edi, 0x0090A0B0
-    jmp .ds_tg
-.ds_hid:
-    mov esi, str_smb_t_hid
-    mov edi, 0x00FFB800
-    and eax, 0x7FFFFFFF
-    cmp eax, 3
-    jne .ds_tg
-    mov esi, str_smb_t_ipc
-    mov edi, 0x0090A0B0
-.ds_tg:
-    mov eax, [cli_x]
-    add eax, 184
-    call gfx_draw_string
-    pop esi
-    add esi, 48
-    mov eax, [cli_x]
-    add eax, 240
-    mov ecx, [cli_w]
-    sub ecx, 256
-    cmp ecx, 80
-    jge .ds_cw
-    mov ecx, 80
-.ds_cw:
-    shr ecx, 3
-    mov edi, 0x00A0C0D4
+    mov ecx, 14
     call gfx_draw_string_trunc
     inc ebp
-    jmp .ds_l
+    jmp .sbs_l
 
-.sd_st:
-    mov esi, [smb_status_ptr]
+.sb_add:
+    mov eax, [cli_x]
+    add eax, 10
+    mov ebx, [cli_y]
+    add ebx, [fm_top_cache]
+    add ebx, 318
+    mov esi, str_fe_sb_add
+    mov edi, [thm_accent]
+    call gfx_draw_string
+
+    ; === Main Content Pane ===
+    cmp byte [files_view_grid], 1
+    je .draw_grid
+
+    ; Details Column Header Bar
+    mov eax, [cli_x]
+    add eax, FM_SIDEBAR_W + 1
+    mov ebx, [cli_y]
+    add ebx, [fm_top_cache]
+    call fm_pane_w
+    mov ecx, eax
+    mov edx, FM_HDR_H
+    mov eax, [cli_x]
+    add eax, FM_SIDEBAR_W + 1
+    mov esi, [thm_btn_bg]
+    call gfx_fill_rect
+    add ebx, FM_HDR_H - 1
+    mov esi, [thm_bevel_lo]
+    call gfx_hline
+    mov ebx, [cli_y]
+    add ebx, [fm_top_cache]
+    add ebx, 3
+    add eax, 24
+    mov esi, str_fe_h_name
+    mov edi, [thm_btn_fg]
+    call gfx_draw_string
+    call fm_pane_w
+    mov ecx, eax
+    mov eax, [cli_x]
+    add eax, FM_SIDEBAR_W + 1
+    add eax, ecx
+    sub eax, 244
+    mov esi, str_fe_h_type
+    call gfx_draw_string
+    add eax, 72
+    mov esi, str_fe_h_size
+    call gfx_draw_string
+    add eax, 84
+    mov esi, str_fe_h_date
+    call gfx_draw_string
+
+    ; Rows
+    call fm_vis_rows
+    mov [fm_vis_cache], eax
+    call fm_get_list_ptrs               ; ESI=scroll, EDI=sel, EBX=cnt
+    mov [fm_cur_scroll_p], esi
+    mov [fm_cur_sel_p], edi
+
+    cmp dword [fm_disp_cnt], 0
+    jne .rows_go
+    mov eax, [cli_x]
+    add eax, FM_SIDEBAR_W + 20
+    mov ebx, [cli_y]
+    add ebx, [fm_top_cache]
+    add ebx, 40
+    mov esi, str_fe_empty
+    cmp byte [files_mode], 0
+    jne .em_d
+    cmp byte [fs_mounted], 1
+    je .em_d
+    mov esi, str_fm_unfmt_msg
+.em_d:
+    mov edi, 0x00FFB800
+    call gfx_draw_string
+    jmp .draw_scrollbar
+
+.rows_go:
+    xor ebp, ebp
+.row_l:
+    cmp ebp, [fm_vis_cache]
+    jae .draw_scrollbar
+    mov eax, [fm_cur_scroll_p]
+    mov eax, [eax]
+    add eax, ebp
+    cmp eax, [fm_disp_cnt]
+    jae .draw_scrollbar
+    mov [fm_row_ord], eax
+    mov ebx, ebp
+    imul ebx, FM_ROW_H
+    add ebx, [cli_y]
+    add ebx, [fm_top_cache]
+    add ebx, FM_HDR_H
+
+    ; Highlight selected
+    mov ecx, [fm_cur_sel_p]
+    cmp eax, [ecx]
+    jne .rn_hl
+    push ebx
+    call fm_pane_w
+    mov ecx, eax
+    mov eax, [cli_x]
+    add eax, FM_SIDEBAR_W + 1
+    mov edx, FM_ROW_H - 1
+    mov esi, [thm_menu_hl_bg]
+    call gfx_fill_rect
+    pop ebx
+.rn_hl:
+    mov eax, [fm_row_ord]
+    mov edx, [fm_disp_idx + eax*4]      ; underlying entry idx
+    cmp byte [files_mode], 1
+    je .row_smb
+
+    ; Local HackFS row
+    mov eax, edx
+    call files_get_nth_entry
+    jnc .row_nx
+    mov [fm_cur_ent], edi               ; preserve FS_DIR_BUF entry ptr across helpers!
+    mov esi, edi
+    call files_classify_ext
+    mov cl, al
+    mov eax, [cli_x]
+    add eax, FM_SIDEBAR_W + 8
+    push ebx
+    add ebx, 5
+    call fm_draw_item_icon
+    pop ebx
+    ; Name
+    push ecx
+    call fm_pane_w
+    sub eax, 280
+    cmp eax, 80
+    jge .ln_ok
+    mov eax, 80
+.ln_ok:
+    shr eax, 3
+    mov ecx, eax
+    mov eax, [cli_x]
+    add eax, FM_SIDEBAR_W + 25
+    add ebx, 3
+    mov esi, [fm_cur_ent]
+    mov edi, [thm_panel_fg]
+    call gfx_draw_string_trunc
+    sub ebx, 3
+    pop ecx
+    ; Type label
+    call fm_type_label                  ; ESI=label, EDI=color
+    push esi
+    push edi
+    call fm_pane_w
+    mov edx, eax
+    pop edi
+    pop esi
+    mov eax, [cli_x]
+    add eax, FM_SIDEBAR_W + 1
+    add eax, edx
+    sub eax, 244
+    add ebx, 3
+    call gfx_draw_string
+    ; Human size
+    mov edi, [fm_cur_ent]
+    mov eax, [edi + FSE_SIZE]
+    mov edi, num_buf
+    call fmt_human_size
+    call fm_pane_w
+    add eax, [cli_x]
+    add eax, FM_SIDEBAR_W + 1
+    sub eax, 172
+    mov esi, num_buf
+    mov edi, [thm_accent]
+    call gfx_draw_string
+    ; Date year
+    mov edi, [fm_cur_ent]
+    mov eax, [edi + FSE_DATE]
+    shr eax, 16
+    mov edi, num_buf
+    call fmt_dec
+    call fm_pane_w
+    add eax, [cli_x]
+    add eax, FM_SIDEBAR_W + 1
+    sub eax, 88
+    mov esi, num_buf
+    mov edi, 0x0090A8B8
+    call gfx_draw_string
+    jmp .row_nx
+
+.row_smb:
+    cmp byte [smb_ui_view], 1
+    je .rs_host
+    cmp byte [smb_ui_view], 2
+    je .rs_share
+    ; SMB File/Dir row
+    imul esi, edx, SMB_DIR_ENT_SZ
+    add esi, SMB_DIR_TABLE
+    push esi
+    mov cl, 7
+    cmp byte [esi + 108], 1
+    je .rs_ic
+    call files_classify_ext
+    mov cl, al
+.rs_ic:
+    mov eax, [cli_x]
+    add eax, FM_SIDEBAR_W + 8
+    push ebx
+    add ebx, 5
+    call fm_draw_item_icon
+    pop ebx
+    pop esi
+    push esi
+    push ecx
+    call fm_pane_w
+    sub eax, 280
+    cmp eax, 80
+    jge .sn_ok
+    mov eax, 80
+.sn_ok:
+    shr eax, 3
+    mov ecx, eax
+    mov eax, [cli_x]
+    add eax, FM_SIDEBAR_W + 25
+    add ebx, 3
+    mov edi, [thm_panel_fg]
+    cmp byte [esi + 108], 1
+    jne .sn_d
+    mov edi, [thm_accent]
+.sn_d:
+    call gfx_draw_string_trunc
+    pop ecx
+    pop esi
+    cmp byte [esi + 108], 1
+    jne .sn_sz
+    push esi
+    call fm_pane_w
+    add eax, [cli_x]
+    add eax, FM_SIDEBAR_W + 1
+    sub eax, 244
+    mov esi, str_fe_t_dir
+    mov edi, 0x00F0C040
+    call gfx_draw_string
+    pop esi
+    jmp .row_nx
+.sn_sz:
+    push esi
+    call fm_type_label
+    push esi
+    push edi
+    call fm_pane_w
+    mov edx, eax
+    pop edi
+    pop esi
+    mov eax, [cli_x]
+    add eax, FM_SIDEBAR_W + 1
+    add eax, edx
+    sub eax, 244
+    call gfx_draw_string
+    pop esi
+    mov eax, [esi + 96]
+    mov edi, num_buf
+    call fmt_human_size
+    call fm_pane_w
+    add eax, [cli_x]
+    add eax, FM_SIDEBAR_W + 1
+    sub eax, 172
+    mov esi, num_buf
+    mov edi, [thm_accent]
+    call gfx_draw_string
+    jmp .row_nx
+
+.rs_host:
+    imul esi, edx, SMB_HOST_ENT_SZ
+    add esi, SMB_HOST_TABLE
+    mov eax, [cli_x]
+    add eax, FM_SIDEBAR_W + 8
+    push ebx
+    add ebx, 5
+    mov cl, 8
+    call fm_draw_item_icon
+    pop ebx
+    add eax, 17
+    add ebx, 3
+    push esi
+    add esi, 36
+    mov edi, [thm_accent]
+    call gfx_draw_string
+    pop esi
+    add eax, 160
+    add esi, 4
+    cmp byte [esi], 0
+    jne .rsh_nm
+    mov esi, str_smb_srv_d
+.rsh_nm:
+    mov edi, [thm_panel_fg]
+    call gfx_draw_string
+    jmp .row_nx
+
+.rs_share:
+    imul esi, edx, SMB_SHARE_ENT_SZ
+    add esi, SMB_SHARE_TABLE
+    mov eax, [cli_x]
+    add eax, FM_SIDEBAR_W + 8
+    push ebx
+    add ebx, 5
+    mov cl, 9
+    call fm_draw_item_icon
+    pop ebx
+    add eax, 17
+    add ebx, 3
+    mov edi, 0x0050E890
+    cmp dword [esi + 88], 0
+    je .rss_c
+    mov edi, 0x008090A0
+.rss_c:
+    mov ecx, 20
+    call gfx_draw_string_trunc
+    push esi
+    call fm_pane_w
+    add eax, [cli_x]
+    add eax, FM_SIDEBAR_W + 1
+    sub eax, 244
+    mov esi, str_smb_t_dsk
+    mov edi, [thm_accent]
+    call gfx_draw_string
+    pop esi
+
+.row_nx:
+    inc ebp
+    jmp .row_l
+
+    ; --- Grid / Tile View ---
+.draw_grid:
+    call fm_tile_cols
+    mov [fm_cols_cache], eax
+    call fm_vis_rows
+    mov [fm_vis_cache], eax
+    call fm_get_list_ptrs
+    mov [fm_cur_scroll_p], esi
+    mov [fm_cur_sel_p], edi
+    mov ecx, [fm_vis_cache]
+    imul ecx, [fm_cols_cache]
+    xor ebp, ebp
+.gr_l:
+    cmp ebp, ecx
+    jae .draw_scrollbar
+    mov eax, [fm_cur_scroll_p]
+    mov eax, [eax]
+    add eax, ebp
+    cmp eax, [fm_disp_cnt]
+    jae .draw_scrollbar
+    push ecx
+    push eax
+    mov eax, ebp
+    xor edx, edx
+    div dword [fm_cols_cache]           ; eax=row, edx=col
+    imul edx, FM_TILE_W + FM_TILE_GAP
+    add edx, [cli_x]
+    add edx, FM_SIDEBAR_W + 5
+    imul eax, FM_TILE_H + FM_TILE_GAP
+    add eax, [cli_y]
+    add eax, [fm_top_cache]
+    add eax, 5
+    mov ebx, eax                        ; tile_y
+    mov eax, edx                        ; tile_x
+    pop edx                             ; ord
+    push edx
+    mov ecx, [fm_cur_sel_p]
+    cmp edx, [ecx]
+    jne .gr_bg
+    mov ecx, FM_TILE_W
+    mov edx, FM_TILE_H
+    mov esi, [thm_menu_hl_bg]
+    call gfx_fill_rect
+    mov esi, [thm_accent]
+    call gfx_rect_outline
+    jmp .gr_ic
+.gr_bg:
+    mov ecx, FM_TILE_W
+    mov edx, FM_TILE_H
+    mov esi, [thm_cell_bg]
+    call gfx_fill_rect
+    mov esi, [thm_grid_line]
+    call gfx_rect_outline
+.gr_ic:
+    pop edx
+    mov edx, [fm_disp_idx + edx*4]
+    push eax
+    push ebx
+    cmp byte [files_mode], 1
+    je .gr_smb
+    mov eax, edx
+    call files_get_nth_entry
+    mov esi, edi
+    call files_classify_ext
+    mov cl, al
+    pop ebx
+    pop eax
+    push eax
+    push ebx
+    add eax, 6
+    add ebx, 14
+    call fm_draw_item_icon
+    pop ebx
+    pop eax
+    add eax, 24
+    add ebx, 6
+    mov esi, edi
+    mov edi, [thm_panel_fg]
+    mov ecx, 15
+    call gfx_draw_string_trunc
+    add ebx, 16
+    push eax
+    mov eax, [esi + FSE_SIZE]
+    mov edi, num_buf
+    call fmt_human_size
+    pop eax
+    mov esi, num_buf
+    mov edi, [thm_accent]
+    call gfx_draw_string
+    jmp .gr_nx
+.gr_smb:
+    cmp byte [smb_ui_view], 1
+    je .gr_h
+    cmp byte [smb_ui_view], 2
+    je .gr_s
+    imul esi, edx, SMB_DIR_ENT_SZ
+    add esi, SMB_DIR_TABLE
+    mov cl, 7
+    cmp byte [esi + 108], 1
+    je .gr_si
+    call files_classify_ext
+    mov cl, al
+.gr_si:
+    pop ebx
+    pop eax
+    push eax
+    push ebx
+    add eax, 6
+    add ebx, 14
+    call fm_draw_item_icon
+    pop ebx
+    pop eax
+    add eax, 24
+    add ebx, 14
+    mov edi, [thm_panel_fg]
+    mov ecx, 15
+    call gfx_draw_string_trunc
+    jmp .gr_nx
+.gr_h:
+    imul esi, edx, SMB_HOST_ENT_SZ
+    add esi, SMB_HOST_TABLE + 36
+    pop ebx
+    pop eax
+    push eax
+    push ebx
+    add eax, 6
+    add ebx, 14
+    mov cl, 8
+    call fm_draw_item_icon
+    pop ebx
+    pop eax
+    add eax, 24
+    add ebx, 14
+    mov edi, [thm_accent]
+    mov ecx, 15
+    call gfx_draw_string_trunc
+    jmp .gr_nx
+.gr_s:
+    imul esi, edx, SMB_SHARE_ENT_SZ
+    add esi, SMB_SHARE_TABLE
+    pop ebx
+    pop eax
+    push eax
+    push ebx
+    add eax, 6
+    add ebx, 14
+    mov cl, 9
+    call fm_draw_item_icon
+    pop ebx
+    pop eax
+    add eax, 24
+    add ebx, 14
+    mov edi, 0x0050E890
+    mov ecx, 15
+    call gfx_draw_string_trunc
+.gr_nx:
+    pop ecx
+    inc ebp
+    jmp .gr_l
+
+    ; === Proportional Scrollbar ===
+.draw_scrollbar:
+    mov eax, [cli_x]
+    add eax, [cli_w]
+    sub eax, FM_SB_W
+    mov ebx, [cli_y]
+    add ebx, [fm_top_cache]
+    mov ecx, FM_SB_W
+    mov edx, [cli_h]
+    sub edx, [fm_top_cache]
+    sub edx, FM_STATUS_H
+    mov esi, [thm_frame]
+    call gfx_fill_rect
+    mov edi, 1
+    call gfx_bevel_95
+    ; Thumb
+    call fm_get_list_ptrs               ; ESI=scroll, EBX=cnt
+    cmp ebx, 1
+    jbe .draw_status
+    mov ebp, [esi]                      ; scroll
+    push eax
+    push ebx
+    mov eax, edx
+    sub eax, 4
+    push edx
+    mov ecx, [fm_vis_cache]
+    cmp ecx, ebx
+    jbe .th_ok
+    mov ecx, ebx
+.th_ok:
+    imul eax, ecx
+    xor edx, edx
+    div ebx
+    cmp eax, 20
+    jae .th_min
+    mov eax, 20
+.th_min:
+    mov ecx, eax                        ; thumb_h
+    pop edx
+    pop ebx
+    ; thumb_y = (track_h - thumb_h) * scroll / max(1, cnt - vis)
+    mov eax, edx
+    sub eax, 4
+    sub eax, ecx
+    imul eax, ebp
+    push ecx
+    mov ecx, ebx
+    sub ecx, [fm_vis_cache]
+    cmp ecx, 1
+    jge .ty_div
+    mov ecx, 1
+.ty_div:
+    xor edx, edx
+    div ecx
+    pop edx                             ; thumb_h
+    mov ebx, [cli_y]
+    add ebx, [fm_top_cache]
+    add ebx, 2
+    add ebx, eax
+    pop eax
+    add eax, 2
+    mov ecx, FM_SB_W - 4
+    mov esi, [thm_btn_bg]
+    call gfx_fill_rect
     xor edi, edi
+    call gfx_bevel_95
+
+    ; === Bottom Status Bar ===
+.draw_status:
+    mov edi, term_tmp_line
+    mov eax, [fm_disp_cnt]
+    call fmt_dec
+    push esi
+    mov esi, edi
+    call str_len
+    add edi, eax
+    pop esi
+    mov esi, str_fe_items
+    call copy_z_adv
+    mov esi, [files_status_ptr]
+    cmp byte [files_mode], 1
+    jne .st_go
+    mov esi, [smb_status_ptr]
+.st_go:
+    call copy_z_adv
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    mov edi, str_fe_rt_loc
+    cmp byte [files_mode], 1
+    jne .st_draw
+    mov edi, str_fe_rt_smb
+.st_draw:
     call ui_draw_status_bar
     popad
     ret
 
-.smb_box:
+; Helpers for draw_client_files
+fm_draw_sb_hl:
     pushad
-    add eax, [cli_x]
-    add ebx, [cli_y]
-    push edx
-    push esi
-    push ecx
-    mov esi, COL_WHITE
-    mov edx, 20
+    mov eax, [cli_x]
+    add eax, 2
+    mov ecx, FM_SIDEBAR_W - 4
+    mov edx, 19
+    mov esi, [thm_menu_hl_bg]
     call gfx_fill_rect
-    pop ecx
-    pop esi
-    pop edx
-    push esi
-    push ecx
-    push edx
-    mov esi, COL_DKGRAY
-    cmp byte [files_smb_focus], dl
-    jne .sb_o
-    mov esi, [thm_accent]
-.sb_o:
-    mov edx, 20
-    call gfx_rect_outline
-    pop edx
-    pop ecx
-    pop esi
-    add eax, 4
-    add ebx, 2
-    sub ecx, 8
-    shr ecx, 3
-    mov edi, COL_BLACK
-    call gfx_draw_string_trunc
     popad
     ret
 
-fm_vis_rows:        dd 10
-fm_half:            dd 250
-smb_open_name:      dd 0
-str_smb_pfx_bc:     db "SMB2: \", 0
-str_ft_aud:         db "AUD", 0
-str_fm_opened_a:    db "Playing audio in Media Player 95!", 0
-str_fm_opened_i:    db "Opened image in Cyber Browser!", 0
+fm_draw_sb_cat:
+    ; EDX=1..4 (cat_filter+1), ESI=label, EBX=rel_y
+    pushad
+    add ebx, [cli_y]
+    add ebx, [fm_top_cache]
+    dec edx
+    cmp byte [files_mode], 0
+    jne .nh
+    cmp byte [files_cat_filter], dl
+    jne .nh
+    call fm_draw_sb_hl
+.nh:
+    mov eax, [cli_x]
+    add eax, 22
+    add ebx, 2
+    mov edi, [thm_panel_fg]
+    call gfx_draw_string
+    popad
+    ret
+
+fm_draw_smb_box:
+    ; EAX=rel_x, EBX=rel_y, ECX=w, ESI=buf, DL=focus_id
+    pushad
+    add eax, [cli_x]
+    add ebx, [cli_y]
+    mov edi, UI_LD_LIGHT
+    cmp dl, 4
+    jne .np
+    or edi, UI_LD_PASSWORD
+.np:
+    cmp byte [files_focus], dl
+    jne .nf
+    or edi, UI_LD_FOCUSED
+.nf:
+    mov edx, 20
+    call ui_line_draw
+    popad
+    ret
+
+; CL = type code -> ESI=label, EDI=color
+fm_type_label:
+    cmp cl, 1
+    jne .t2
+    mov esi, str_fe_t_aud
+    mov edi, 0x0040F0FF
+    ret
+.t2:
+    cmp cl, 2
+    jne .t3
+    mov esi, str_fe_t_htm
+    mov edi, 0x0000F0FF
+    ret
+.t3:
+    cmp cl, 3
+    je .ti
+    cmp cl, 4
+    jne .t5
+.ti:
+    mov esi, str_fe_t_img
+    mov edi, 0x00FF80D0
+    ret
+.t5:
+    cmp cl, 5
+    jne .t6
+    mov esi, str_fe_t_vid
+    mov edi, 0x00FF2090
+    ret
+.t6:
+    cmp cl, 6
+    jne .t0
+    mov esi, str_fe_t_bin
+    mov edi, 0x00FFB800
+    ret
+.t0:
+    mov esi, str_fe_t_txt
+    mov edi, 0x0050E890
+    ret
 
 ; ----------------------------------------------------------------------------
-; File Manager State & Strings
+; File Explorer State & Strings
 ; ----------------------------------------------------------------------------
 files_mode:         db 0                ; 0=Local HackFS, 1=SMB LAN
-files_smb_focus:    db 0                ; 1=host,2=share,3=user,4=pass
-smb_fl_tmp:         dd 0
-smb_mask:           db "********", 0
-str_fm_m_loc:       db "Local", 0
-str_fm_m_smb:       db "SMB LAN", 0
-str_smb_hdr_f:      db "SMB2 LAN [Files]", 0
-str_smb_hdr_h:      db "SMB2 LAN [LAN Hosts]", 0
-str_smb_hdr_s:      db "SMB2 LAN [Shares]", 0
+files_focus:        db 0
+files_smb_drawer:   db 0
+files_new_bar:      db 0
+files_view_grid:    db 0
+files_cat_filter:   db 0
+files_sort_col:     db 0
+files_sort_desc:    db 0
+files_fmt_arm:      db 0
+files_inst_arm:     db 0
+files_sel_idx:      dd 0
+files_scroll:       dd 0
+files_in_len:       dd 0
+files_in_buf:       times 36 db 0
+files_status_ptr:   dd str_fm_ready
+files_dbl_state:    dd -1, 0, 0, 0
+
+fm_addr_len:        dd 0
+fm_addr_buf:        times 256 db 0
+fm_search_len:      dd 0
+fm_search_buf:      times 52 db 0
+fm_disp_cnt:        dd 0
+fm_disp_idx:        times 64 dd 0
+fm_hist_cnt:        dd 0
+fm_hist_idx:        dd -1
+fm_hist_mode:       times FM_HIST_MAX db 0
+fm_hist_view:       times FM_HIST_MAX db 0
+fm_top_cache:       dd 58
+fm_vis_cache:       dd 12
+fm_cols_cache:      dd 3
+fm_half:            dd 300
+fm_cur_scroll_p:    dd files_scroll
+fm_cur_sel_p:       dd files_sel_idx
+fm_cur_ent:         dd 0
+fm_row_ord:         dd 0
+smb_open_name:      dd 0
+smb_aud_len:        dd 0
+
+str_fe_b_back:      db "<", 0
+str_fe_b_fwd:       db ">", 0
+str_fe_b_up:        db "^", 0
+str_fe_b_ref:       db "R", 0
+str_fe_srch_ph:     db "Search...", 0
+str_fe_r_new:       db "+New", 0
+str_fe_r_scan:      db "Scan LAN", 0
+str_fe_r_conn:      db "Connect...", 0
+str_fe_r_get:       db "->HackFS", 0
+str_fe_v_lst:       db "List", 0
+str_fe_v_grd:       db "Grid", 0
+str_fe_new_l:       db "Name:", 0
+str_fe_b_cr:        db "Create", 0
+str_fe_b_conn:      db "Connect", 0
+str_fe_b_x:         db "X", 0
+
+str_fe_sec_pc:      db "THIS PC", 0
+str_fe_sb_c:        db "HackFS (C:)", 0
+str_fe_sb_all:      db "All Files", 0
+str_fe_sb_doc:      db "Docs & Code", 0
+str_fe_sb_med:      db "Media (A/V)", 0
+str_fe_sb_web:      db "Web & Imgs", 0
+str_fe_sec_net:     db "NETWORK (SMB)", 0
+str_fe_sb_scan:     db "Discover LAN", 0
+str_fe_sb_add:      db "+ Add / Creds...", 0
+
+str_fe_h_name:      db "Name", 0
+str_fe_h_type:      db "Type", 0
+str_fe_h_size:      db "Size", 0
+str_fe_h_date:      db "Date", 0
+str_fe_t_dir:       db "Folder", 0
+str_fe_t_aud:       db "Audio", 0
+str_fe_t_vid:       db "Video", 0
+str_fe_t_img:       db "Image", 0
+str_fe_t_htm:       db "HTML", 0
+str_fe_t_txt:       db "Text", 0
+str_fe_t_bin:       db "Binary", 0
+
+str_fe_bc_c:        db "This PC > HackFS (C:)", 0
+str_fe_bc_net:      db "Network", 0
+str_fe_bc_unc:      db "\\", 0
+str_fe_items:       db " items | ", 0
+str_fe_empty:       db "No matching items.", 0
+str_fe_rt_loc:      db "HackFS v1", 0
+str_fe_rt_smb:      db "SMB2 LAN", 0
+
 str_smb_l_host:     db "Host", 0
 str_smb_l_sh:       db "Share", 0
 str_smb_l_usr:      db "User", 0
 str_smb_l_pw:       db "Pass", 0
-str_smb_b_scan:     db "Scan", 0
 str_smb_b_sh:       db "Shares", 0
-str_smb_b_conn:     db "Conn", 0
-str_smb_b_up:       db "Up", 0
-str_smb_b_open:     db "Open", 0
-str_smb_b_get:      db "->FS", 0
 str_smb_b_scfg:     db "Save", 0
-str_smb_dir_tag:    db "[DIR]", 0
-str_smb_t_dsk:      db "[DISK]", 0
-str_smb_t_ipc:      db "[IPC]", 0
+str_smb_t_dsk:      db "Disk", 0
 str_smb_t_prn:      db "[PRN]", 0
+str_smb_t_ipc:      db "[IPC]", 0
 str_smb_t_hid:      db "[HID]", 0
+str_smb_no_s:       db "No shares returned.", 0
 str_smb_srv_d:      db "[SMB2 Server]", 0
-str_smb_go_sh:      db "[->Shares]", 0
-str_smb_hint_f:     db "Click [Scan] for LAN or [Shares] for Host.", 0
-str_smb_no_h:       db "No SMB servers found. Check Wi-Fi or Host.", 0
-str_smb_no_s:       db "No shares returned (check User/Pass).", 0
-str_smb_st_sav:     db "Saved SMB config to HackFS smb.cfg!", 0
-str_smb_st_got:     db "Downloaded file to local HackFS!", 0
-files_sel_idx:      dd 0
-files_scroll:       dd 0
-files_in_focus:     db 0
-files_fmt_arm:      db 0
-files_inst_arm:     db 0
-files_in_len:       dd 0
-files_in_buf:       times 36 db 0
-files_status_ptr:   dd str_fm_ready
-
-str_fm_ata:         db "ATA:", 0
-str_fm_fs_m:        db "HackFS: MOUNTED", 0
-str_fm_fs_u:        db "HackFS: UNFORMATTED", 0
-str_fm_fs_n:        db "HackFS: NO HDD", 0
-str_fm_mb_sep:      db " MB | ", 0
-str_fm_files_s:     db " files", 0
+str_smb_st_sav:     db "Saved SMB config to smb.cfg!", 0
+str_smb_st_got:     db "Copied file to HackFS!", 0
 
 str_fm_b_open:      db "Open", 0
-str_fm_b_new:       db "New", 0
 str_fm_b_del:       db "Del", 0
 str_fm_b_save:      db "SaveAll", 0
-str_fm_b_ref:       db "Refresh", 0
 str_fm_b_fmt:       db "Format", 0
 str_fm_b_conf:      db "CONFIRM?", 0
 str_fm_b_inst:      db "InstHDD", 0
 str_fm_b_icnf:      db "CONF HDD?", 0
-str_fm_new_hint:    db "+Enter", 0
-str_fm_inst_arm:    db "WARN: Click [CONF HDD?] to erase/install HDD0!", 0
-
-str_ft_sys:         db "SYS", 0
-str_ft_htm:         db "HTM", 0
-str_ft_txt:         db "TXT", 0
-str_ft_bmp:         db "BMP", 0
-str_ext_htm:        db ".htm", 0
-str_ext_html:       db ".html", 0
-str_ext_bmp:        db ".bmp", 0
-
-str_fm_unfmt_msg:   db "Click [Format] twice to initialize HackFS v1.", 0
-str_fm_ready:       db "Ready. Select a file and click [Open].", 0
-str_fm_saved:       db "Saved wifi.cfg, wacom.cal, calendar.dat, notes.txt", 0
-str_fm_ref:         db "Refreshed HackFS directory.", 0
-str_fm_arm:         db "WARNING: Click [CONFIRM?] to format HackFS!", 0
-str_fm_fmted:       db "HackFS formatted! Seeded welcome.txt & index.htm", 0
-str_fm_fmterr:      db "ERR: Format failed (no ATA drive?).", 0
-str_fm_created:     db "Created file on HackFS.", 0
-str_fm_del:         db "Deleted file from HackFS.", 0
-str_fm_nomnt:       db "ERR: HackFS not mounted (click Format).", 0
-str_fm_type:        db "Type a filename above first.", 0
-str_fm_opened_w:    db "Opened HTML file in Cyber Browser.", 0
-str_fm_opened_n:    db "Opened file in Notepad.", 0
-str_fm_opened_p:    db "Opened BMP image in Paintbrush.", 0
+str_fm_inst_arm:    db "WARN: Click [CONF HDD?] to install!", 0
+str_fm_unfmt_msg:   db "Click [Format] twice to init HackFS.", 0
+str_fm_ready:       db "Ready.", 0
+str_fm_saved:       db "Saved OS configs to HackFS.", 0
+str_fm_ref:         db "Refreshed.", 0
+str_fm_arm:         db "Click [CONFIRM?] to format HackFS!", 0
+str_fm_fmted:       db "HackFS formatted!", 0
+str_fm_fmterr:      db "ERR: Format failed.", 0
+str_fm_created:     db "Created file.", 0
+str_fm_del:         db "Deleted file.", 0
+str_fm_nomnt:       db "ERR: HackFS not mounted.", 0
+str_fm_type:        db "Type a filename first.", 0
+str_fm_opened_w:    db "Opened in Browser.", 0
+str_fm_opened_pkg:  db "Installed .hpk package!", 0
+str_fm_opened_n:    db "Opened in Notepad.", 0
+str_fm_opened_p:    db "Opened in Paintbrush.", 0
+str_fm_opened_a:    db "Playing in Media 95.", 0
+str_fm_opened_i:    db "Opened image in Browser.", 0
 str_fm_local_st:    db "HACKFS LOCAL", 0
-str_fm_err:         db "ERR: File operation failed.", 0
+str_fm_err:         db "ERR: File op failed.", 0
+str_fm_localimg_u:  db "about:localimg", 0
+str_fm_img_h1:      db "<html><head><title>", 0
+str_fm_img_h2:      db "</title></head><body><h3>", 0
+str_fm_img_h3:      db "</h3><p><img src=", 34, "about:localimg", 34, "></p></body></html>", 0

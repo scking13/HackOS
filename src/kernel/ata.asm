@@ -129,6 +129,10 @@ ata_select_drive:
     mov ecx, 40
     rep movsb
     mov byte [ata_present], 1
+    ; Suppress unused IRQ14/15 during PIO polling (nIEN = bit 1)
+    mov dx, [ata_ctrl]
+    mov al, 0x02
+    out dx, al
     popad
     stc
     ret
@@ -152,7 +156,10 @@ ata_try_drive:
     cmp al, 0xFF
     je .fail
 
-    ; Select drive & wait 400ns (4 alt-status reads)
+    ; Select drive, suppress IRQ (nIEN=0x02) & wait 400ns (4 alt-status reads)
+    mov dx, [ata_try_ctrl]
+    mov al, 0x02
+    out dx, al
     mov dx, [ata_try_base]
     add dx, 6
     mov al, [ata_try_id]
@@ -527,11 +534,18 @@ ata_write_sectors:
 
     ; Flush write cache (0xE7)
     call ata_wait_bsy
+    jnc .fail
     mov dx, [ata_base]
     add dx, 7
     mov al, ATA_CMD_CACHE_FLUSH
     out dx, al
     call ata_wait_bsy
+    jnc .fail
+    mov dx, [ata_base]
+    add dx, 7
+    in al, dx
+    test al, ATA_SR_ERR | ATA_SR_DF
+    jnz .fail
 
 .ok:
     popad

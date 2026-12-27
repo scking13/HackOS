@@ -133,8 +133,8 @@ gem_add_text:
     mov byte [edi], 0
     sub edi, GEMINI_BUF_ADDR
     mov [gem_log_len], edi
-    ; Auto-scroll to bottom
-    mov dword [gem_scroll], 0
+    ; Auto-scroll to bottom on next frame
+    mov byte [gem_auto_bot], 1
 .done:
     popad
     ret
@@ -583,90 +583,32 @@ gem_do_cut:
     popad
     ret
 
-; gem_do_paste:
-;   Key mode:    appends printable non-whitespace ASCII (33..126)
-;   Prompt mode: appends printable ASCII (32..126), turning '\n' into ' '
+; gem_do_paste: delegates to sys_clip_paste_at (NOSPACE in key mode, FOLD_NL in prompt)
 gem_do_paste:
     pushad
-    mov edx, [note_clip_len]
-    test edx, edx
-    jz .emp
-    mov esi, NOTE_CLIP_ADDR
+    cmp dword [note_clip_len], 0
+    je .emp
     cmp byte [gem_key_mode], 1
     jne .paste_pr
-
-    ; Key mode: skip spaces/tabs/CR/LF so pasted API keys stay clean
     mov edi, gem_key_buf
-    mov eax, [gem_key_len]
+    mov ebx, gem_key_len
+    xor edx, edx
     mov ecx, GEM_KEY_MAX - 1
-.kp_l:
-    test edx, edx
-    jz .kp_d
-    cmp eax, ecx
-    jae .kp_d
-    mov bl, [esi]
-    inc esi
-    dec edx
-    cmp bl, 33
-    jb .kp_l
-    cmp bl, 126
-    ja .kp_l
-    mov [edi + eax], bl
-    inc eax
-    jmp .kp_l
-.kp_d:
-    mov byte [edi + eax], 0
-    mov [gem_key_len], eax
-    mov dword [gem_status_ptr], str_gm_st_pasted
-    mov byte [gui_full_dirty], 1
-    popad
-    ret
-
+    mov eax, UI_LF_NOSPACE
+    call sys_clip_paste_at
+    jmp .ok
 .paste_pr:
     mov edi, gem_prompt_buf
-    mov eax, [gem_prompt_len]
+    mov ebx, gem_prompt_len
+    xor edx, edx
     mov ecx, GEM_PROMPT_MAX - 1
-.pp_l:
-    test edx, edx
-    jz .pp_d
-    cmp eax, ecx
-    jae .pp_d
-    mov bl, [esi]
-    inc esi
-    dec edx
-    cmp bl, 13
-    je .pp_l
-    cmp bl, 10
-    jne .pp_chk
-    ; Convert newline to space (avoid duplicate leading/consecutive space)
-    test eax, eax
-    jz .pp_l
-    cmp byte [edi + eax - 1], ' '
-    je .pp_l
-    mov bl, ' '
-    jmp .pp_store
-.pp_chk:
-    cmp bl, 9
-    jne .pp_rng
-    mov bl, ' '
-    jmp .pp_store
-.pp_rng:
-    cmp bl, 32
-    jb .pp_l
-    cmp bl, 126
-    ja .pp_l
-.pp_store:
-    mov [edi + eax], bl
-    inc eax
-    jmp .pp_l
-.pp_d:
-    mov byte [edi + eax], 0
-    mov [gem_prompt_len], eax
+    mov eax, UI_LF_FOLD_NL
+    call sys_clip_paste_at
+.ok:
     mov dword [gem_status_ptr], str_gm_st_pasted
     mov byte [gui_full_dirty], 1
     popad
     ret
-
 .emp:
     mov dword [gem_status_ptr], str_gm_st_empclip
     mov byte [gui_full_dirty], 1
@@ -753,19 +695,19 @@ gem_handle_key:
     je .do_paste
     cmp al, 0x01
     je .do_cpall
-    cmp al, 8
-    je .pr_bs
     cmp al, 10
     je .pr_send
-    cmp al, 0x83                        ; Up scroll
+    cmp al, 0x83                        ; Up scroll (earlier messages)
     je .sc_up
-    cmp al, 0x84                        ; Down scroll
+    cmp al, 0x84                        ; Down scroll (newer messages)
     je .sc_dn
-    cmp al, 32
-    jb .done
-    cmp al, 126
-    ja .done
-    jmp .pr_ins
+    mov edi, gem_prompt_buf
+    mov ebx, gem_prompt_len
+    xor edx, edx
+    mov ecx, GEM_PROMPT_MAX - 1
+    mov esi, UI_LF_NO_CLIP
+    call ui_line_key
+    jmp .done
 .do_copy:
     call gem_do_copy
     jmp .done
@@ -778,25 +720,6 @@ gem_handle_key:
 .do_cpall:
     call gem_copy_transcript
     jmp .done
-.pr_ins:
-    mov ecx, [gem_prompt_len]
-    cmp ecx, GEM_PROMPT_MAX - 1
-    jae .done
-    mov [gem_prompt_buf + ecx], al
-    inc ecx
-    mov byte [gem_prompt_buf + ecx], 0
-    mov [gem_prompt_len], ecx
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.pr_bs:
-    mov ecx, [gem_prompt_len]
-    test ecx, ecx
-    jz .done
-    dec ecx
-    mov byte [gem_prompt_buf + ecx], 0
-    mov [gem_prompt_len], ecx
-    mov byte [gui_full_dirty], 1
-    jmp .done
 .pr_send:
     cmp dword [gem_prompt_len], 0
     je .done
@@ -807,16 +730,22 @@ gem_handle_key:
     mov byte [gui_full_dirty], 1
     jmp .done
 .sc_up:
-    add dword [gem_scroll], 36
+    mov byte [gem_auto_bot], 0
+    cmp dword [gem_scroll], 36
+    jae .su_sub
+    mov dword [gem_scroll], 0
+    jmp .su_ok
+.su_sub:
+    sub dword [gem_scroll], 36
+.su_ok:
     mov byte [gui_full_dirty], 1
     jmp .done
 .sc_dn:
-    cmp dword [gem_scroll], 36
-    jae .sd_sub
-    mov dword [gem_scroll], 0
-    jmp .sd_ok
-.sd_sub:
-    sub dword [gem_scroll], 36
+    add dword [gem_scroll], 36
+    mov eax, [gem_max_scroll]
+    cmp [gem_scroll], eax
+    jbe .sd_ok
+    mov [gem_scroll], eax
 .sd_ok:
     mov byte [gui_full_dirty], 1
     jmp .done
@@ -832,36 +761,17 @@ gem_handle_key:
     je .do_paste
     cmp al, 0x01
     je .do_cpall
-    cmp al, 8
-    je .k_bs
     cmp al, 10
     je .k_save
-    cmp al, 32
-    jb .done
-    cmp al, 126
-    ja .done
-    jmp .k_ins
+    mov edi, gem_key_buf
+    mov ebx, gem_key_len
+    xor edx, edx
+    mov ecx, GEM_KEY_MAX - 1
+    mov esi, UI_LF_NO_CLIP | UI_LF_NOSPACE
+    call ui_line_key
+    jmp .done
 .k_esc:
     mov byte [gem_key_mode], 0
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.k_ins:
-    mov ecx, [gem_key_len]
-    cmp ecx, GEM_KEY_MAX - 1
-    jae .done
-    mov [gem_key_buf + ecx], al
-    inc ecx
-    mov byte [gem_key_buf + ecx], 0
-    mov [gem_key_len], ecx
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.k_bs:
-    mov ecx, [gem_key_len]
-    test ecx, ecx
-    jz .done
-    dec ecx
-    mov byte [gem_key_buf + ecx], 0
-    mov [gem_key_len], ecx
     mov byte [gui_full_dirty], 1
     jmp .done
 .k_save:
@@ -870,6 +780,17 @@ gem_handle_key:
     mov byte [gui_full_dirty], 1
 .done:
     popad
+    ret
+
+gem_clear_input:
+    cmp byte [gem_key_mode], 1
+    jne .gci_p
+    mov byte [gem_key_buf], 0
+    mov dword [gem_key_len], 0
+    ret
+.gci_p:
+    mov byte [gem_prompt_buf], 0
+    mov dword [gem_prompt_len], 0
     ret
 
 ; Handle client clicks at client-relative (EAX=cx, EBX=cy)
@@ -926,7 +847,14 @@ gem_handle_click:
     jl .done
     cmp eax, 522
     jge .chk_dn
-    add dword [gem_scroll], 36
+    mov byte [gem_auto_bot], 0
+    cmp dword [gem_scroll], 36
+    jae .gu_s
+    mov dword [gem_scroll], 0
+    jmp .gu_o
+.gu_s:
+    sub dword [gem_scroll], 36
+.gu_o:
     mov byte [gui_full_dirty], 1
     jmp .done
 .chk_dn:
@@ -934,12 +862,11 @@ gem_handle_click:
     jl .done
     cmp eax, 558
     jge .done
-    cmp dword [gem_scroll], 36
-    jae .gd_s
-    mov dword [gem_scroll], 0
-    jmp .gd_o
-.gd_s:
-    sub dword [gem_scroll], 36
+    add dword [gem_scroll], 36
+    mov eax, [gem_max_scroll]
+    cmp [gem_scroll], eax
+    jbe .gd_o
+    mov [gem_scroll], eax
 .gd_o:
     mov byte [gui_full_dirty], 1
     jmp .done
@@ -1169,10 +1096,10 @@ draw_client_gemini:
     mov eax, [cli_x]
     add eax, 14
     mov ebx, [gm_draw_y]
-    cmp ebx, [gm_bot_y]
-    jge .skip_msg_rest
     cmp ebx, [gm_top_y]
     jl .pfx_skip_draw
+    cmp ebx, [gm_bot_y]
+    jge .pfx_skip_draw
     push esi
     mov esi, edx
     call gfx_draw_string
@@ -1234,6 +1161,28 @@ draw_client_gemini:
     jne .skip_msg_rest
     jmp .msg_loop
 .msg_done:
+    mov eax, [gm_draw_y]
+    add eax, [gem_scroll]
+    sub eax, [gm_top_y]                 ; total_h
+    mov edx, [gm_bot_y]
+    sub edx, [gm_top_y]                 ; vis_h
+    sub eax, edx                        ; max_scroll
+    jns .gms_pos
+    xor eax, eax
+.gms_pos:
+    mov [gem_max_scroll], eax
+    cmp byte [gem_auto_bot], 1
+    jne .gms_clamp
+    mov byte [gem_auto_bot], 0
+    cmp [gem_scroll], eax
+    je .gms_clamp
+    mov [gem_scroll], eax
+    mov byte [gui_full_dirty], 1
+.gms_clamp:
+    cmp [gem_scroll], eax
+    jbe .prompt_bar
+    mov [gem_scroll], eax
+    mov byte [gui_full_dirty], 1
 
 .prompt_bar:
     ; Bottom prompt / API key input bar
@@ -1262,13 +1211,21 @@ draw_client_gemini:
     mov edi, 0x00FF2090
     call gfx_draw_string
     add eax, 16
+    ; Dynamic visible chars based on actual bar width (cli_w - 86 - 30)
+    mov ecx, [cli_w]
+    sub ecx, 116
+    cmp ecx, 64
+    jge .pv_ok
+    mov ecx, 64
+.pv_ok:
+    shr ecx, 3
     mov esi, gem_prompt_buf
     mov edx, [gem_prompt_len]
-    cmp edx, 56
+    cmp edx, ecx
     jbe .pi_d
     add esi, edx
-    sub esi, 56
-    mov edx, 56
+    sub esi, ecx
+    mov edx, ecx
 .pi_d:
     mov edi, 0x00E0F0FF
     call gfx_draw_string
@@ -1288,13 +1245,20 @@ draw_client_gemini:
     mov edi, 0x00FF2090
     call gfx_draw_string
     add eax, 64
+    mov ecx, [cli_w]
+    sub ecx, 164
+    cmp ecx, 64
+    jge .kv_ok
+    mov ecx, 64
+.kv_ok:
+    shr ecx, 3
     mov esi, gem_key_buf
     mov edx, [gem_key_len]
-    cmp edx, 48
+    cmp edx, ecx
     jbe .ki_d
     add esi, edx
-    sub esi, 48
-    mov edx, 48
+    sub esi, ecx
+    mov edx, ecx
 .ki_d:
     mov edi, 0x0050E890
     call gfx_draw_string
@@ -1351,6 +1315,8 @@ gem_prompt_len:     dd 0
 gem_model_idx:      dd 0
 gem_log_len:        dd 0
 gem_scroll:         dd 0
+gem_max_scroll:     dd 0
+gem_auto_bot:       db 1
 gem_req_len:        dd 0
 gem_status_ptr:     dd str_gm_st_nokey
 gem_js_dst:         dd 0

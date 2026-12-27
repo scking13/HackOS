@@ -95,6 +95,8 @@ h264_nal_to_rbsp:
 .cp:
     test ecx, ecx
     jz .done
+    cmp edi, H264_RBSP_BUF + 524284
+    jae .done
     lodsb
     dec ecx
     cmp edx, 2
@@ -324,9 +326,17 @@ h264_parse_sps_nal:
     call h264_read_bit                  ; gaps_in_frame_num_value_allowed_flag
     call h264_read_ue                   ; pic_width_in_mbs_minus1
     inc eax
+    cmp eax, 1
+    jb .err_res
+    cmp eax, 40
+    ja .err_res
     mov [h264_mb_w], eax
     call h264_read_ue                   ; pic_height_in_map_units_minus1
     inc eax
+    cmp eax, 1
+    jb .err_res
+    cmp eax, 30
+    ja .err_res
     mov [h264_mb_h], eax
     call h264_read_bit                  ; frame_mbs_only_flag
     test eax, eax
@@ -364,6 +374,8 @@ h264_parse_sps_nal:
     call h264_read_ue                   ; crop_right
     shl eax, 1
     add ebx, eax
+    cmp ebx, [h264_disp_w]
+    jae .err_res
     sub [h264_disp_w], ebx
     call h264_read_ue                   ; crop_top
     shl eax, 1
@@ -371,6 +383,8 @@ h264_parse_sps_nal:
     call h264_read_ue                   ; crop_bottom
     shl eax, 1
     add ebx, eax
+    cmp ebx, [h264_disp_h]
+    jae .err_res
     sub [h264_disp_h], ebx
 .sps_ok:
     mov byte [h264_sps_valid], 1
@@ -495,12 +509,17 @@ h264_parse_slice_hdr:
     call h264_read_bit                  ; ref_pic_list_modification_flag_l0
     test eax, eax
     jz .no_rplm
+    mov ecx, 32
 .rplm_l:
+    mov eax, [h264_bs_byte]
+    cmp eax, [h264_bs_end]
+    jae .no_rplm
     call h264_read_ue                   ; modification_of_pic_nums_idc
     cmp eax, 3
     je .no_rplm
     call h264_read_ue
-    jmp .rplm_l
+    dec ecx
+    jnz .rplm_l
 .no_rplm:
     ; dec_ref_pic_marking
     cmp byte [h264_nal_idc], 0
@@ -514,7 +533,11 @@ h264_parse_slice_hdr:
     call h264_read_bit                  ; adaptive_ref_pic_marking_mode_flag
     test eax, eax
     jz .no_drpm
+    mov ecx, 32
 .mmco_l:
+    mov eax, [h264_bs_byte]
+    cmp eax, [h264_bs_end]
+    jae .no_drpm
     call h264_read_ue
     test eax, eax
     jz .no_drpm
@@ -528,12 +551,15 @@ h264_parse_slice_hdr:
     je .mmco_1
     cmp eax, 6
     je .mmco_2
-    jmp .mmco_l
+    dec ecx
+    jnz .mmco_l
+    jmp .no_drpm
 .mmco_2:
     call h264_read_ue
 .mmco_1:
     call h264_read_ue
-    jmp .mmco_l
+    dec ecx
+    jnz .mmco_l
 .no_drpm:
     ; slice_qp_delta
     call h264_read_se

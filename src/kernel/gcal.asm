@@ -620,6 +620,7 @@ gcal_https_fetch:
     mov eax, [gcal_req_body_len]
     mov [gcal_cur_body_len], eax
     mov dword [gcal_hops], 4
+    mov byte [gcal_field_tmp], 0
 
 .hop_loop:
     ; Parse gcal_cur_url -> tls flag, port, gcal_host_buf, gcal_path_buf
@@ -666,6 +667,15 @@ gcal_https_fetch:
     mov byte [edi], 0
     cmp byte [gcal_host_buf], 0
     je .err_url
+    ; Strip Authorization/custom headers on cross-host redirect (including 307/308)
+    cmp byte [gcal_field_tmp], 0
+    je .gc_same_host
+    mov esi, gcal_host_buf
+    mov edi, gcal_field_tmp
+    call sys_str_eq_ci
+    jc .gc_same_host
+    mov dword [gcal_cur_hdrs], 0
+.gc_same_host:
 
     ; Optional :port
     cmp byte [esi], ':'
@@ -783,6 +793,10 @@ gcal_https_fetch:
 .follow_redir:
     dec dword [gcal_hops]
     jz .err_hops
+    mov esi, gcal_host_buf
+    mov edi, gcal_field_tmp
+    mov ecx, 63
+    call sys_copy_bounded
     call gcal_extract_location
     jnc .err_hops
 

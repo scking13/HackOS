@@ -7,6 +7,9 @@ PS2_STATUS  equ 0x64
 PS2_CMD     equ 0x64
 
 KBD_BUF_SIZE equ 64
+KMOD_SHIFT   equ 1
+KMOD_CTRL    equ 2
+KMOD_ALT     equ 4
 
 ps2_init:
     pushad
@@ -344,6 +347,22 @@ irq1_keyboard:
 .not_e0:
     mov bl, [kbd_e0]
     mov byte [kbd_e0], 0
+    ; Update live multi-key press/release state table for games (e.g. HackDOOM)
+    push eax
+    push ecx
+    movzx ecx, al
+    and ecx, 0x7F
+    test al, 0x80
+    setz al
+    test bl, bl
+    jnz .live_e0
+    mov [kbd_down + ecx], al
+    jmp .live_d
+.live_e0:
+    mov [kbd_e0_down + ecx], al
+.live_d:
+    pop ecx
+    pop eax
     ; Record raw event for Settings -> Hardware Buttons tester & remapper.
     ; Returns CF=1 if swallowed by [Learn] mode or matched an active binding.
     call btn_record_raw_event
@@ -353,9 +372,14 @@ irq1_keyboard:
     jne .normal_key
     ; Right Ctrl make / break
     cmp al, 0x1D
-    je .ctrl_down
+    je .rctrl_down
     cmp al, 0x9D
-    je .ctrl_up
+    je .rctrl_up
+    ; Right Alt make / break
+    cmp al, 0x38
+    je .ralt_down
+    cmp al, 0xB8
+    je .ralt_up
     ; Win keys (Left Win = 0x5B, Right Win = 0x5C) toggle Start Menu
     cmp al, 0x5B
     je .win_key
@@ -423,21 +447,21 @@ irq1_keyboard:
 
 .normal_key:
     cmp al, 0x2A                        ; Left Shift make
-    je .shift_down
+    je .lshift_down
     cmp al, 0x36                        ; Right Shift make
-    je .shift_down
+    je .rshift_down
     cmp al, 0xAA                        ; Left Shift break
-    je .shift_up
+    je .lshift_up
     cmp al, 0xB6                        ; Right Shift break
-    je .shift_up
-    cmp al, 0x1D                        ; Ctrl make
-    je .ctrl_down
-    cmp al, 0x9D                        ; Ctrl break
-    je .ctrl_up
-    cmp al, 0x38                        ; Alt make
-    je .alt_down
-    cmp al, 0xB8                        ; Alt break
-    je .alt_up
+    je .rshift_up
+    cmp al, 0x1D                        ; Left Ctrl make
+    je .lctrl_down
+    cmp al, 0x9D                        ; Left Ctrl break
+    je .lctrl_up
+    cmp al, 0x38                        ; Left Alt make
+    je .lalt_down
+    cmp al, 0xB8                        ; Left Alt break
+    je .lalt_up
     cmp al, 0x3A                        ; Caps Lock make
     je .toggle_caps
 
@@ -563,29 +587,70 @@ irq1_keyboard:
     cmp dl, [kbd_tail]
     je .mark_dirty
     mov [kbd_buf + esi], al
+    xor bl, bl
+    cmp byte [kbd_shift], 1
+    jne .pm_c
+    or bl, KMOD_SHIFT
+.pm_c:
+    cmp byte [kbd_ctrl], 1
+    jne .pm_a
+    or bl, KMOD_CTRL
+.pm_a:
+    cmp byte [kbd_alt], 1
+    jne .pm_s
+    or bl, KMOD_ALT
+.pm_s:
+    mov [kbd_mod_buf + esi], bl
     mov [kbd_head], dl
 
 .mark_dirty:
     mov byte [gui_full_dirty], 1
     jmp .eoi
 
-.shift_down:
-    mov byte [kbd_shift], 1
+.lshift_down:
+    or byte [kbd_shift_mask], 1
+    jmp .sync_shift
+.rshift_down:
+    or byte [kbd_shift_mask], 2
+    jmp .sync_shift
+.lshift_up:
+    and byte [kbd_shift_mask], ~1
+    jmp .sync_shift
+.rshift_up:
+    and byte [kbd_shift_mask], ~2
+.sync_shift:
+    cmp byte [kbd_shift_mask], 0
+    setne [kbd_shift]
     jmp .eoi
-.shift_up:
-    mov byte [kbd_shift], 0
+.lctrl_down:
+    or byte [kbd_ctrl_mask], 1
+    jmp .sync_ctrl
+.rctrl_down:
+    or byte [kbd_ctrl_mask], 2
+    jmp .sync_ctrl
+.lctrl_up:
+    and byte [kbd_ctrl_mask], ~1
+    jmp .sync_ctrl
+.rctrl_up:
+    and byte [kbd_ctrl_mask], ~2
+.sync_ctrl:
+    cmp byte [kbd_ctrl_mask], 0
+    setne [kbd_ctrl]
     jmp .eoi
-.ctrl_down:
-    mov byte [kbd_ctrl], 1
-    jmp .eoi
-.ctrl_up:
-    mov byte [kbd_ctrl], 0
-    jmp .eoi
-.alt_down:
-    mov byte [kbd_alt], 1
-    jmp .eoi
-.alt_up:
-    mov byte [kbd_alt], 0
+.lalt_down:
+    or byte [kbd_alt_mask], 1
+    jmp .sync_alt
+.ralt_down:
+    or byte [kbd_alt_mask], 2
+    jmp .sync_alt
+.lalt_up:
+    and byte [kbd_alt_mask], ~1
+    jmp .sync_alt
+.ralt_up:
+    and byte [kbd_alt_mask], ~2
+.sync_alt:
+    cmp byte [kbd_alt_mask], 0
+    setne [kbd_alt]
     jmp .eoi
 .toggle_caps:
     xor byte [kbd_caps], 1
@@ -598,11 +663,14 @@ irq1_keyboard:
     iretd
 
 ; kbd_pop_char: pops ASCII/special byte -> AL (CF=1 if char read)
+;   Also stores paired modifier byte (KMOD_SHIFT|KMOD_CTRL|KMOD_ALT) in [kbd_last_mods].
 kbd_pop_char:
     movzx eax, byte [kbd_tail]
     cmp al, [kbd_head]
     je .empty
     mov cl, [kbd_buf + eax]
+    mov ch, [kbd_mod_buf + eax]
+    mov [kbd_last_mods], ch
     inc eax
     and eax, KBD_BUF_SIZE - 1
     mov [kbd_tail], al
@@ -637,18 +705,23 @@ irq_ps2_cnt:    dd 0
 
 last_scancode:  db 0
 kbd_e0:         db 0
-kbd_shift:      db 0
-kbd_ctrl:       db 0
-kbd_alt:        db 0
-kbd_caps:       db 0
+kbd_shift_mask: db 0
+kbd_ctrl_mask:   db 0
+kbd_alt_mask:    db 0
+kbd_last_mods:   db 0
+kbd_shift:       db 0
+kbd_ctrl:        db 0
+kbd_alt:         db 0
+kbd_caps:        db 0
 alt_tab_pending: db 0
 start_menu_pending: db 0
 alt_f4_pending:  db 0
 run_dlg_pending: db 0
 perf_open_pending: db 0
-kbd_head:       db 0
-kbd_tail:       db 0
-kbd_buf:        times KBD_BUF_SIZE db 0
+kbd_head:        db 0
+kbd_tail:        db 0
+kbd_buf:         times KBD_BUF_SIZE db 0
+kbd_mod_buf:     times KBD_BUF_SIZE db 0
 
 scancode_norm:
     db 0,   27,  '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 8,   9

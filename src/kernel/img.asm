@@ -10,7 +10,7 @@
 ; stored in IMG_CACHE_PIXELS (8 slots x 256 KB, auto-downscaled <= 320x200).
 ; ============================================================================
 
-IMG_MAX_SLOTS       equ 8
+IMG_MAX_SLOTS       equ 16
 IMG_SLOT_PIX_SZ     equ 262144          ; 256 KB (max 65,536 pixels)
 IMG_MAX_W           equ 320
 IMG_MAX_H           equ 200
@@ -181,7 +181,7 @@ img_decode_into_slot:
     stc
     ret
 
-; Compute integer downscale step for (EAX=src_w, EBX=src_h) so dst <= 320x200
+; Compute integer downscale step for (EAX=src_w, EBX=src_h) so dst <= img_cap_w x img_cap_h
 ; Sets [img_scale], [img_dst_w], [img_dst_h]
 img_calc_scale:
     push eax
@@ -193,13 +193,13 @@ img_calc_scale:
     mov eax, [esp + 12]                 ; src_w
     xor edx, edx
     div ecx
-    cmp eax, IMG_MAX_W
+    cmp eax, [img_cap_w]
     ja .inc_s
     mov [img_dst_w], eax
     mov eax, [esp + 8]                  ; src_h
     xor edx, edx
     div ecx
-    cmp eax, IMG_MAX_H
+    cmp eax, [img_cap_h]
     ja .inc_s
     mov [img_dst_h], eax
     mov [img_scale], ecx
@@ -2574,6 +2574,158 @@ img_selftest:
     popad
     ret
 
+; ----------------------------------------------------------------------------
+; img_decode_jpeg_to_buf: decode Baseline JPEG straight into caller ARGB buffer
+;   Input:  ESI=jpg_bytes, ECX=jpg_len, EDI=dst_argb, EAX=max_w, EBX=max_h
+;   Output: CF=1 on OK, EAX=out_w, EBX=out_h
+; ----------------------------------------------------------------------------
+img_decode_jpeg_to_buf:
+    pushad
+    mov [img_tmp_slot + IS_PIX], edi
+    mov dword [img_tmp_slot + IS_W], 0
+    mov dword [img_tmp_slot + IS_H], 0
+    mov byte [img_tmp_slot + IS_USED], 1
+    mov byte [img_tmp_slot + IS_OK], 0
+    mov dword [img_cur_slot], img_tmp_slot
+    mov [img_cap_w], eax
+    mov [img_cap_h], ebx
+    call img_decode_jpeg
+    mov dword [img_cap_w], IMG_MAX_W
+    mov dword [img_cap_h], IMG_MAX_H
+    jnc .fail
+    mov byte [img_tmp_slot + IS_OK], 1
+    popad
+    mov eax, [img_tmp_slot + IS_W]
+    mov ebx, [img_tmp_slot + IS_H]
+    stc
+    ret
+.fail:
+    popad
+    xor eax, eax
+    xor ebx, ebx
+    clc
+    ret
+
+; ----------------------------------------------------------------------------
+; img_gunzip: RFC 1952 gzip decompressor using img_inflate
+;   Input:  ESI=src, ECX=src_len, EDI=dst, EDX=dst_max
+;   Output: CF=1 on OK, EAX=out_len
+; ----------------------------------------------------------------------------
+img_gunzip:
+    pushad
+    cmp ecx, 18                         ; 10B hdr + 8B trailer minimum
+    jb .fail
+    cmp byte [esi + 0], 0x1F
+    jne .fail
+    cmp byte [esi + 1], 0x8B
+    jne .fail
+    cmp byte [esi + 2], 0x08            ; DEFLATE method
+    jne .fail
+    mov bl, [esi + 3]                   ; FLG byte
+    lea ebp, [esi + ecx - 8]            ; end of compressed stream (before CRC32+ISIZE)
+    add esi, 10                         ; skip fixed 10B header
+    cmp esi, ebp
+    jae .fail
+
+    ; FEXTRA (0x04)
+    test bl, 0x04
+    jz .chk_fname
+    lea eax, [esi + 2]
+    cmp eax, ebp
+    ja .fail
+    movzx eax, word [esi]
+    add esi, 2
+    add esi, eax
+    cmp esi, ebp
+    jae .fail
+
+.chk_fname:
+    ; FNAME (0x08): NUL-terminated string
+    test bl, 0x08
+    jz .chk_fcomment
+.fn_l:
+    cmp esi, ebp
+    jae .fail
+    lodsb
+    test al, al
+    jnz .fn_l
+
+.chk_fcomment:
+    ; FCOMMENT (0x10): NUL-terminated string
+    test bl, 0x10
+    jz .chk_fhcrc
+.fc_l:
+    cmp esi, ebp
+    jae .fail
+    lodsb
+    test al, al
+    jnz .fc_l
+
+.chk_fhcrc:
+    ; FHCRC (0x02): 2-byte header CRC16
+    test bl, 0x02
+    jz .inflate_go
+    add esi, 2
+    cmp esi, ebp
+    jae .fail
+
+.inflate_go:
+    mov ecx, ebp
+    sub ecx, esi                        ; deflate payload length
+    call img_inflate
+    jnc .fail
+    mov [img_gz_out_len], eax
+    popad
+    mov eax, [img_gz_out_len]
+    stc
+    ret
+.fail:
+    popad
+    xor eax, eax
+    clc
+    ret
+
+; ----------------------------------------------------------------------------
+; img_inflate_zlib: RFC 1950 zlib stream decompressor (Content-Encoding: deflate)
+;   Input:  ESI=src, ECX=src_len, EDI=dst, EDX=dst_max
+;   Output: CF=1 on OK, EAX=out_len
+; ----------------------------------------------------------------------------
+img_inflate_zlib:
+    pushad
+    cmp ecx, 6
+    jb .fail
+    ; Check optional 2-byte zlib header (CMF low nibble == 8, (CMF*256+FLG)%31 == 0)
+    mov al, [esi + 0]
+    and al, 0x0F
+    cmp al, 8
+    jne .raw_deflate
+    movzx eax, byte [esi + 0]
+    shl eax, 8
+    movzx ebx, byte [esi + 1]
+    or eax, ebx
+    push edx
+    xor edx, edx
+    mov ebx, 31
+    div ebx
+    test edx, edx
+    pop edx
+    jnz .raw_deflate
+    add esi, 2
+    sub ecx, 6                          ; strip 2B hdr + 4B adler32
+.raw_deflate:
+    call img_inflate
+    jnc .fail
+    mov [img_gz_out_len], eax
+    popad
+    mov eax, [img_gz_out_len]
+    stc
+    ret
+.fail:
+    popad
+    xor eax, eax
+    clc
+    ret
+
 ; ============================================================================
 ; Image State & RFC 1951 Tables
 ; ============================================================================
@@ -2582,6 +2734,10 @@ img_cur_slot:       dd 0
 img_scale:          dd 1
 img_dst_w:          dd 0
 img_dst_h:          dd 0
+img_cap_w:          dd IMG_MAX_W
+img_cap_h:          dd IMG_MAX_H
+img_gz_out_len:     dd 0
+img_tmp_slot:       times IMG_SLOT_SZ db 0
 
 str_ast_gif:        db "about:logo.gif", 0
 str_ast_png:        db "about:badge.png", 0

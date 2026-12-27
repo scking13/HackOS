@@ -977,6 +977,12 @@ aes128_decrypt_block:
 ; Output: CF=1 if IV matches 0xA6A6A6A6A6A6A6A6
 aes128_key_unwrap:
     pushad
+    cmp ecx, 16
+    jb .fail
+    cmp ecx, 176                        ; protect 168 B kw_r buffer
+    ja .fail
+    test ecx, 7
+    jnz .fail
     mov [kw_out], edi
     call aes128_expand_key
     mov eax, ecx

@@ -48,4 +48,9 @@ fi
 echo "[4/4] Verifying local health endpoint..."
 sleep 1
 curl -fsS "http://127.0.0.1:${PORT}/ping"
+curl -fsS "http://127.0.0.1:${PORT}/web/ping" || true
+echo ""
+echo "Optional: for full Chromium modern-web rendering in HackOS Browser [Mod], run:"
+echo "  python3 -m pip install playwright pillow && playwright install chromium"
+echo "  sudo systemctl restart barnmedia-stream.service"
 echo "Installed OK! On HackOS Terminal run: barn host <skserver-ip>:${PORT}"

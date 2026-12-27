@@ -1242,6 +1242,11 @@ perf_app_ram_kb:
     dd 512      ; 9: Greenhouse Telemetry
     dd 64       ; 10: Performance Monitor
     dd 3584     ; 11: Media Player 95 (DMA + file/PCM/MP3 arenas)
+    dd 4096     ; 12: HackDOOM (4 MB raycaster arena)
+    dd 2048     ; 13: Dynamic Pkg Slot 0
+    dd 2048     ; 14: Dynamic Pkg Slot 1
+    dd 2048     ; 15: Dynamic Pkg Slot 2
+    dd 2048     ; 16: Dynamic Pkg Slot 3
 
 str_pf_t0:       db "CPU & RAM", 0
 str_pf_t1:       db "Programs", 0

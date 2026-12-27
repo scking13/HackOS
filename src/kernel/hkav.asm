@@ -94,6 +94,8 @@ hkav_url_encode:
     push eax
     push ebx
 .l:
+    cmp edi, hkav_req_buf + 476
+    jae .done
     lodsb
     test al, al
     jz .done
@@ -364,30 +366,32 @@ hkav_http_browse:
     jnc .fail
 
     mov edi, hkav_req_buf
+    mov ebp, hkav_req_buf + 510
     cmp byte [esi], 0
     jne .do_br
     mov esi, str_hkav_shares_req
-    call copy_z_adv
+    call sys_append_bounded
     jmp .hdr
 .do_br:
     push esi
     push edx
     mov esi, str_hkav_browse_req
-    call copy_z_adv
+    call sys_append_bounded
     pop edx
     pop esi
     call hkav_url_encode
     mov esi, str_hkav_q_path
-    call copy_z_adv
+    call sys_append_bounded
     mov esi, edx
     call hkav_url_encode
     mov esi, str_hkav_http10
-    call copy_z_adv
+    call sys_append_bounded
 .hdr:
     mov esi, [hkav_host_ptr]
-    call copy_z_adv
+    call sys_append_bounded
     mov esi, str_hkav_hdr_end
-    call copy_z_adv
+    call sys_append_bounded
+    mov byte [edi], 0
     mov ecx, edi
     sub ecx, hkav_req_buf
     mov esi, hkav_req_buf
@@ -676,24 +680,25 @@ hkav_open_stream:
 
     ; Build URL-encoded GET /stream?share=...&path=...&w=...&fps=...&t=...&mode=...
     mov edi, hkav_req_buf
+    mov ebp, hkav_req_buf + 510
     mov esi, str_hkav_strm_req
-    call copy_z_adv
+    call sys_append_bounded
     mov esi, hkav_cur_share
     call hkav_url_encode
     mov esi, str_hkav_q_path
-    call copy_z_adv
+    call sys_append_bounded
     mov esi, hkav_cur_path
     call hkav_url_encode
     mov esi, str_hkav_q_w
-    call copy_z_adv
+    call sys_append_bounded
     mov eax, [barn_quality_w]
     call hkav_append_dec
     mov esi, str_hkav_q_fps
-    call copy_z_adv
+    call sys_append_bounded
     mov eax, [barn_fps]
     call hkav_append_dec
     mov esi, str_hkav_q_t
-    call copy_z_adv
+    call sys_append_bounded
     mov eax, [hkav_seek_sec]
     call hkav_append_dec
     mov esi, str_hkav_q_mode_av
@@ -701,11 +706,12 @@ hkav_open_stream:
     jne .md_ok
     mov esi, str_hkav_q_mode_aud
 .md_ok:
-    call copy_z_adv
+    call sys_append_bounded
     mov esi, [hkav_host_ptr]
-    call copy_z_adv
+    call sys_append_bounded
     mov esi, str_hkav_hdr_end
-    call copy_z_adv
+    call sys_append_bounded
+    mov byte [edi], 0
 
     mov ecx, edi
     sub ecx, hkav_req_buf

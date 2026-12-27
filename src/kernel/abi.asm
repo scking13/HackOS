@@ -1,0 +1,1158 @@
+; ============================================================================
+; HackOS Kernel - Free-List System Heap & HackABI v1 (cdecl) Jump Table
+; ============================================================================
+; Provides Tier 2-ready dynamic memory allocation (alloc/free/realloc) at
+; SYS_HEAP_BASE (0x06000000+) and a versioned cdecl ABI table ("HABI", v1, 40
+; entries) passed to every loaded HXA1 and ELF32 package.
+; ============================================================================
+
+HEAP_MAGIC_USED equ 0x4B4C4248          ; "HBLK"
+HEAP_MAGIC_FREE equ 0x45524648          ; "HFRE"
+HEAP_HDR_SZ     equ 16
+
+; ----------------------------------------------------------------------------
+; heap_init: initializes doubly-linked first-fit free list at SYS_HEAP_BASE
+; ----------------------------------------------------------------------------
+heap_init:
+    pushad
+    mov dword [heap_ready], 0
+    mov dword [heap_head], 0
+    mov dword [heap_end], 0
+
+    mov eax, [BOOTINFO_ADDR + BI_MEM_KB]
+    cmp eax, 1024
+    jae .mem_ok
+    mov eax, 65536                      ; safe 64 MB fallback
+.mem_ok:
+    ; Convert KB to bytes, cap at 512 MB (0x20000000)
+    cmp eax, 0x00080000
+    jbe .cap_ok
+    mov eax, 0x00080000
+.cap_ok:
+    shl eax, 10                         ; end = mem_kb * 1024
+
+    ; Clamp below LFB if mapped above SYS_HEAP_BASE
+    mov ebx, [BOOTINFO_ADDR + BI_FB_ADDR]
+    cmp ebx, SYS_HEAP_BASE
+    jbe .fb_ok
+    cmp ebx, eax
+    jae .fb_ok
+    mov eax, ebx
+.fb_ok:
+    ; Align end down to 16 bytes
+    and eax, ~15
+    mov ebx, SYS_HEAP_BASE + 0x10000    ; need at least 64 KB
+    cmp eax, ebx
+    jbe .done
+
+    mov [heap_end], eax
+    mov dword [heap_head], SYS_HEAP_BASE
+    sub eax, SYS_HEAP_BASE + HEAP_HDR_SZ
+    mov edi, SYS_HEAP_BASE
+    mov dword [edi + 0], HEAP_MAGIC_FREE
+    mov [edi + 4], eax                  ; payload size
+    mov dword [edi + 8], 0              ; next
+    mov dword [edi + 12], 0             ; prev
+    mov dword [heap_ready], 1
+.done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; sys_alloc(u32 size) -> void* (cdecl)
+; ----------------------------------------------------------------------------
+sys_alloc:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    push edi
+
+    cmp dword [heap_ready], 1
+    jne .fail
+    mov eax, [ebp + 8]                  ; requested size
+    test eax, eax
+    jnz .nz
+    mov eax, 16
+.nz:
+    add eax, 15
+    and eax, ~15                        ; align up to 16 B
+    mov ebx, eax                        ; ebx = aligned size
+
+    mov esi, [heap_head]
+.scan:
+    test esi, esi
+    jz .fail
+    cmp dword [esi + 0], HEAP_MAGIC_FREE
+    jne .next
+    mov ecx, [esi + 4]                  ; block payload size
+    cmp ecx, ebx
+    jb .next
+
+    ; Found fit! Split if remainder >= HEAP_HDR_SZ + 16 (32 B)
+    mov edx, ecx
+    sub edx, ebx
+    cmp edx, HEAP_HDR_SZ + 16
+    jb .no_split
+
+    lea edi, [esi + HEAP_HDR_SZ]
+    add edi, ebx                        ; edi = new free block header
+    sub edx, HEAP_HDR_SZ                ; new block payload size
+    mov dword [edi + 0], HEAP_MAGIC_FREE
+    mov [edi + 4], edx
+    mov eax, [esi + 8]                  ; old next
+    mov [edi + 8], eax
+    mov [edi + 12], esi                 ; prev = cur
+    test eax, eax
+    jz .no_fix_n
+    mov [eax + 12], edi                 ; old_next->prev = new
+.no_fix_n:
+    mov [esi + 8], edi                  ; cur->next = new
+    mov [esi + 4], ebx                  ; cur->size = req
+
+.no_split:
+    mov dword [esi + 0], HEAP_MAGIC_USED
+    lea eax, [esi + HEAP_HDR_SZ]
+    jmp .done
+
+.next:
+    mov esi, [esi + 8]
+    jmp .scan
+
+.fail:
+    xor eax, eax
+.done:
+    pop edi
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+; ----------------------------------------------------------------------------
+; sys_free(void* ptr) -> void (cdecl)
+; ----------------------------------------------------------------------------
+sys_free:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    push edi
+
+    cmp dword [heap_ready], 1
+    jne .done
+    mov eax, [ebp + 8]
+    test eax, eax
+    jz .done
+    cmp eax, SYS_HEAP_BASE + HEAP_HDR_SZ
+    jb .done
+    cmp eax, [heap_end]
+    jae .done
+
+    lea esi, [eax - HEAP_HDR_SZ]
+    cmp dword [esi + 0], HEAP_MAGIC_USED
+    jne .done
+    mov dword [esi + 0], HEAP_MAGIC_FREE
+
+    ; Coalesce with next block if free
+    mov edi, [esi + 8]
+    test edi, edi
+    jz .chk_prev
+    cmp dword [edi + 0], HEAP_MAGIC_FREE
+    jne .chk_prev
+    mov eax, [edi + 4]
+    add eax, HEAP_HDR_SZ
+    add [esi + 4], eax
+    mov eax, [edi + 8]
+    mov [esi + 8], eax
+    test eax, eax
+    jz .chk_prev
+    mov [eax + 12], esi
+
+.chk_prev:
+    mov edi, [esi + 12]
+    test edi, edi
+    jz .done
+    cmp dword [edi + 0], HEAP_MAGIC_FREE
+    jne .done
+    mov eax, [esi + 4]
+    add eax, HEAP_HDR_SZ
+    add [edi + 4], eax
+    mov eax, [esi + 8]
+    mov [edi + 8], eax
+    test eax, eax
+    jz .done
+    mov [eax + 12], edi
+
+.done:
+    pop edi
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+; ----------------------------------------------------------------------------
+; sys_realloc(void* ptr, u32 new_size) -> void* (cdecl)
+; ----------------------------------------------------------------------------
+sys_realloc:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    push edi
+
+    mov eax, [ebp + 8]                  ; ptr
+    mov ecx, [ebp + 12]                 ; new_size
+    test eax, eax
+    jnz .chk_zero
+    push ecx
+    call sys_alloc
+    add esp, 4
+    jmp .done
+
+.chk_zero:
+    test ecx, ecx
+    jnz .do_re
+    push eax
+    call sys_free
+    add esp, 4
+    xor eax, eax
+    jmp .done
+
+.do_re:
+    cmp eax, SYS_HEAP_BASE + HEAP_HDR_SZ
+    jb .fail
+    cmp eax, [heap_end]
+    jae .fail
+    lea esi, [eax - HEAP_HDR_SZ]
+    cmp dword [esi + 0], HEAP_MAGIC_USED
+    jne .fail
+    mov ebx, [esi + 4]                  ; old payload size
+    cmp ebx, ecx
+    jae .done                           ; already fits!
+
+    ; Allocate new block, copy old bytes, free old block
+    push ebx
+    push eax
+    push ecx
+    call sys_alloc
+    add esp, 4
+    pop esi                             ; old ptr
+    pop ecx                             ; old size
+    test eax, eax
+    jz .done
+    push eax
+    mov edi, eax
+    rep movsb
+    push esi
+    pop esi
+    pop eax
+    push eax
+    push dword [ebp + 8]
+    call sys_free
+    add esp, 4
+    pop eax
+    jmp .done
+
+.fail:
+    xor eax, eax
+.done:
+    pop edi
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+; ----------------------------------------------------------------------------
+; sys_mem_stats(u32* out_used, u32* out_free) -> void (cdecl)
+; ----------------------------------------------------------------------------
+sys_mem_stats:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    push edi
+
+    xor eax, eax                        ; used
+    xor ebx, ebx                        ; free
+    cmp dword [heap_ready], 1
+    jne .store
+    mov esi, [heap_head]
+.l:
+    test esi, esi
+    jz .store
+    cmp dword [esi + 0], HEAP_MAGIC_USED
+    jne .cf
+    add eax, [esi + 4]
+    jmp .nx
+.cf:
+    cmp dword [esi + 0], HEAP_MAGIC_FREE
+    jne .store
+    add ebx, [esi + 4]
+.nx:
+    mov esi, [esi + 8]
+    jmp .l
+
+.store:
+    mov edi, [ebp + 8]
+    test edi, edi
+    jz .nf
+    mov [edi], eax
+.nf:
+    mov edi, [ebp + 12]
+    test edi, edi
+    jz .done
+    mov [edi], ebx
+.done:
+    pop edi
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+; ============================================================================
+; HackABI v1 Jump Table ("HABI", version=1, count=40)
+; ============================================================================
+align 4
+hack_abi_table:
+    db "HABI"                           ; +0x00 magic
+    dw 1                                ; +0x04 version
+    dw 40                               ; +0x06 count
+    dd abi_ticks_ms                     ;  0
+    dd abi_uptime_sec                   ;  1
+    dd abi_rtc_get                      ;  2
+    dd abi_sleep_ms                     ;  3
+    dd abi_theme_color                  ;  4
+    dd abi_screen_info                  ;  5
+    dd abi_request_redraw               ;  6
+    dd abi_sys_info                     ;  7
+    dd sys_alloc                        ;  8
+    dd sys_free                         ;  9
+    dd sys_realloc                      ; 10
+    dd sys_mem_stats                    ; 11
+    dd abi_gfx_fill_rect                ; 12
+    dd abi_gfx_rect_outline             ; 13
+    dd abi_gfx_hline                    ; 14
+    dd abi_gfx_vline                    ; 15
+    dd abi_gfx_draw_line                ; 16
+    dd abi_gfx_draw_string              ; 17
+    dd abi_gfx_draw_string_trunc        ; 18
+    dd abi_gfx_blit_argb                ; 19
+    dd abi_gfx_blit_argb_scaled         ; 20
+    dd abi_ui_draw_btn                  ; 21
+    dd abi_ui_draw_panel                ; 22
+    dd abi_ui_draw_status_bar           ; 23
+    dd abi_win_get_client               ; 24
+    dd abi_win_set_title                ; 25
+    dd abi_win_close                    ; 26
+    dd abi_term_print                   ; 27
+    dd abi_term_flush                   ; 28
+    dd abi_clip_get                     ; 29
+    dd abi_clip_set                     ; 30
+    dd abi_fs_read                      ; 31
+    dd abi_fs_write                     ; 32
+    dd abi_fs_delete                    ; 33
+    dd abi_fs_stat                      ; 34
+    dd abi_fs_list                      ; 35
+    dd abi_http_get                     ; 36
+    dd abi_sha256                       ; 37
+    dd abi_sound_beep                   ; 38
+    dd abi_audio_play_mem               ; 39
+
+; --- System ---
+abi_ticks_ms:
+    mov eax, [pit_ticks]
+    imul eax, 10
+    ret
+
+abi_uptime_sec:
+    mov eax, [uptime_secs]
+    ret
+
+; abi_rtc_get(HackRTC* out)
+abi_rtc_get:
+    mov edx, [esp + 4]
+    test edx, edx
+    jz .d
+    mov ax, [rtc_year]
+    mov [edx + 0], ax
+    mov al, [rtc_month]
+    mov [edx + 2], al
+    mov al, [rtc_day]
+    mov [edx + 3], al
+    mov al, [rtc_hour]
+    mov [edx + 4], al
+    mov al, [rtc_min]
+    mov [edx + 5], al
+    mov al, [rtc_sec]
+    mov [edx + 6], al
+    mov byte [edx + 7], 0
+.d:
+    ret
+
+; abi_sleep_ms(u32 ms)
+abi_sleep_ms:
+    push ebp
+    mov ebp, esp
+    push ebx
+    mov eax, [ebp + 8]
+    xor edx, edx
+    mov ecx, 10
+    div ecx
+    test eax, eax
+    jnz .go
+    mov eax, 1
+.go:
+    mov ebx, [pit_ticks]
+    add ebx, eax
+.l:
+    call ac97_poll
+    call net_poll_idle
+    mov eax, [pit_ticks]
+    sub eax, ebx
+    jns .done
+    hlt
+    jmp .l
+.done:
+    pop ebx
+    pop ebp
+    ret
+
+; abi_theme_color(u32 idx) -> ARGB
+abi_theme_color:
+    mov eax, [esp + 4]
+    cmp eax, 33
+    jb .ok
+    mov eax, 0x00FFFFFF
+    ret
+.ok:
+    mov eax, [thm_desktop + eax*4]
+    ret
+
+; abi_screen_info(int* w, int* h, int* bpp)
+abi_screen_info:
+    mov ecx, [esp + 4]
+    test ecx, ecx
+    jz .s1
+    mov eax, [screen_w]
+    mov [ecx], eax
+.s1:
+    mov ecx, [esp + 8]
+    test ecx, ecx
+    jz .s2
+    mov eax, [screen_h]
+    mov [ecx], eax
+.s2:
+    mov ecx, [esp + 12]
+    test ecx, ecx
+    jz .d
+    mov eax, [fb_bpp]
+    mov [ecx], eax
+.d:
+    ret
+
+abi_request_redraw:
+    mov byte [gui_full_dirty], 1
+    ret
+
+; abi_sys_info(u32 key)
+abi_sys_info:
+    mov eax, [esp + 4]
+    cmp eax, 0
+    jne .k1
+    mov eax, [BOOTINFO_ADDR + BI_MEM_KB]
+    ret
+.k1:
+    cmp eax, 1
+    jne .k2
+    mov eax, 1                          ; HackABI v1
+    ret
+.k2:
+    cmp eax, 2
+    jne .k3
+    call net_has_link
+    mov eax, 0
+    jnc .ret
+    mov eax, 1
+.ret:
+    ret
+.k3:
+    cmp eax, 3
+    jne .k4
+    movzx eax, byte [fs_mounted]
+    ret
+.k4:
+    xor eax, eax
+    ret
+
+; --- Graphics & UI ---
+abi_gfx_fill_rect:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    mov eax, [ebp + 8]
+    mov ebx, [ebp + 12]
+    mov ecx, [ebp + 16]
+    mov edx, [ebp + 20]
+    mov esi, [ebp + 24]
+    call gfx_fill_rect
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+abi_gfx_rect_outline:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    mov eax, [ebp + 8]
+    mov ebx, [ebp + 12]
+    mov ecx, [ebp + 16]
+    mov edx, [ebp + 20]
+    mov esi, [ebp + 24]
+    call gfx_rect_outline
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+abi_gfx_hline:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    mov eax, [ebp + 8]
+    mov ebx, [ebp + 12]
+    mov ecx, [ebp + 16]
+    mov esi, [ebp + 20]
+    call gfx_hline
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+abi_gfx_vline:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    mov eax, [ebp + 8]
+    mov ebx, [ebp + 12]
+    mov edx, [ebp + 16]
+    mov esi, [ebp + 20]
+    call gfx_vline
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+abi_gfx_draw_line:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    mov eax, [ebp + 8]
+    mov ebx, [ebp + 12]
+    mov ecx, [ebp + 16]
+    mov edx, [ebp + 20]
+    mov esi, [ebp + 24]
+    call gfx_draw_line
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+abi_gfx_draw_string:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    push edi
+    mov eax, [ebp + 8]
+    mov ebx, [ebp + 12]
+    mov esi, [ebp + 16]
+    mov edi, [ebp + 20]
+    test esi, esi
+    jz .d
+    call gfx_draw_string
+.d:
+    pop edi
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+abi_gfx_draw_string_trunc:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    push edi
+    mov eax, [ebp + 8]
+    mov ebx, [ebp + 12]
+    mov esi, [ebp + 16]
+    mov edi, [ebp + 20]
+    mov ecx, [ebp + 24]
+    test esi, esi
+    jz .d
+    call gfx_draw_string_trunc
+.d:
+    pop edi
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+; abi_gfx_blit_argb(dx, dy, w, h, src_argb)
+abi_gfx_blit_argb:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    mov eax, [ebp + 8]
+    mov ebx, [ebp + 12]
+    mov ecx, [ebp + 16]
+    mov edx, [ebp + 20]
+    mov esi, [ebp + 24]
+    test esi, esi
+    jz .d
+    call gfx_blit_argb_clipped
+.d:
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+; abi_gfx_blit_argb_scaled(src, sw, sh, dx, dy, dw, dh)
+abi_gfx_blit_argb_scaled:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    mov esi, [ebp + 8]
+    test esi, esi
+    jz .d
+    mov eax, [ebp + 12]
+    mov [gfx_bs_sw], eax
+    mov eax, [ebp + 16]
+    mov [gfx_bs_sh], eax
+    mov eax, [ebp + 20]
+    mov ebx, [ebp + 24]
+    mov ecx, [ebp + 28]
+    mov edx, [ebp + 32]
+    call gfx_blit_argb_scaled
+.d:
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+; abi_ui_draw_btn(cx, cy, w, h, label, flags)
+abi_ui_draw_btn:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    push edi
+    mov eax, [ebp + 8]
+    mov ebx, [ebp + 12]
+    mov ecx, [ebp + 16]
+    mov edx, [ebp + 20]
+    mov esi, [ebp + 24]
+    mov edi, [ebp + 28]
+    test esi, esi
+    jz .d
+    call ui_draw_btn
+.d:
+    pop edi
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+; abi_ui_draw_panel(cx, cy, w, h)
+abi_ui_draw_panel:
+    push ebp
+    mov ebp, esp
+    push ebx
+    mov eax, [ebp + 8]
+    mov ebx, [ebp + 12]
+    mov ecx, [ebp + 16]
+    mov edx, [ebp + 20]
+    call ui_draw_panel
+    pop ebx
+    pop ebp
+    ret
+
+; abi_ui_draw_status_bar(left_text, right_text)
+abi_ui_draw_status_bar:
+    push ebp
+    mov ebp, esp
+    push esi
+    push edi
+    mov esi, [ebp + 8]
+    mov edi, [ebp + 12]
+    call ui_draw_status_bar
+    pop edi
+    pop esi
+    pop ebp
+    ret
+
+; --- Window ---
+; abi_win_get_client(slot_id, *cx, *cy, *cw, *ch)
+abi_win_get_client:
+    push ebp
+    mov ebp, esp
+    push esi
+    push edi
+    mov eax, [ebp + 8]
+    cmp eax, APP_SLOT_CNT
+    jae .fail
+    add eax, WIN_PKG_0
+    imul esi, eax, WIN_STRUCT_SZ
+    add esi, win_table
+
+    mov edi, [ebp + 12]
+    test edi, edi
+    jz .c1
+    mov eax, [esi + WF_X]
+    add eax, WIN_FRAME
+    mov [edi], eax
+.c1:
+    mov edi, [ebp + 16]
+    test edi, edi
+    jz .c2
+    mov eax, [esi + WF_Y]
+    add eax, WIN_CLIENT_DY
+    mov [edi], eax
+.c2:
+    mov edi, [ebp + 20]
+    test edi, edi
+    jz .c3
+    mov eax, [esi + WF_W]
+    sub eax, WIN_FRAME * 2
+    mov [edi], eax
+.c3:
+    mov edi, [ebp + 24]
+    test edi, edi
+    jz .ok
+    mov eax, [esi + WF_H]
+    sub eax, WIN_CLIENT_DY + WIN_FRAME
+    mov [edi], eax
+.ok:
+    xor eax, eax
+    jmp .done
+.fail:
+    mov eax, -1
+.done:
+    pop edi
+    pop esi
+    pop ebp
+    ret
+
+; abi_win_set_title(slot_id, const char* title)
+abi_win_set_title:
+    push ebp
+    mov ebp, esp
+    push esi
+    push edi
+    mov eax, [ebp + 8]
+    cmp eax, APP_SLOT_CNT
+    jae .done
+    mov esi, [ebp + 12]
+    test esi, esi
+    jz .done
+    call pkg_get_slot_title_ptr         ; EDI = slot title buf
+    mov ecx, 39
+    call sys_copy_bounded
+    mov byte [gui_full_dirty], 1
+.done:
+    pop edi
+    pop esi
+    pop ebp
+    ret
+
+; abi_win_close(slot_id)
+abi_win_close:
+    push ebp
+    mov ebp, esp
+    pushad
+    mov eax, [ebp + 8]
+    cmp eax, APP_SLOT_CNT
+    jae .done
+    lea edx, [eax + WIN_PKG_0]
+    call gui_close_window
+.done:
+    popad
+    pop ebp
+    ret
+
+; --- Terminal & Clipboard ---
+; abi_term_print(const char* str, u32 color_idx)
+abi_term_print:
+    push ebp
+    mov ebp, esp
+    push esi
+    mov esi, [ebp + 8]
+    test esi, esi
+    jz .d
+    mov al, [ebp + 12]
+    and al, 7
+    call term_print
+.d:
+    pop esi
+    pop ebp
+    ret
+
+abi_term_flush:
+    call term_live_flush
+    ret
+
+; abi_clip_get(char* buf, u32 max_len) -> int len
+abi_clip_get:
+    push ebp
+    mov ebp, esp
+    push esi
+    push edi
+    mov edi, [ebp + 8]
+    mov ecx, [ebp + 12]
+    test edi, edi
+    jz .zero
+    test ecx, ecx
+    jz .zero
+    dec ecx
+    mov eax, [note_clip_len]
+    cmp eax, ecx
+    jbe .ok
+    mov eax, ecx
+.ok:
+    mov esi, NOTE_CLIP_ADDR
+    push eax
+    mov ecx, eax
+    rep movsb
+    mov byte [edi], 0
+    pop eax
+    jmp .done
+.zero:
+    xor eax, eax
+.done:
+    pop edi
+    pop esi
+    pop ebp
+    ret
+
+; abi_clip_set(const char* str)
+abi_clip_set:
+    push ebp
+    mov ebp, esp
+    push esi
+    mov esi, [ebp + 8]
+    test esi, esi
+    jz .d
+    call sys_clip_copy_z
+.d:
+    pop esi
+    pop ebp
+    ret
+
+; --- Filesystem ---
+; abi_fs_read(const char* name, void* buf, u32 max_len) -> int bytes or -1
+abi_fs_read:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    push edi
+
+    mov esi, [ebp + 8]
+    mov edi, [ebp + 12]
+    mov ecx, [ebp + 16]
+    test esi, esi
+    jz .err
+    test edi, edi
+    jz .err
+    cmp byte [fs_mounted], 1
+    jne .err
+
+    cmp ecx, 65536
+    ja .large
+    call fs_read_file
+    jnc .err
+    jmp .done
+
+.large:
+    ; Stage into PKG_DL_BODY (capped at PKG_DL_BODY_MAX) to avoid 512B sector overrun
+    push ecx
+    push edi
+    mov edi, PKG_DL_BODY
+    mov ecx, PKG_DL_BODY_MAX
+    call fs_read_large
+    pop edi
+    pop ecx
+    jnc .err
+    cmp eax, ecx
+    jbe .cp
+    mov eax, ecx
+.cp:
+    push eax
+    mov esi, PKG_DL_BODY
+    mov ecx, eax
+    rep movsb
+    pop eax
+    jmp .done
+
+.err:
+    mov eax, -1
+.done:
+    pop edi
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+; abi_fs_write(const char* name, const void* buf, u32 len) -> int 0 or -1
+abi_fs_write:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    mov esi, [ebp + 8]
+    mov edx, [ebp + 12]
+    mov ecx, [ebp + 16]
+    test esi, esi
+    jz .err
+    test edx, edx
+    jz .err
+    mov bl, 1
+    call fs_write_file
+    jnc .err
+    xor eax, eax
+    jmp .done
+.err:
+    mov eax, -1
+.done:
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+; abi_fs_delete(const char* name) -> int 0 or -1
+abi_fs_delete:
+    push ebp
+    mov ebp, esp
+    push esi
+    mov esi, [ebp + 8]
+    test esi, esi
+    jz .err
+    call fs_delete_file
+    jnc .err
+    xor eax, eax
+    jmp .done
+.err:
+    mov eax, -1
+.done:
+    pop esi
+    pop ebp
+    ret
+
+; abi_fs_stat(const char* name, HackFSStat* out) -> int 0 or -1
+abi_fs_stat:
+    push ebp
+    mov ebp, esp
+    push esi
+    push edi
+    mov esi, [ebp + 8]
+    mov edx, [ebp + 12]
+    test esi, esi
+    jz .err
+    call fs_find_file
+    jnc .err
+    test edx, edx
+    jz .ok
+    mov eax, [edi + FSE_SIZE]
+    mov [edx + 0], eax
+    movzx eax, byte [edi + FSE_FLAGS]
+    mov [edx + 4], eax
+    mov eax, [edi + FSE_DATE]
+    mov [edx + 8], eax
+.ok:
+    xor eax, eax
+    jmp .done
+.err:
+    mov eax, -1
+.done:
+    pop edi
+    pop esi
+    pop ebp
+    ret
+
+; abi_fs_list(u32 index, HackFSEntry* out) -> int 0 or -1
+abi_fs_list:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    push edi
+    cmp byte [fs_mounted], 1
+    jne .err
+    mov ebx, [ebp + 8]                  ; target active ordinal
+    mov edx, [ebp + 12]                 ; out struct
+    test edx, edx
+    jz .err
+
+    mov esi, FS_DIR_BUF
+    xor ecx, ecx                        ; slot index
+    xor eax, eax                        ; active count
+.l:
+    cmp ecx, FS_MAX_FILES
+    jae .err
+    cmp byte [esi + FSE_FLAGS], 0
+    je .nx
+    cmp eax, ebx
+    je .found
+    inc eax
+.nx:
+    add esi, FS_ENTRY_SZ
+    inc ecx
+    jmp .l
+
+.found:
+    mov edi, edx
+    mov ecx, 31
+    call sys_copy_bounded
+    mov eax, [esi + FSE_SIZE]
+    mov [edx + 32], eax
+    movzx eax, byte [esi + FSE_FLAGS]
+    mov [edx + 36], eax
+    mov eax, [esi + FSE_DATE]
+    mov [edx + 40], eax
+    xor eax, eax
+    jmp .done
+
+.err:
+    mov eax, -1
+.done:
+    pop edi
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+; --- Network & Crypto & Audio ---
+; abi_http_get(const char* url, void* buf, u32 max_len, int* out_status) -> int bytes or -1
+abi_http_get:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    push edi
+
+    mov esi, [ebp + 8]
+    test esi, esi
+    jz .err
+    call pkg_http_fetch                 ; CF=1, EAX=body_len in PKG_DL_BODY, [http_status_code]
+    jnc .err
+
+    mov ebx, [ebp + 20]                 ; out_status
+    test ebx, ebx
+    jz .no_st
+    mov ecx, [http_status_code]
+    mov [ebx], ecx
+.no_st:
+    mov edi, [ebp + 12]                 ; buf
+    mov ecx, [ebp + 16]                 ; max_len
+    test edi, edi
+    jz .done
+    cmp eax, ecx
+    jbe .cp
+    mov eax, ecx
+.cp:
+    push eax
+    mov esi, PKG_DL_BODY
+    mov ecx, eax
+    rep movsb
+    pop eax
+    jmp .done
+
+.err:
+    mov eax, -1
+.done:
+    pop edi
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+; abi_sha256(const void* data, u32 len, u8 out32[32])
+abi_sha256:
+    push ebp
+    mov ebp, esp
+    push esi
+    push edi
+    mov esi, [ebp + 8]
+    mov ecx, [ebp + 12]
+    mov edi, [ebp + 16]
+    test edi, edi
+    jz .d
+    call sha256_hash
+.d:
+    pop edi
+    pop esi
+    pop ebp
+    ret
+
+; abi_sound_beep(u32 freq_hz, u32 dur_ms)
+abi_sound_beep:
+    push ebp
+    mov ebp, esp
+    push esi
+    mov eax, [ebp + 8]
+    mov ecx, [ebp + 12]
+    cmp eax, 20
+    jb .d
+    mov [abi_beep_mel + 0], ax
+    mov eax, ecx
+    xor edx, edx
+    mov ecx, 10
+    div ecx
+    test eax, eax
+    jnz .t_ok
+    mov eax, 1
+.t_ok:
+    mov [abi_beep_mel + 2], ax
+    mov dword [abi_beep_mel + 4], 0
+    mov esi, abi_beep_mel
+    call sound_play_melody
+.d:
+    pop esi
+    pop ebp
+    ret
+
+; abi_audio_play_mem(const void* buf, u32 len) -> int 0 or -1
+abi_audio_play_mem:
+    push ebp
+    mov ebp, esp
+    push esi
+    mov esi, [ebp + 8]
+    mov ecx, [ebp + 12]
+    test esi, esi
+    jz .err
+    test ecx, ecx
+    jz .err
+    call media_open_and_play_mem
+    jnc .err
+    xor eax, eax
+    jmp .done
+.err:
+    mov eax, -1
+.done:
+    pop esi
+    pop ebp
+    ret
+
+; --- Heap & ABI State ---
+heap_ready:     dd 0
+heap_head:      dd 0
+heap_end:       dd 0
+abi_beep_mel:   dw 0, 0, 0, 0

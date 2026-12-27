@@ -406,6 +406,8 @@ audio_open_mem:
     mov edx, eax
     shl eax, 16
     shr edx, 16
+    cmp edx, ecx
+    jae .step_1
     div ecx
     test eax, eax
     jnz .step_st
@@ -1037,11 +1039,15 @@ wav_decode_mem:
     mov [edi + 2], ax
     add edi, 4
     inc ebp
+    cmp ebp, MEDIA_PCM_FRAMES - 2
+    jae .wav_ok
     jmp .adp_bn
 
 .adp_nib:
     test ecx, ecx
     jz .wav_ok
+    cmp ebp, MEDIA_PCM_FRAMES - 2
+    jae .wav_ok
     mov al, [esi]
     inc esi
     dec ecx
@@ -1967,6 +1973,10 @@ audio_load_demo_synth:
     mov dword [audio_src_ch], 2
     mov dword [audio_play_frame], 0
     mov byte [audio_loop], 1
+    mov byte [audio_mp3_stream], 0
+    mov byte [audio_mp3_eof], 1
+    mov dword [audio_resamp_step], 0x00010000
+    mov dword [audio_resamp_frac], 0
     mov edi, MEDIA_PCM_BUF
     mov ecx, 48000 * 3                  ; 144,000 stereo frames (3.0 sec)
     mov [audio_total_frames], ecx
@@ -2008,6 +2018,382 @@ audio_load_demo_synth:
     call ac97_set_rate
     popad
     ret
+
+; ----------------------------------------------------------------------------
+; sound_play_boot_ambient:
+;   Windows 95 / Brian Eno-inspired 4.0-second 48 kHz stereo ambient synth
+;   played via AC'97 DMA. Falls back silently if AC'97 hardware is absent.
+; ----------------------------------------------------------------------------
+BOOT_SND_FRAMES equ 192000              ; 4.0 s @ 48 kHz
+BOOT_SND_MIX    equ (MEDIA_PCM_BUF + 0x100000) ; 192,000 x 8 B stereo int32
+BOOT_SND_SINLUT equ (MEDIA_PCM_BUF + 0x280000) ; 1,024 x 2 B int16 sine table
+BOOT_SND_VOICES equ 12
+
+sound_play_boot_ambient:
+    pushad
+    cmp byte [ac97_present], 1
+    jne .bs_ret
+    cmp byte [media_state], MEDIA_PLAYING
+    je .bs_ret
+    cmp byte [hkav_active], 1
+    je .bs_ret
+
+    call ac97_stop_stream
+    mov eax, 48000
+    call ac97_set_rate
+    mov dword [audio_codec], CODEC_NONE
+    mov dword [audio_src_rate], 48000
+    mov dword [audio_src_ch], 2
+    mov dword [audio_resamp_step], 0x00010000
+    mov dword [audio_resamp_frac], 0
+    mov byte [audio_mp3_stream], 0
+    mov byte [audio_mp3_eof], 1
+    mov byte [audio_loop], 0
+    mov dword [audio_play_frame], 0
+    mov dword [audio_total_frames], BOOT_SND_FRAMES
+
+    push ebp
+    mov ebp, esp
+    sub esp, 48
+    ; [ebp-4]  = voice ptr
+    ; [ebp-8]  = voice count remaining
+    ; [ebp-12] = p1 (32-bit phase)
+    ; [ebp-16] = p2 (32-bit detuned phase)
+    ; [ebp-20] = t (0..dur-1)
+    ; [ebp-24] = dur
+    ; [ebp-28] = inc
+    ; [ebp-32] = attack
+    ; [ebp-36] = mix ptr / lpL
+    ; [ebp-40] = lpR
+    ; [ebp-44] = tmp
+
+    ; 1. Build 1024-entry int16 sine LUT using x87 FPU
+    mov edi, BOOT_SND_SINLUT
+    xor ecx, ecx
+.sin_l:
+    cmp ecx, 1024
+    jae .sin_d
+    mov [ebp-44], ecx
+    fldpi
+    fadd st0, st0                       ; 2 * pi
+    fimul dword [ebp-44]                ; 2 * pi * k
+    fld dword [boot_snd_1024]
+    fdivp st1, st0                      ; 2 * pi * k / 1024
+    fsin
+    fld dword [boot_snd_32767]
+    fmulp st1, st0
+    fistp dword [ebp-44]
+    mov eax, [ebp-44]
+    cmp eax, 32767
+    jle .sc_lo
+    mov eax, 32767
+.sc_lo:
+    cmp eax, -32767
+    jge .sc_ok
+    mov eax, -32767
+.sc_ok:
+    mov [edi + ecx*2], ax
+    inc ecx
+    jmp .sin_l
+.sin_d:
+
+    ; 2. Zero stereo int32 mix accumulator (192,000 x 2 dwords = 384,000 dwords)
+    mov edi, BOOT_SND_MIX
+    xor eax, eax
+    mov ecx, BOOT_SND_FRAMES * 2
+    rep stosd
+
+    ; 3. Render 12 overlapping polyphonic voices
+    mov dword [ebp-4], boot_snd_voices
+    mov dword [ebp-8], BOOT_SND_VOICES
+.v_loop:
+    cmp dword [ebp-8], 0
+    je .reverb
+    mov esi, [ebp-4]
+    mov eax, [esi + 0]                  ; start_frame
+    shl eax, 3
+    add eax, BOOT_SND_MIX
+    mov [ebp-36], eax                   ; mix cursor
+    mov eax, [esi + 4]                  ; dur_frames
+    mov [ebp-24], eax
+    mov eax, [esi + 8]                  ; phase_inc
+    mov [ebp-28], eax
+    mov eax, [esi + 12]                 ; attack_frames
+    mov [ebp-32], eax
+    mov dword [ebp-12], 0               ; p1 = 0
+    mov dword [ebp-16], 0               ; p2 = 0
+    mov dword [ebp-20], 0               ; t = 0
+    mov ebx, [esi + 0]                  ; current frame index
+
+.s_loop:
+    cmp ebx, BOOT_SND_FRAMES
+    jae .v_next
+    mov eax, [ebp-20]
+    cmp eax, [ebp-24]
+    jae .v_next
+
+    ; Envelope (0..16384): linear attack, quadratic decay
+    cmp eax, [ebp-32]
+    jae .env_dec
+    mov ecx, [ebp-32]
+    test ecx, ecx
+    jnz .ea_ok
+    mov ecx, 1
+.ea_ok:
+    shl eax, 14
+    xor edx, edx
+    div ecx
+    jmp .env_ok
+.env_dec:
+    mov ecx, [ebp-24]
+    sub ecx, eax                        ; dur - t
+    mov eax, ecx
+    shl eax, 14
+    mov ecx, [ebp-24]
+    sub ecx, [ebp-32]                   ; dur - attack
+    test ecx, ecx
+    jnz .ed_ok
+    mov ecx, 1
+.ed_ok:
+    xor edx, edx
+    div ecx                             ; rem in 0..16384
+    imul eax, eax
+    shr eax, 14                         ; env = (rem * rem) >> 14
+.env_ok:
+    mov edi, eax                        ; EDI = env (0..16384)
+
+    ; Oscillator synthesis
+    mov esi, [ebp-4]
+    mov eax, [ebp-28]                   ; inc
+    add [ebp-12], eax                   ; p1 += inc
+    cmp byte [esi + 20], 0
+    jne .timbre_bell
+
+    ; Timbre 0: Warm detuned analog pad + subtle 2nd harmonic
+    mov ecx, eax
+    shr ecx, 8                          ; ~0.39% detune
+    add eax, ecx
+    add [ebp-16], eax                   ; p2 += inc + (inc >> 8)
+    mov eax, [ebp-12]
+    shr eax, 22
+    movsx edx, word [BOOT_SND_SINLUT + eax*2]
+    mov eax, [ebp-16]
+    shr eax, 22
+    movsx ecx, word [BOOT_SND_SINLUT + eax*2]
+    add edx, ecx                        ; sin(p1) + sin(p2)
+    mov eax, [ebp-12]
+    shl eax, 1
+    shr eax, 22
+    movsx ecx, word [BOOT_SND_SINLUT + eax*2]
+    sar ecx, 2
+    add edx, ecx
+    sar edx, 1
+    jmp .osc_ok
+
+.timbre_bell:
+    ; Timbre 1: Crystalline FM glass bell (brightness decays with env)
+    mov eax, [ebp-12]
+    shl eax, 1
+    shr eax, 22
+    movsx ecx, word [BOOT_SND_SINLUT + eax*2]
+    imul ecx, edi
+    sar ecx, 15                         ; mod = (sin(p1*2) * env) >> 15
+    shl ecx, 16
+    add ecx, [ebp-12]
+    shr ecx, 22
+    movsx edx, word [BOOT_SND_SINLUT + ecx*2]
+    mov eax, [ebp-12]
+    imul eax, 3
+    shr eax, 22
+    movsx ecx, word [BOOT_SND_SINLUT + eax*2]
+    imul ecx, edi
+    sar ecx, 16
+    add edx, ecx                        ; + decaying 3rd harmonic sparkle
+
+.osc_ok:
+    ; amp = (s * env) >> 14
+    imul edx, edi
+    sar edx, 14
+    ; Stereo pan & accumulate
+    mov edi, [ebp-36]
+    movsx ecx, word [esi + 16]          ; gain_l
+    mov eax, edx
+    imul eax, ecx
+    sar eax, 14
+    add [edi + 0], eax
+    movsx ecx, word [esi + 18]          ; gain_r
+    mov eax, edx
+    imul eax, ecx
+    sar eax, 14
+    add [edi + 4], eax
+
+    add dword [ebp-36], 8
+    inc dword [ebp-20]
+    inc ebx
+    jmp .s_loop
+
+.v_next:
+    add dword [ebp-4], 24
+    dec dword [ebp-8]
+    jmp .v_loop
+
+.reverb:
+    ; 4. Cross-coupled stereo hall shimmer reverb + fade-out + soft clamp
+    mov dword [ebp-36], 0               ; lpL
+    mov dword [ebp-40], 0               ; lpR
+    xor ebx, ebx                        ; frame index i = 0..191999
+    mov esi, BOOT_SND_MIX
+    mov edi, MEDIA_PCM_BUF
+
+.rv_l:
+    cmp ebx, BOOT_SND_FRAMES
+    jae .rv_done
+
+    ; wetL = (i>=2203 ? MIX[i-2203].R : 0)*3/8 + (i>=4799 ? MIX[i-4799].L : 0)*5/16
+    xor ecx, ecx
+    cmp ebx, 2203
+    jb .wl2
+    mov eax, [esi - 2203*8 + 4]
+    lea eax, [eax + eax*2]
+    sar eax, 3
+    add ecx, eax
+.wl2:
+    cmp ebx, 4799
+    jb .wl_d
+    mov eax, [esi - 4799*8 + 0]
+    lea eax, [eax + eax*4]
+    sar eax, 4
+    add ecx, eax
+.wl_d:
+    add ecx, [ebp-36]
+    sar ecx, 1
+    mov [ebp-36], ecx                   ; lpL = (lpL + wetL) >> 1
+
+    ; wetR = (i>=2657 ? MIX[i-2657].L : 0)*3/8 + (i>=5413 ? MIX[i-5413].R : 0)*5/16
+    xor edx, edx
+    cmp ebx, 2657
+    jb .wr2
+    mov eax, [esi - 2657*8 + 0]
+    lea eax, [eax + eax*2]
+    sar eax, 3
+    add edx, eax
+.wr2:
+    cmp ebx, 5413
+    jb .wr_d
+    mov eax, [esi - 5413*8 + 4]
+    lea eax, [eax + eax*4]
+    sar eax, 4
+    add edx, eax
+.wr_d:
+    add edx, [ebp-40]
+    sar edx, 1
+    mov [ebp-40], edx                   ; lpR = (lpR + wetR) >> 1
+
+    mov eax, [esi + 0]
+    add eax, ecx                        ; L += lpL
+    mov [esi + 0], eax
+    mov ecx, [esi + 4]
+    add ecx, edx                        ; R += lpR
+    mov [esi + 4], ecx
+
+    ; Smooth master fade-out on final 19,200 frames (0.4 s)
+    cmp ebx, BOOT_SND_FRAMES - 19200
+    jb .rv_clamp
+    mov edx, BOOT_SND_FRAMES
+    sub edx, ebx                        ; rem = 19200..1
+    push ecx
+    imul eax, edx
+    mov ecx, 19200
+    cdq
+    idiv ecx
+    pop ecx
+    push eax
+    mov eax, ecx
+    mov ecx, BOOT_SND_FRAMES
+    sub ecx, ebx
+    imul eax, ecx
+    mov ecx, 19200
+    cdq
+    idiv ecx
+    mov ecx, eax
+    pop eax
+
+.rv_clamp:
+    cmp eax, 30000
+    jle .cl_l1
+    mov eax, 30000
+.cl_l1:
+    cmp eax, -30000
+    jge .cl_l2
+    mov eax, -30000
+.cl_l2:
+    cmp ecx, 30000
+    jle .cl_r1
+    mov ecx, 30000
+.cl_r1:
+    cmp ecx, -30000
+    jge .cl_r2
+    mov ecx, -30000
+.cl_r2:
+    mov [edi + 0], ax
+    mov [edi + 2], cx
+
+    add esi, 8
+    add edi, 4
+    inc ebx
+    jmp .rv_l
+
+.rv_done:
+    mov esp, ebp
+    pop ebp
+
+    mov byte [ac97_sys_sound], 1
+    call ac97_start_stream
+.bs_ret:
+    popad
+    ret
+
+align 4
+boot_snd_1024:      dd 1024.0
+boot_snd_32767:     dd 32767.0
+; 12 voices (24 B each): start, dur, phase_inc, attack, gainL(dw), gainR(dw), timbre(db), pad(3B)
+boot_snd_voices:
+    dd     0, 163200,  6959636, 16800
+    dw  2600,  2600
+    db 0, 0, 0, 0
+    dd     0, 163200, 10427822, 21600
+    dw  2100,  2400
+    db 0, 0, 0, 0
+    dd  2400,  67200, 27839441,   720
+    dw  2800,  1900
+    db 1, 0, 0, 0
+    dd 10560,  69600, 41711290,   720
+    dw  1800,  2700
+    db 1, 0, 0, 0
+    dd 20160,  79200, 18580208,  9600
+    dw  2300,  1900
+    db 0, 0, 0, 0
+    dd 21600,  72000, 31248571,   720
+    dw  2400,  2100
+    db 1, 0, 0, 0
+    dd 32640,  76800, 46819617,   720
+    dw  1600,  2700
+    db 1, 0, 0, 0
+    dd 44160,  81600, 55678047,   600
+    dw  2200,  2600
+    db 1, 0, 0, 0
+    dd 56640, 111360, 17537783, 12000
+    dw  1900,  2400
+    db 0, 0, 0, 0
+    dd 57600, 110400, 26276252, 14400
+    dw  2400,  1900
+    db 0, 0, 0, 0
+    dd 58560,  96000, 62497143,   960
+    dw  2500,  1700
+    db 1, 0, 0, 0
+    dd 68160, 105600, 70150238,   960
+    dw  1800,  2500
+    db 1, 0, 0, 0
 
 ; 2. IMA-ADPCM Demo: builds a real WAV fmt=0x11 stream & decodes through wav_decode_mem
 audio_load_demo_adpcm:
@@ -2263,6 +2649,12 @@ audio_selftest:
     mov byte [audio_mp3_eof], 1
     mov dword [audio_codec], CODEC_NONE
     mov byte [audio_loop], 0
+    mov dword [audio_src_rate], 48000
+    mov dword [audio_src_ch], 2
+    mov dword [audio_resamp_step], 0x00010000
+    mov dword [audio_resamp_frac], 0
+    mov eax, 48000
+    call ac97_set_rate
     popad
     ret
 

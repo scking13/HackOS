@@ -27,12 +27,12 @@ SMB_CAND_ENT_SZ     equ 12              ; +0:ip(4B), +4:mac(6B), +10:flags, +11:
 SMBW_PAD            equ 0x0000          ; 2 KB hash padding buffer
 SMBW_HMAC_IN        equ 0x0800          ; 4 KB HMAC-MD5 inner buffer
 SMBW_U16_A          equ 0x1800          ; 1 KB UTF-16LE temp A
-SMBW_U16_B          equ 0x1C00          ; 1 KB UTF-16LE temp B
-SMBW_BLOB           equ 0x2000          ; 2 KB NTLMv2 temp blob
-SMBW_TINFO          equ 0x2800          ; 2 KB Server TargetInfo copy
-SMBW_NTLMSSP        equ 0x3000          ; 4 KB NTLMSSP Type 1/3 staging
-SMBW_PATH_REL       equ 0x4000          ; 512 B ASCII relative path
-SMBW_UNC_ASC        equ 0x4200          ; 256 B ASCII \\host\share
+SMBW_U16_B          equ 0x1C00          ; 2 KB UTF-16LE / NTLMv2 temp B
+SMBW_BLOB           equ 0x2400          ; 2 KB NTLMv2 temp blob
+SMBW_TINFO          equ 0x2C00          ; 2 KB Server TargetInfo copy
+SMBW_NTLMSSP        equ 0x3400          ; 4 KB NTLMSSP Type 1/3 staging
+SMBW_PATH_REL       equ 0x4400          ; 512 B ASCII relative path
+SMBW_UNC_ASC        equ 0x4600          ; 256 B ASCII \\host\share
 SMBW_CANDS          equ 0x5000          ; 64 x 12 B ARP/NBNS scan candidates
 SMBW_NBNS_TX        equ 0x5400          ; 64 B NBNS query packet
 SMBW_RPC_TX         equ 0x5500          ; 512 B DCE/RPC request staging
@@ -80,6 +80,10 @@ smb_init:
 md4_hash:
     pushad
     mov [mh_out], edi
+    cmp ecx, 1980
+    jbe .len_ok
+    mov ecx, 1980
+.len_ok:
     ; Copy message + 0x80 + zero pad + 64-bit LE bit length into SMBW_PAD
     mov edi, SMB_WORK_BUF + SMBW_PAD
     push ecx
@@ -239,6 +243,10 @@ md4_hash:
 md5_hash:
     pushad
     mov [mh_out], edi
+    cmp ecx, 1980
+    jbe .len_ok
+    mov ecx, 1980
+.len_ok:
     mov edi, SMB_WORK_BUF + SMBW_PAD
     push ecx
     rep movsb
@@ -1257,6 +1265,10 @@ smb_open_session_mode:
     mov dword [edi + 24], 0
     add edi, 28
     mov ecx, [smb_ti_len]
+    cmp ecx, 1024
+    jbe .ti_sz_ok
+    mov ecx, 1024
+.ti_sz_ok:
     test ecx, ecx
     jz .ti_end
     mov esi, SMB_WORK_BUF + SMBW_TINFO
@@ -3082,7 +3094,24 @@ smb_read_file:
     mov ecx, [SMB_RX_BUF + 64 + 4]      ; DataLength
     test ecx, ecx
     jz .rd_done
-    movzx esi, byte [SMB_RX_BUF + 64 + 2]
+    movzx esi, byte [SMB_RX_BUF + 64 + 2] ; DataOffset
+    cmp esi, 64
+    jb .rd_err
+    cmp esi, 65536
+    jae .rd_err
+    mov eax, 65536
+    sub eax, esi
+    cmp ecx, eax
+    jbe .dl_rx_ok
+    mov ecx, eax
+.dl_rx_ok:
+    mov eax, [smb_rd_max]
+    sub eax, [smb_rd_total]
+    jbe .rd_done
+    cmp ecx, eax
+    jbe .dl_dst_ok
+    mov ecx, eax
+.dl_dst_ok:
     add esi, SMB_RX_BUF
     mov edi, [smb_rd_dst]
     add edi, [smb_rd_total]

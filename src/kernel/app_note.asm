@@ -1858,19 +1858,12 @@ note_handle_key:
     je .sub_cancel
     cmp al, 10
     je .sa_commit
-    cmp al, 8
-    je .in_bs
-    cmp al, 32
-    jb .done_raw
-    cmp al, 126
-    ja .done_raw
-    mov ecx, [note_in_len]
-    cmp ecx, NOTE_FN_MAX
-    jae .done_raw
-    mov [note_in_buf + ecx], al
-    inc ecx
-    mov byte [note_in_buf + ecx], 0
-    mov [note_in_len], ecx
+    mov edi, note_in_buf
+    mov ebx, note_in_len
+    xor edx, edx
+    mov ecx, NOTE_FN_MAX
+    xor esi, esi
+    call ui_line_key
     jmp .done_raw
 .sa_commit:
     cmp dword [note_in_len], 0
@@ -1907,19 +1900,12 @@ note_handle_key:
     inc dword [note_open_scroll]
     jmp .done_raw
 .op_bs:
-    cmp al, 8
-    je .in_bs
-    cmp al, 32
-    jb .done_raw
-    cmp al, 126
-    ja .done_raw
-    mov ecx, [note_in_len]
-    cmp ecx, NOTE_FN_MAX
-    jae .done_raw
-    mov [note_in_buf + ecx], al
-    inc ecx
-    mov byte [note_in_buf + ecx], 0
-    mov [note_in_len], ecx
+    mov edi, note_in_buf
+    mov ebx, note_in_len
+    xor edx, edx
+    mov ecx, NOTE_FN_MAX
+    xor esi, esi
+    call ui_line_key
     jmp .done_raw
 .op_commit:
     cmp dword [note_in_len], 0
@@ -1947,48 +1933,22 @@ note_handle_key:
     call note_replace_one
     jmp .done
 .fn_bs:
-    cmp al, 8
-    jne .fn_ch
     cmp byte [note_find_focus], 1
-    je .rp_bs
-    mov ecx, [note_find_len]
-    test ecx, ecx
-    jz .done_raw
-    dec ecx
-    mov byte [note_find_buf + ecx], 0
-    mov [note_find_len], ecx
+    je .rp_edit
+    mov edi, note_find_buf
+    mov ebx, note_find_len
+    xor edx, edx
+    mov ecx, NOTE_FIND_MAX
+    xor esi, esi
+    call ui_line_key
     jmp .done_raw
-.rp_bs:
-    mov ecx, [note_repl_len]
-    test ecx, ecx
-    jz .done_raw
-    dec ecx
-    mov byte [note_repl_buf + ecx], 0
-    mov [note_repl_len], ecx
-    jmp .done_raw
-.fn_ch:
-    cmp al, 32
-    jb .done_raw
-    cmp al, 126
-    ja .done_raw
-    cmp byte [note_find_focus], 1
-    je .rp_ch
-    mov ecx, [note_find_len]
-    cmp ecx, NOTE_FIND_MAX
-    jae .done_raw
-    mov [note_find_buf + ecx], al
-    inc ecx
-    mov byte [note_find_buf + ecx], 0
-    mov [note_find_len], ecx
-    jmp .done_raw
-.rp_ch:
-    mov ecx, [note_repl_len]
-    cmp ecx, NOTE_FIND_MAX
-    jae .done_raw
-    mov [note_repl_buf + ecx], al
-    inc ecx
-    mov byte [note_repl_buf + ecx], 0
-    mov [note_repl_len], ecx
+.rp_edit:
+    mov edi, note_repl_buf
+    mov ebx, note_repl_len
+    xor edx, edx
+    mov ecx, NOTE_FIND_MAX
+    xor esi, esi
+    call ui_line_key
     jmp .done_raw
 
     ; ---------------- GO TO LINE MODE ----------------
@@ -1997,19 +1957,12 @@ note_handle_key:
     je .sub_cancel
     cmp al, 10
     je .gt_commit
-    cmp al, 8
-    je .in_bs
-    cmp al, '0'
-    jb .done_raw
-    cmp al, '9'
-    ja .done_raw
-    mov ecx, [note_in_len]
-    cmp ecx, 6
-    jae .done_raw
-    mov [note_in_buf + ecx], al
-    inc ecx
-    mov byte [note_in_buf + ecx], 0
-    mov [note_in_len], ecx
+    mov edi, note_in_buf
+    mov ebx, note_in_len
+    xor edx, edx
+    mov ecx, 6
+    mov esi, UI_LF_DIGITS
+    call ui_line_key
     jmp .done_raw
 .gt_commit:
     mov esi, note_in_buf
@@ -2046,6 +1999,26 @@ note_handle_key:
 .done_raw:
     mov byte [gui_full_dirty], 1
     popad
+    ret
+
+note_clear_input:
+    cmp byte [note_mode], NOTE_MODE_FIND
+    jne .nci_in
+    cmp byte [note_find_focus], 1
+    jne .nci_f
+    mov byte [note_repl_buf], 0
+    mov dword [note_repl_len], 0
+    ret
+.nci_f:
+    mov byte [note_find_buf], 0
+    mov dword [note_find_len], 0
+    ret
+.nci_in:
+    cmp byte [note_mode], NOTE_MODE_EDIT
+    je .nci_d
+    mov byte [note_in_buf], 0
+    mov dword [note_in_len], 0
+.nci_d:
     ret
 
 ; ----------------------------------------------------------------------------
@@ -3039,7 +3012,7 @@ draw_client_notepad:
     shl eax, 3
     mov edx, [note_wx]
     add edx, [note_cw]
-    sub edx, 8
+    sub edx, 22
     sub edx, eax
     mov eax, edx
     mov ebx, [note_wy]

@@ -46,6 +46,33 @@ draw_desktop_icon_art:
     je .d_perf
     cmp ecx, 11
     je .d_media
+    cmp ecx, 12
+    je .d_doom
+    popad
+    ret
+
+; --- 12: HackDOOM (crimson/orange marine helmet + visor) ---
+.d_doom:
+    add eax, 4
+    add ebx, 2
+    mov ecx, 24
+    mov edx, 26
+    mov esi, 0x00881414
+    call gfx_fill_rect
+    mov esi, 0x00FF5020
+    call gfx_rect_outline
+    add eax, 4
+    add ebx, 6
+    mov ecx, 16
+    mov edx, 8
+    mov esi, 0x00FFC020
+    call gfx_fill_rect
+    add eax, 2
+    add ebx, 12
+    mov ecx, 12
+    mov edx, 4
+    mov esi, 0x00281010
+    call gfx_fill_rect
     popad
     ret
 
@@ -753,6 +780,8 @@ draw_mini_icon:
     mov [ico_y], ebx
     cmp ecx, 0
     je .m_hub
+    cmp ecx, 18
+    je .m_doom
     cmp ecx, 1
     je .m_cal
     cmp ecx, 2
@@ -787,6 +816,45 @@ draw_mini_icon:
     je .m_perf
     cmp ecx, 17
     je .m_media
+    cmp ecx, 19
+    je .m_pkg
+    popad
+    ret
+
+.m_pkg:
+    add eax, 1
+    add ebx, 2
+    mov ecx, 12
+    mov edx, 10
+    mov esi, 0x001E4A5C
+    call gfx_fill_rect
+    mov esi, 0x0000F0FF
+    call gfx_rect_outline
+    add ebx, 4
+    mov esi, 0x00FFB800
+    call gfx_hline
+    add eax, 5
+    sub ebx, 4
+    mov edx, 10
+    call gfx_vline
+    popad
+    ret
+
+.m_doom:
+    add eax, 2
+    add ebx, 1
+    mov ecx, 10
+    mov edx, 11
+    mov esi, 0x00901818
+    call gfx_fill_rect
+    mov esi, 0x00FF5020
+    call gfx_rect_outline
+    add eax, 2
+    add ebx, 3
+    mov ecx, 6
+    mov edx, 3
+    mov esi, 0x00FFC020
+    call gfx_fill_rect
     popad
     ret
 

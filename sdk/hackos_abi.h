@@ -1,0 +1,168 @@
+/*
+ * HackOS 95 - HackABI v1 C SDK Header
+ * Compatible with 32-bit cdecl compilers (i686-elf-gcc / gcc -m32 / clang).
+ */
+#ifndef HACKOS_ABI_H
+#define HACKOS_ABI_H
+
+#include <stdint.h>
+
+#define HACK_ABI_MAGIC   0x49424148u  /* "HABI" */
+#define HACK_ABI_VERSION 1u
+#define HACK_ABI_COUNT   40u
+
+/* Theme color indices for abi->theme_color(idx) */
+enum {
+    THM_DESKTOP = 0,
+    THM_GRID_BG,
+    THM_DECK_BG,
+    THM_FRAME,
+    THM_BEVEL_HI,
+    THM_BEVEL_MID_HI,
+    THM_BEVEL_LO,
+    THM_BEVEL_DK,
+    THM_BTN_BG,
+    THM_BTN_FG,
+    THM_TITLE_ACT,
+    THM_TITLE_ACT2,
+    THM_TITLE_FG,
+    THM_TITLE_INA,
+    THM_TITLE_INA2,
+    THM_TITLE_INA_FG,
+    THM_MENU_BG,
+    THM_MENU_FG,
+    THM_MENU_HL_BG,
+    THM_MENU_HL_FG,
+    THM_ACCENT,
+    THM_ACCENT2,
+    THM_PANEL_BG,
+    THM_PANEL_FG,
+    THM_CELL_BG,
+    THM_CELL_DIM,
+    THM_GRID_LINE,
+    THM_TODAY_BG,
+    THM_SEL_BG,
+};
+
+/* Special key codes from PS/2 driver */
+#define KEY_LEFT  0x81
+#define KEY_RIGHT 0x82
+#define KEY_UP    0x83
+#define KEY_DOWN  0x84
+#define KEY_ESC   0x1B
+#define KEY_BS    0x08
+#define KEY_ENTER 0x0A
+
+/* Terminal color indices */
+#define TCOL_WHITE   0
+#define TCOL_CYAN    1
+#define TCOL_GREEN   2
+#define TCOL_AMBER   3
+#define TCOL_RED     4
+#define TCOL_MAGENTA 5
+#define TCOL_BLUE    6
+#define TCOL_GRAY    7
+
+typedef struct {
+    uint16_t year;
+    uint8_t  month;
+    uint8_t  day;
+    uint8_t  hour;
+    uint8_t  min;
+    uint8_t  sec;
+    uint8_t  pad;
+} HackRTC;
+
+typedef struct {
+    uint32_t size;
+    uint32_t flags;
+    uint32_t date;
+} HackFSStat;
+
+typedef struct {
+    char     name[32];
+    uint32_t size;
+    uint32_t flags;
+    uint32_t date;
+} HackFSEntry;
+
+typedef struct {
+    void (*on_draw)(uint32_t ctx, int cx, int cy, int cw, int ch);
+    void (*on_key)(uint32_t ctx, uint32_t ch, uint32_t mods);
+    void (*on_click)(uint32_t ctx, int rx, int ry, uint32_t buttons);
+    void (*on_wheel)(uint32_t ctx, int delta);
+    void (*on_poll)(uint32_t ctx, uint32_t ticks_ms);
+    void (*on_close)(uint32_t ctx);
+} HackAppVTable;
+
+typedef struct {
+    uint32_t magic;       /* +0x00 "HABI" */
+    uint16_t version;     /* +0x04 1 */
+    uint16_t count;       /* +0x06 40 */
+
+    /* System */
+    uint32_t (*ticks_ms)(void);                                              /*  0 */
+    uint32_t (*uptime_sec)(void);                                            /*  1 */
+    void     (*rtc_get)(HackRTC *out);                                       /*  2 */
+    void     (*sleep_ms)(uint32_t ms);                                       /*  3 */
+    uint32_t (*theme_color)(uint32_t idx);                                   /*  4 */
+    void     (*screen_info)(int *w, int *h, int *bpp);                       /*  5 */
+    void     (*request_redraw)(void);                                        /*  6 */
+    uint32_t (*sys_info)(uint32_t key);                                      /*  7 */
+
+    /* Memory (Tier 2 libc malloc/free backing) */
+    void *   (*alloc)(uint32_t size);                                        /*  8 */
+    void     (*free)(void *ptr);                                             /*  9 */
+    void *   (*realloc)(void *ptr, uint32_t new_size);                       /* 10 */
+    void     (*mem_stats)(uint32_t *out_used, uint32_t *out_free);           /* 11 */
+
+    /* Graphics & UI */
+    void     (*gfx_fill_rect)(int x, int y, int w, int h, uint32_t color);   /* 12 */
+    void     (*gfx_rect_outline)(int x, int y, int w, int h, uint32_t col);  /* 13 */
+    void     (*gfx_hline)(int x, int y, int w, uint32_t color);              /* 14 */
+    void     (*gfx_vline)(int x, int y, int h, uint32_t color);              /* 15 */
+    void     (*gfx_draw_line)(int x0, int y0, int x1, int y1, uint32_t col); /* 16 */
+    void     (*gfx_draw_string)(int x, int y, const char *s, uint32_t fg);   /* 17 */
+    void     (*gfx_draw_string_trunc)(int x, int y, const char *s,
+                                      uint32_t fg, int max_chars);           /* 18 */
+    void     (*gfx_blit_argb)(int dx, int dy, int w, int h,
+                              const uint32_t *src);                          /* 19 */
+    void     (*gfx_blit_argb_scaled)(const uint32_t *src, int sw, int sh,
+                                     int dx, int dy, int dw, int dh);        /* 20 */
+    void     (*ui_draw_btn)(int cx, int cy, int w, int h,
+                            const char *label, uint32_t flags);              /* 21 */
+    void     (*ui_draw_panel)(int cx, int cy, int w, int h);                 /* 22 */
+    void     (*ui_draw_status_bar)(const char *left, const char *right);     /* 23 */
+
+    /* Window */
+    int      (*win_get_client)(uint32_t slot, int *cx, int *cy,
+                               int *cw, int *ch);                            /* 24 */
+    void     (*win_set_title)(uint32_t slot, const char *title);             /* 25 */
+    void     (*win_close)(uint32_t slot);                                    /* 26 */
+
+    /* Terminal & Clipboard */
+    void     (*term_print)(const char *str, uint32_t color_idx);             /* 27 */
+    void     (*term_flush)(void);                                            /* 28 */
+    int      (*clip_get)(char *buf, uint32_t max_len);                       /* 29 */
+    void     (*clip_set)(const char *str);                                   /* 30 */
+
+    /* Filesystem */
+    int      (*fs_read)(const char *name, void *buf, uint32_t max_len);      /* 31 */
+    int      (*fs_write)(const char *name, const void *buf, uint32_t len);   /* 32 */
+    int      (*fs_delete)(const char *name);                                 /* 33 */
+    int      (*fs_stat)(const char *name, HackFSStat *out);                  /* 34 */
+    int      (*fs_list)(uint32_t index, HackFSEntry *out);                   /* 35 */
+
+    /* Network, Crypto & Audio */
+    int      (*http_get)(const char *url, void *buf, uint32_t max_len,
+                         int *out_status);                                   /* 36 */
+    void     (*sha256)(const void *data, uint32_t len, uint8_t out32[32]);   /* 37 */
+    void     (*sound_beep)(uint32_t freq_hz, uint32_t dur_ms);               /* 38 */
+    int      (*audio_play_mem)(const void *buf, uint32_t len);               /* 39 */
+} HackABI;
+
+/* Package entry points */
+/* CLI: int app_main(const HackABI *os, int argc, char **argv); */
+/* GUI: int app_init(const HackABI *os, HackAppVTable *vt, uint32_t slot_id); */
+
+#endif /* HACKOS_ABI_H */

@@ -27,16 +27,44 @@ bcd_to_bin:
 ; ----------------------------------------------------------------------------
 rtc_read:
     pushad
+    sub esp, 8                          ; snapshot buffer for double-read consistency
+    mov ebp, 16                         ; bounded retry count
 
-    ; Wait for Update-In-Progress (Reg 0x0A bit 7) to clear (bounded)
-    mov ecx, 100000
+.retry:
+    call .wait_uip
+    ; Snapshot read
+    mov al, 0x00
+    call rtc_read_reg
+    mov [esp + 0], al
+    mov al, 0x02
+    call rtc_read_reg
+    mov [esp + 1], al
+    mov al, 0x04
+    call rtc_read_reg
+    mov [esp + 2], al
+    mov al, 0x07
+    call rtc_read_reg
+    mov [esp + 3], al
+    mov al, 0x08
+    call rtc_read_reg
+    mov [esp + 4], al
+    mov al, 0x09
+    call rtc_read_reg
+    mov [esp + 5], al
+
+    call .wait_uip
+    jmp .read_regs
 .wait_uip:
+    mov ecx, 100000
+.wu_l:
     mov al, 0x0A
     call rtc_read_reg
     test al, 0x80
-    jz .read_regs
+    jz .wu_d
     dec ecx
-    jnz .wait_uip
+    jnz .wu_l
+.wu_d:
+    ret
 
 .read_regs:
     mov al, 0x00
@@ -62,6 +90,31 @@ rtc_read:
     mov al, 0x09
     call rtc_read_reg
     mov [rtc_year_lo], al
+
+    ; Verify consistency across the 6 core time registers
+    mov al, [rtc_sec]
+    cmp al, [esp + 0]
+    jne .mismatch
+    mov al, [rtc_min]
+    cmp al, [esp + 1]
+    jne .mismatch
+    mov al, [rtc_hour]
+    cmp al, [esp + 2]
+    jne .mismatch
+    mov al, [rtc_day]
+    cmp al, [esp + 3]
+    jne .mismatch
+    mov al, [rtc_month]
+    cmp al, [esp + 4]
+    jne .mismatch
+    mov al, [rtc_year_lo]
+    cmp al, [esp + 5]
+    je .consistent
+.mismatch:
+    dec ebp
+    jnz .retry
+.consistent:
+    add esp, 8
 
     ; Read century register 0x32 (fallback to 20 if out of 19..21)
     mov al, 0x32

@@ -828,31 +828,14 @@ term_handle_key:
     je .pw_cancel
     cmp al, 0x03                        ; Ctrl+C cancels
     je .pw_cancel
-    cmp al, 8                           ; Backspace
-    je .pw_bs
     cmp al, 10                          ; Enter launches pending SSH action
     je .pw_submit
-    cmp al, 32
-    jb .done
-    cmp al, 126
-    ja .done
-    mov ecx, [term_pw_len]
-    cmp ecx, 63
-    jae .done
-    mov [term_pw_buf + ecx], al
-    inc ecx
-    mov byte [term_pw_buf + ecx], 0
-    mov [term_pw_len], ecx
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.pw_bs:
-    mov ecx, [term_pw_len]
-    test ecx, ecx
-    jz .done
-    dec ecx
-    mov byte [term_pw_buf + ecx], 0
-    mov [term_pw_len], ecx
-    mov byte [gui_full_dirty], 1
+    mov edi, term_pw_buf
+    mov ebx, term_pw_len
+    xor edx, edx
+    mov ecx, 63
+    mov esi, UI_LF_NOSPACE
+    call ui_line_key
     jmp .done
 .pw_cancel:
     mov byte [term_pw_mode], 0
@@ -877,9 +860,13 @@ term_handle_key:
 
 .ctrl_c:
     cmp dword [term_in_len], 0
-    je .cc_cancel
+    je .cc_chk_kbd
     mov esi, term_in_buf
     call sys_clip_copy_z
+.cc_chk_kbd:
+    ; Right-click Edit->Copy invokes 0x03 with kbd_last_mods == 0: do NOT wipe input!
+    test byte [kbd_last_mods], KMOD_CTRL
+    jz .done
 .cc_cancel:
     mov byte [term_in_buf], 0
     mov dword [term_in_len], 0
@@ -892,27 +879,23 @@ term_handle_key:
 .ctrl_x:
     mov esi, term_in_buf
     call sys_clip_copy_z
-    mov byte [term_in_buf], 0
-    mov dword [term_in_len], 0
-    mov dword [term_in_cur], 0
+    call term_clear_input
     mov byte [gui_full_dirty], 1
     jmp .done
 .ctrl_v:
     mov edi, term_in_buf
     mov ebx, term_in_len
+    mov edx, term_in_cur
     mov ecx, TERM_IN_MAX - 1
-    call sys_clip_paste_line
-    mov eax, [term_in_len]
-    mov [term_in_cur], eax
+    xor eax, eax
+    call sys_clip_paste_at
     jmp .done
 .ctrl_l:
     call term_clear
     mov byte [gui_full_dirty], 1
     jmp .done
 .ctrl_u:
-    mov byte [term_in_buf], 0
-    mov dword [term_in_len], 0
-    mov dword [term_in_cur], 0
+    call term_clear_input
     mov byte [gui_full_dirty], 1
     jmp .done
 .tab:
@@ -1021,6 +1004,12 @@ term_handle_key:
     popad
     ret
 
+term_clear_input:
+    mov byte [term_in_buf], 0
+    mov dword [term_in_len], 0
+    mov dword [term_in_cur], 0
+    ret
+
 ; ----------------------------------------------------------------------------
 ; Command Dispatcher with Output Redirection (> and >>)
 ; ----------------------------------------------------------------------------
@@ -1036,6 +1025,12 @@ term_dispatch:
     mov edi, term_cmd_work
     call copy_z_adv
     mov byte [edi], 0
+
+    ; Skip '>' redirection for `js <expr>` so => / > / >= stay inside JS expression!
+    mov esi, term_cmd_work
+    mov edi, str_js_cmd_pfx
+    call web_str_prefix_ci
+    jc .no_gt
 
     ; Scan for '>'
     mov esi, term_cmd_work
@@ -1152,6 +1147,32 @@ term_dispatch:
     jmp .tbl_loop
 
 .unknown:
+    ; Try executing an installed hpkg package by name before failing
+    mov esi, term_cmd_work
+.up_sk:
+    cmp byte [esi], ' '
+    jne .up_cp
+    inc esi
+    jmp .up_sk
+.up_cp:
+    mov edi, term_tmp_name
+    mov ecx, 23
+.up_cl:
+    lodsb
+    test al, al
+    jz .up_cd
+    cmp al, ' '
+    je .up_cd
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .up_cl
+.up_cd:
+    mov byte [edi], 0
+    mov esi, term_tmp_name
+    mov edi, [term_arg_ptr]
+    call pkg_try_exec_cmd
+    jc .finish_redir
     mov esi, str_tm_unk
     mov al, 4
     call term_print
@@ -2865,6 +2886,82 @@ cmd_browse:
     mov byte [gui_full_dirty], 1
     ret
 
+cmd_js:
+    cmp byte [esi], 0
+    je .usage
+    mov edi, str_js_cmd_test
+    call web_str_eq_ci
+    jc .run_test
+    ; Evaluate expression via JS engine and print result
+    call js_eval_z
+    cmp dword [js_err_flag], 0
+    jne .err
+    mov esi, js_last_result
+    call js_val_to_str
+    lea esi, [eax + JS_STR_DATA]
+    mov al, 2
+    call term_print
+    ret
+.err:
+    mov esi, js_err_msg
+    mov al, 4
+    call term_print
+    ret
+.run_test:
+    call js_selftest
+    ; Count passed bits in js_selftest_mask
+    mov eax, [js_selftest_mask]
+    xor ecx, ecx
+    xor ebx, ebx
+.cnt:
+    test eax, 1
+    jz .c0
+    inc ecx
+.c0: shr eax, 1
+    inc ebx
+    cmp ebx, 12
+    jb .cnt
+    mov edi, term_tmp_line
+    mov esi, str_js_st_pass
+    cmp byte [js_selftest_ok], 1
+    je .st_cp
+    mov esi, str_js_st_fail
+.st_cp:
+    call copy_z_adv
+    mov eax, ecx
+    call fmt_dec
+    push esi
+    mov esi, edi
+    call str_len
+    add edi, eax
+    pop esi
+    mov esi, str_js_st_of12
+    call copy_z_adv
+    mov eax, [js_selftest_mask]
+    call fmt_hex16
+    mov byte [edi + 6], ')'
+    mov byte [edi + 7], 0
+    mov esi, term_tmp_line
+    mov al, 2
+    cmp byte [js_selftest_ok], 1
+    je .st_pr
+    mov al, 4
+.st_pr:
+    call term_print
+    ret
+.usage:
+    mov esi, str_js_usage
+    mov al, 1
+    call term_print
+    ret
+
+str_js_cmd_test: db "test", 0
+str_js_cmd_pfx:  db "js ", 0
+str_js_st_pass:  db "JS selftest: PASS (", 0
+str_js_st_fail:  db "JS selftest: FAIL (", 0
+str_js_st_of12:  db "/12, mask=", 0
+str_js_usage:    db "Usage: js test | js <expression>", 0
+
 cmd_paint:
     cmp byte [esi], 0
     je .open_only
@@ -4066,7 +4163,7 @@ draw_client_term:
     add esi, TERM_BUF_ADDR
     movzx edi, byte [esi]
     and edi, 7
-    mov edi, [term_colors + edi*4]
+    push dword [term_colors + edi*4]
     inc esi
     mov ecx, [term_cols]
     cmp ecx, 126
@@ -4086,6 +4183,7 @@ draw_client_term:
     jmp .dl_cp1
 .dl_e1:
     mov byte [edi], 0
+    pop edi
     mov esi, term_draw_line
     mov eax, [cli_x]
     add eax, 6
@@ -4472,8 +4570,10 @@ term_colors:
 
 term_cmd_table:
     dd str_c_help,    cmd_help,      str_h_help
+    dd str_c_hpkg,    cmd_hpkg,      str_h_hpkg
     dd str_c_smb,     cmd_smb,       str_h_smb
     dd str_c_barn,    cmd_barn,      str_h_barn
+    dd str_c_doom,    cmd_doom,      str_h_doom
     dd str_c_wget,    cmd_wget,      str_h_wget
     dd str_c_curl,    cmd_curl,      str_h_curl
     dd str_c_ssh,     cmd_ssh,       str_h_ssh
@@ -4493,6 +4593,7 @@ term_cmd_table:
     dd str_c_dns,     cmd_dns,       str_h_dns
     dd str_c_arp,     cmd_arp,       str_h_arp
     dd str_c_browse,  cmd_browse,    str_h_browse
+    dd str_c_js,      cmd_js,        str_h_js
     dd str_c_paint,   cmd_paint,     str_h_paint
     dd str_c_edit,    cmd_edit,      str_h_edit
     dd str_c_disk,    cmd_diskinfo,  str_h_disk
@@ -4524,8 +4625,19 @@ term_cmd_table:
 ; Command names & short help
 str_c_smb:      db "smb", 0
 str_h_smb:      db "SMB2/Samba share (status|connect|ls|cd|play|get)", 0
+str_c_hpkg:     db "hpkg", 0
+str_h_hpkg:     db "Direct package manager (repo|update|install|list|run)", 0
 str_c_barn:     db "barn", 0
 str_h_barn:     db "Barnmedia stream (host|ls|play|audio|seek|q|stop)", 0
+str_c_doom:     db "doom", 0
+str_h_doom:     db "Launch HackDOOM 3D raycaster", 0
+cmd_doom:
+    mov edi, WIN_DOOM
+    call win_restore_and_focus
+    mov byte [gui_full_dirty], 1
+    ret
+str_c_js:       db "js", 0
+str_h_js:       db "JavaScript engine (test | <expr>)", 0
 
 ; Helper: read next space-delimited token (or "..." / '...') from [ESI] -> EDI (max ECX)
 smb_tok:

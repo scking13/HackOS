@@ -801,33 +801,14 @@ cal_handle_key:
     je .do_del_key
     cmp al, 10                          ; Enter -> submit/save event
     je .do_enter
-    cmp al, 8                           ; Backspace
-    je .do_bs
-
-    cmp al, 0x81                        ; Left
-    je .nav_left
-    cmp al, 0x82                        ; Right
-    je .nav_right
-    cmp al, 0x83                        ; Up
-    je .nav_up
-    cmp al, 0x84                        ; Down
-    je .nav_down
-
-    ; Printable ASCII -> active editor text box
-    cmp al, 32
-    jb .done
-    cmp al, 126
-    ja .done
+    ; Edit / Clipboard / Backspace / Printable ASCII via ui_line_key
     call cal_get_ed_buf
     jnc .done
-    mov ecx, [edx]
-    cmp ecx, ebx
-    jae .done
-    mov [edi + ecx], al
-    inc ecx
-    mov byte [edi + ecx], 0
-    mov [edx], ecx
-    mov byte [gui_full_dirty], 1
+    mov ecx, ebx
+    mov ebx, edx
+    xor edx, edx
+    xor esi, esi
+    call ui_line_key
     jmp .done
 
 .do_full:
@@ -873,15 +854,6 @@ cal_handle_key:
     call cal_submit_editor
     jmp .done
 .do_bs:
-    call cal_get_ed_buf
-    jnc .done
-    mov ecx, [edx]
-    test ecx, ecx
-    jz .done
-    dec ecx
-    mov byte [edi + ecx], 0
-    mov [edx], ecx
-    mov byte [gui_full_dirty], 1
     jmp .done
 .nav_left:
     mov edx, -1
@@ -923,34 +895,13 @@ cal_handle_key:
     je .sk_tab
     cmp al, 10                          ; Enter -> Save gcal.cfg
     je .sk_save
-    cmp al, 8                           ; Backspace
-    je .sk_bs
-    cmp al, 32
-    jb .done
-    cmp al, 126
-    ja .done
     call cal_get_setup_buf
     jnc .done
-    push eax
-    mov esi, edi
-    call str_len
-    mov ecx, eax
-    pop eax
-    cmp ecx, ebx
-    jae .done
-    mov [edi + ecx], al
-    mov byte [edi + ecx + 1], 0
-    mov byte [gui_full_dirty], 1
-    jmp .done
-.sk_bs:
-    call cal_get_setup_buf
-    jnc .done
-    mov esi, edi
-    call str_len
-    test eax, eax
-    jz .done
-    mov byte [edi + eax - 1], 0
-    mov byte [gui_full_dirty], 1
+    mov ecx, ebx
+    xor ebx, ebx
+    xor edx, edx
+    xor esi, esi
+    call ui_line_key
     jmp .done
 .sk_tab:
     inc byte [cal_setup_focus]
@@ -1704,24 +1655,56 @@ cal_draw_caret:
     ret
 
 ; Draw string ESI at (EAX, EBX), color EDI, truncated to max ECX chars
-    ; Save/restore EBP as string pointer inside cal_draw_str_clip (never clobber ECX!)
 cal_draw_str_clip:
+    jmp gfx_draw_string_trunc
+
+cal_clear_input:
     pushad
-    test ecx, ecx
-    jz .d
-    mov edx, ecx
-    mov ebp, esi
-    mov esi, edi
-.l:
-    mov cl, [ebp]
-    test cl, cl
-    jz .d
-    call gfx_draw_char
-    add eax, 8
-    inc ebp
-    dec edx
-    jnz .l
-.d:
+    cmp byte [cal_view_mode], 3
+    jne .cci_ed
+    call cal_get_setup_buf
+    jnc .cci_d
+    mov byte [edi], 0
+    jmp .cci_d
+.cci_ed:
+    call cal_get_ed_buf
+    jnc .cci_d
+    mov byte [edi], 0
+    mov dword [edx], 0
+.cci_d:
+    popad
+    ret
+
+cal_handle_wheel:
+    pushad
+    cmp byte [cal_view_mode], 0
+    je .chw_mo
+    cmp byte [cal_view_mode], 3
+    je .chw_d
+    ; Week/Day view: scroll visible hour window
+    add eax, [cal_wk_start_hr]
+    test eax, eax
+    jns .chw_lo
+    xor eax, eax
+.chw_lo:
+    movzx ecx, byte [cal_wk_vis_hrs]
+    mov ebx, 24
+    sub ebx, ecx
+    cmp eax, ebx
+    jle .chw_st
+    mov eax, ebx
+.chw_st:
+    mov [cal_wk_start_hr], al
+    mov byte [gui_full_dirty], 1
+    jmp .chw_d
+.chw_mo:
+    test eax, eax
+    js .chw_prev
+    call cal_next_period
+    jmp .chw_d
+.chw_prev:
+    call cal_prev_period
+.chw_d:
     popad
     ret
 
@@ -3020,27 +3003,13 @@ cal_draw_sidebar:
     mov ecx, [cal_side_w]
     sub ecx, 12
     mov edx, 22
-    mov esi, COL_WHITE
-    call gfx_fill_rect
-    mov esi, COL_DKGRAY
-    cmp byte [cal_focus_field], 4
-    jne .lb_o
-    mov esi, [thm_accent]
-.lb_o:
-    call gfx_rect_outline
-    add eax, 4
-    add ebx, 3
     mov esi, cal_in_loc
-    mov edi, COL_BLACK
-    call gfx_draw_string
+    mov edi, UI_LD_LIGHT
     cmp byte [cal_focus_field], 4
-    jne .lb_nc
-    push ecx
-    sub ecx, 8
-    shr ecx, 3
-    call cal_draw_caret
-    pop ecx
-.lb_nc:
+    jne .lb_draw
+    or edi, UI_LD_FOCUSED
+.lb_draw:
+    call ui_line_draw
     pop ebx
     add ebx, 30
 
@@ -3301,30 +3270,17 @@ cal_draw_setup_field:
     mov ecx, [cal_lay_w]
     sub ecx, 28
     mov edx, 24
-    mov esi, COL_WHITE
-    call gfx_fill_rect
-    pop edi
-    mov esi, COL_DKGRAY
-    movzx edx, byte [cal_setup_focus]
-    cmp edx, edi
-    jne .fo
-    mov esi, [thm_accent]
-.fo:
-    call gfx_rect_outline
+    pop edi                             ; field_idx
     pop esi                             ; buf ptr
-    add eax, 4
-    add ebx, 4
-    sub ecx, 8
-    shr ecx, 3
-    push edi
-    mov edi, COL_BLACK
-    call cal_draw_str_clip
-    pop edi
-    movzx edx, byte [cal_setup_focus]
-    cmp edx, edi
-    jne .no_sc
-    call cal_draw_caret
-.no_sc:
+    movzx eax, byte [cal_setup_focus]
+    cmp eax, edi
+    mov edi, UI_LD_LIGHT
+    jne .sf_draw
+    or edi, UI_LD_FOCUSED
+.sf_draw:
+    mov eax, [cli_x]
+    add eax, 14
+    call ui_line_draw
     popad
     ret
 

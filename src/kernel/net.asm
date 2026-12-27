@@ -439,7 +439,7 @@ net_poll_idle:
     pushad
     call net_has_link
     jnc .done
-    mov ebp, 4                          ; max 4 frames per main_loop tick
+    mov ebp, 16                         ; drain up to 16 frames per main_loop tick
 .p_l:
     mov edi, NET_RX_BUF
     call net_rx_frame
@@ -448,8 +448,114 @@ net_poll_idle:
     mov esi, NET_RX_BUF
     call net_handle_arp_req
     call net_handle_icmp_req
+    ; Keep SMB2 TCP state honest when idle (handle server FIN/RST & keepalive ACK)
+    cmp byte [smb_connected], 1
+    jne .p_nx
+    cmp ecx, 54
+    jb .p_nx
+    cmp word [esi + 12], 0x0008         ; IPv4
+    jne .p_nx
+    cmp byte [esi + 23], 6              ; TCP
+    jne .p_nx
+    mov eax, [esi + 26]                 ; IP src
+    cmp eax, [tcp_dst_ip]
+    jne .p_nx
+    movzx eax, byte [esi + 14]
+    and eax, 0x0F
+    shl eax, 2
+    lea edi, [esi + 14 + eax]           ; TCP header
+    mov ax, [tcp_dst_port]
+    xchg al, ah
+    cmp word [edi + 0], ax
+    jne .p_nx
+    mov ax, [tcp_src_port]
+    xchg al, ah
+    cmp word [edi + 2], ax
+    jne .p_nx
+    mov dl, [edi + 13]                  ; TCP flags
+    test dl, 0x05                       ; FIN | RST
+    jz .p_ka
+    mov byte [smb_connected], 0
+    mov byte [smb_suspended], 1
+    jmp .p_nx
+.p_ka:
+    test dl, 0x10                       ; ACK keepalive?
+    jz .p_nx
+    movzx eax, byte [esi + 14]
+    and eax, 0x0F
+    shl eax, 2
+    movzx ebx, byte [edi + 12]
+    shr ebx, 4
+    shl ebx, 2
+    movzx edx, word [esi + 16]          ; IPv4 total len (BE)
+    xchg dl, dh
+    sub edx, eax
+    sub edx, ebx                        ; TCP payload len
+    cmp edx, 1
+    ja .p_nx
+    ; Reply with bare ACK (flags = 0x10 in BL!)
+    mov eax, [edi + 4]                  ; seq BE
+    bswap eax
+    add eax, edx
+    mov [tcp_ack], eax
+    push esi
+    lea esi, [NET_RX_BUF + 6]           ; sender MAC
+    mov edi, net_dst_mac
+    mov ecx, 6
+    rep movsb
+    pop esi
+    mov bl, 0x10                        ; TCP_FLAG_ACK
+    xor esi, esi
+    xor ecx, ecx
+    call tcp_send_pkt
+.p_nx:
     dec ebp
     jnz .p_l
+.done:
+    popad
+    ret
+
+; net_send_gw_arp_probe: non-blocking ARP request for gateway (keeps AP & ARP warm)
+net_send_gw_arp_probe:
+    pushad
+    call net_has_link
+    jnc .done
+    cmp dword [net_my_ip], 0
+    je .done
+    mov eax, [net_gw_ip]
+    test eax, eax
+    jz .done
+    mov edi, arp_reply_buf
+    ; Dst = broadcast
+    mov dword [edi + 0], 0xFFFFFFFF
+    mov word [edi + 4], 0xFFFF
+    add edi, 6
+    ; Src = our MAC
+    mov esi, nic_mac
+    mov ecx, 6
+    rep movsb
+    mov word [edi], 0x0608              ; ARP
+    add edi, 2
+    mov word [edi + 0], 0x0100          ; Ethernet
+    mov word [edi + 2], 0x0008          ; IPv4
+    mov byte [edi + 4], 6
+    mov byte [edi + 5], 4
+    mov word [edi + 6], 0x0100          ; Request
+    add edi, 8
+    mov esi, nic_mac
+    mov ecx, 6
+    rep movsb
+    mov eax, [net_my_ip]
+    mov [edi], eax
+    add edi, 4
+    mov dword [edi], 0
+    mov word [edi + 4], 0
+    add edi, 6
+    mov eax, [net_gw_ip]
+    mov [edi], eax
+    mov esi, arp_reply_buf
+    mov ecx, 42
+    call net_tx_frame
 .done:
     popad
     ret
@@ -1024,6 +1130,7 @@ tcp_connect:
     call tcp_send_pkt
     inc dword [tcp_seq]
 .sa_h:
+    call ac97_poll
     hlt
     jmp .wait_sa
 .fail:
@@ -1072,17 +1179,30 @@ tcp_poll_rx:
     mov esi, NET_RX_BUF
     call net_handle_arp_req
     call net_handle_icmp_req
+    cmp ecx, 34                         ; min Eth(14) + IPv4(20)
+    jb .pl
     cmp word [esi + 12], 0x0008
     jne .pl
     cmp byte [esi + 23], 6              ; TCP
+    jne .pl
+    mov eax, [tcp_dst_ip]
+    cmp [esi + 26], eax                 ; source IP matches peer?
     jne .pl
 
     movzx eax, byte [esi + 14]
     and eax, 0x0F
     shl eax, 2                          ; ip_hdr_len
+    cmp eax, 20
+    jb .pl
     mov edx, eax
     movzx ebx, word [esi + 16]          ; ip total len (BE)
     xchg bl, bh
+    lea eax, [edx + 20]
+    cmp ebx, eax                        ; ip_total_len >= ip_hdr_len + 20
+    jb .pl
+    lea eax, [ebx + 14]
+    cmp eax, ecx                        ; 14 + ip_total_len <= frame_len
+    ja .pl
     lea eax, [esi + 14 + edx]           ; TCP hdr ptr
     push eax
     mov ax, [tcp_src_port]
@@ -1098,6 +1218,8 @@ tcp_poll_rx:
     movzx ecx, byte [edx + 12]
     shr ecx, 4
     shl ecx, 2                          ; tcp_hdr_len
+    cmp ecx, 20
+    jb .pl
     push edx
     movzx edx, byte [esi + 14]
     and edx, 0x0F
@@ -1105,6 +1227,7 @@ tcp_poll_rx:
     sub ebx, edx
     pop edx
     sub ebx, ecx                        ; ebx = payload_len
+    js .pl
     mov esi, edx                        ; esi = TCP hdr ptr
     mov dl, [esi + 13]                  ; tcp flags
 
@@ -1214,6 +1337,7 @@ tcp_recv_exact:
     je .fail
     cmp [pit_ticks], ebp
     jae .fail
+    call ac97_poll
     hlt
     jmp .rl
 .drain:
@@ -1272,6 +1396,7 @@ tcp_recv_some:
     je .zero
     cmp [pit_ticks], ebp
     jae .zero
+    call ac97_poll
     hlt
     jmp .rl
 .have:
@@ -1333,6 +1458,8 @@ http_decode_chunked:
     ; Parse hex chunk size
     xor edx, edx
 .hex_l:
+    cmp esi, [http_chunk_end]
+    jae .done
     lodsb
     test al, al
     jz .done
@@ -1369,6 +1496,8 @@ http_decode_chunked:
     or edx, eax
     jmp .hex_l
 .skip_ext:
+    cmp esi, [http_chunk_end]
+    jae .done
     lodsb
     test al, al
     jz .done
@@ -1378,16 +1507,20 @@ http_decode_chunked:
     je .got_sz
     jmp .skip_ext
 .skip_crlf:
+    cmp esi, [http_chunk_end]
+    jae .done
     cmp byte [esi], 10
     jne .got_sz
     inc esi
 .got_sz:
     test edx, edx
     jz .done
-    ; Copy EDX bytes clamped to EBX
+    ; Copy EDX bytes clamped to EBX and http_chunk_end
 .cp_c:
     test edx, edx
     jz .after_c
+    cmp esi, [http_chunk_end]
+    jae .done
     lodsb
     cmp edi, ebx
     jae .no_store
@@ -1397,10 +1530,14 @@ http_decode_chunked:
     dec edx
     jmp .cp_c
 .after_c:
+    cmp esi, [http_chunk_end]
+    jae .done
     cmp byte [esi], 13
     jne .chk_lf
     inc esi
 .chk_lf:
+    cmp esi, [http_chunk_end]
+    jae .done
     cmp byte [esi], 10
     jne .next_chunk
     inc esi
@@ -1416,6 +1553,8 @@ http_decode_chunked:
     pop ecx
     pop ebx
     ret
+
+http_chunk_end: dd 0
 
 ; ----------------------------------------------------------------------------
 ; net_http_request: unified HTTP/1.1 & HTTPS (TLS 1.3) GET/POST client
@@ -1440,6 +1579,9 @@ net_http_request:
     cmp dword [http_max_len], 0
     jne .ml_ok
     mov dword [http_max_len], 250000
+    cmp dword [http_body_dst], HTML_BODY_BUF
+    jne .ml_ok
+    mov dword [http_max_len], 1040000
 .ml_ok:
     mov dword [html_raw_len], 0
     mov dword [http_last_body_len], 0
@@ -1467,6 +1609,12 @@ net_http_request:
     jnc .err_no_nic
     cmp byte [ssh_tcp_open], 1
     je .err_ssh_busy
+    cmp byte [hkav_active], 1
+    je .err_ssh_busy
+    cmp byte [smb_connected], 1
+    jne .chk_conn_mode
+    call smb_suspend_tcp
+.chk_conn_mode:
 
     ; Connect (TLS 1.3 or plain TCP)
     mov eax, [http_req_ip]
@@ -1483,32 +1631,37 @@ net_http_request:
 
 .build_req:
     mov edi, http_req_buf
+    mov ebp, http_req_buf + 3040
     mov esi, [http_req_method]
     test esi, esi
     jnz .m_ok
     mov esi, str_http_m_get
 .m_ok:
-    call copy_z_adv
+    call sys_append_bounded
+    cmp edi, ebp
+    jae .end_hdrs
     mov byte [edi], ' '
     inc edi
     mov esi, [http_req_path]
-    call copy_z_adv
+    call sys_append_bounded
     mov esi, str_http_11_host
-    call copy_z_adv
+    call sys_append_bounded
     mov esi, [http_req_host]
-    call copy_z_adv
+    call sys_append_bounded
     mov esi, str_http_11_ua
-    call copy_z_adv
+    call sys_append_bounded
     ; Extra headers (if any — must include trailing CRLF each)
     mov esi, [http_req_hdrs]
     test esi, esi
     jz .chk_clen
-    call copy_z_adv
+    call sys_append_bounded
 .chk_clen:
     cmp dword [http_req_body_len], 0
     je .end_hdrs
     mov esi, str_http_clen
-    call copy_z_adv
+    call sys_append_bounded
+    cmp edi, http_req_buf + 3052
+    jae .end_hdrs
     mov eax, [http_req_body_len]
     call fmt_dec
     mov esi, edi
@@ -1517,8 +1670,11 @@ net_http_request:
     mov word [edi], 0x0A0D
     add edi, 2
 .end_hdrs:
+    cmp edi, http_req_buf + 3066
+    jae .end_hdrs_nul
     mov word [edi], 0x0A0D
     add edi, 2
+.end_hdrs_nul:
     mov byte [edi], 0
 
     ; Send HTTP headers
@@ -1792,6 +1948,9 @@ net_http_request:
 .got_b:
     cmp dword [http_is_chunked], 1
     jne .copy_plain_body
+    mov eax, [http_raw_dst]
+    add eax, [html_raw_len]
+    mov [http_chunk_end], eax
     mov edi, [http_body_dst]
     mov ecx, [http_max_len]
     call http_decode_chunked
@@ -2294,29 +2453,41 @@ net_dhcp_acquire:
     cmp dword [esi + 46], 0x4B434148
     jne .wait_ack
 
-    ; Seed mask/gw/dns from DHCPOFFER before overlaying DHCPACK options
-    mov eax, [esi + 58]
-    mov [net_my_ip], eax
-    cmp dword [dhcp_off_mask], 0
-    je .sk_om
-    mov eax, [dhcp_off_mask]
-    mov [net_mask], eax
-.sk_om:
+    ; Parse DHCPACK options bounded by actual packet length, verifying Option 53 == 5 (DHCPACK)
+    sub ecx, 282
+    push esi
+    add esi, 42 + 240                   ; options start
+    xor bl, bl                          ; Option 53 message type (5=ACK, 6=NAK)
+    push ecx
+    mov edx, [dhcp_off_mask]
     mov eax, [dhcp_off_gw]
     mov [net_gw_ip], eax
     mov eax, [dhcp_off_dns]
     mov [net_dns_ip], eax
-    add esi, 42 + 240                   ; options start
-    mov ecx, 300
+    test edx, edx
+    jz .sk_om
+    mov [net_mask], edx
+.sk_om:
+    pop ecx
+    mov dword [dhcp_lease_secs], 3600
 .opt_l:
     test ecx, ecx
-    jz .ack_done
+    jz .opt_end
     mov al, [esi]
     cmp al, 255
-    je .ack_done
+    je .opt_end
     cmp al, 0
     je .opt_pad
+    cmp ecx, 2
+    jb .opt_end
     movzx edx, byte [esi + 1]
+    cmp al, 53                          ; DHCP Message Type
+    jne .o_mask
+    cmp edx, 1
+    jb .o_nx
+    mov bl, [esi + 2]
+    jmp .o_nx
+.o_mask:
     cmp al, 1                           ; Subnet Mask
     jne .o_gw
     cmp edx, 4
@@ -2334,21 +2505,40 @@ net_dhcp_acquire:
     jmp .o_nx
 .o_dns:
     cmp al, 6                           ; DNS Server
-    jne .o_nx
+    jne .o_lease
     cmp edx, 4
     jb .o_nx
     mov eax, [esi + 2]
     mov [net_dns_ip], eax
+    jmp .o_nx
+.o_lease:
+    cmp al, 51                          ; IP Address Lease Time (BE u32 sec)
+    jne .o_nx
+    cmp edx, 4
+    jb .o_nx
+    mov eax, [esi + 2]
+    bswap eax
+    cmp eax, 60
+    jae .o_l_ok
+    mov eax, 60
+.o_l_ok:
+    mov [dhcp_lease_secs], eax
 .o_nx:
     lea esi, [esi + edx + 2]
     sub ecx, edx
     sub ecx, 2
     jns .opt_l
-    jmp .ack_done
+    jmp .opt_end
 .opt_pad:
     inc esi
     dec ecx
     jmp .opt_l
+.opt_end:
+    pop esi
+    cmp bl, 5                           ; DHCPACK required!
+    jne .wait_ack
+    mov eax, [esi + 58]
+    mov [net_my_ip], eax
 
 .ack_done:
     ; Fallbacks if router omitted Option 3 (gw) or Option 6 (dns)
@@ -2364,6 +2554,8 @@ net_dhcp_acquire:
 .dns_set:
     mov byte [dhcp_ok], 1
     mov byte [dhcp_stage], 3
+    mov eax, [uptime_secs]
+    mov [dhcp_acquired_sec], eax
     mov byte [net_gw_mac_valid], 0
     mov byte [net_lan_arp_valid], 0
     ; Pre-seed gateway MAC if DHCP server IS the gateway!
@@ -2982,6 +3174,8 @@ net_dns_ip:         db 10, 0, 2, 3      ; QEMU SLIRP DNS
 dhcp_ok:            db 0
 dhcp_stage:         db 0
 dhcp_attempt:       db 0
+dhcp_lease_secs:    dd 3600
+dhcp_acquired_sec:  dd 0
 arp_retried:        db 0
 tcp_syn_retried:    db 0
 ping_err_code:      db 0
@@ -3079,7 +3273,7 @@ str_http_m_put:     db "PUT", 0
 str_http_m_patch:   db "PATCH", 0
 str_http_m_del:     db "DELETE", 0
 str_http_11_host:   db " HTTP/1.1", 13, 10, "Host: ", 0
-str_http_11_ua:     db 13, 10, "User-Agent: HackOS/0.10", 13, 10, "Accept-Encoding: identity", 13, 10, "Connection: close", 13, 10, 0
+str_http_11_ua:     db 13, 10, "User-Agent: Mozilla/5.0 (X11; Linux i686) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", 13, 10, "Accept-Encoding: gzip, deflate, identity", 13, 10, "Accept-Language: en-US,en;q=0.9", 13, 10, "Connection: close", 13, 10, 0
 str_http_clen:      db "Content-Length: ", 0
 str_hdr_te_chunk:   db "transfer-encoding: chunked", 0
 str_hdr_clen_ci:    db "content-length:", 0

@@ -933,6 +933,7 @@ iwi_configure_and_connect:
 .mac_ok:
 
     ; Step A: IWI_CMD_SET_CONFIG (6) right before associating (matches Linux/OpenBSD)
+    ; Disable allow_mgt & report_noise after scan so nearby AP beacons don't overflow RX ring!
     mov edi, iwi_tmp_buf
     xor eax, eax
     mov ecx, 5
@@ -943,10 +944,11 @@ iwi_configure_and_connect:
     cmp byte [iwi_ap_chan], 14
     ja .cfg_11a
     mov byte [iwi_tmp_buf + 11], 1      ; bg_autodetection = 1 for 2.4 GHz
+    mov byte [iwi_tmp_buf + 12], 1      ; enable_cts_to_self for 11g reliability
 .cfg_11a:
     mov byte [iwi_tmp_buf + 15], 30     ; silence_threshold
-    mov byte [iwi_tmp_buf + 17], 1      ; allow_mgt
-    mov byte [iwi_tmp_buf + 18], 1      ; report_noise
+    mov byte [iwi_tmp_buf + 17], 0      ; allow_mgt = 0 during data mode
+    mov byte [iwi_tmp_buf + 18], 0      ; report_noise = 0 during data mode
     mov al, 6
     mov esi, iwi_tmp_buf
     mov cl, 20
@@ -1144,6 +1146,10 @@ iwi_configure_and_connect:
 .conn_now:
     mov byte [wifi_connected], 1
     mov byte [iwi_active], 1
+    mov dword [iwi_tx_stall_cnt], 0
+    mov eax, [uptime_secs]
+    mov [iwi_last_rx_sec], eax
+    mov [iwi_last_tx_sec], eax
     mov dword [iwi_step_ptr], str_iwi_conn
     ; Turn on ThinkPad Wi-Fi LED
     mov esi, [iwi_mmio]
@@ -1154,8 +1160,6 @@ iwi_configure_and_connect:
     mov ebx, eax
     mov eax, IWI_MEM_EVENT_CTL
     call iwi_mem_w4
-    ; Play triumphant Wi-Fi chime!
-    call wifi_test_chime
     popad
     ret
 
@@ -1730,14 +1734,24 @@ iwi_tx_80211:
     add ebp, 15
 .w_tx:
     cmp [esi + IWI_CSR_TX0_RIDX], eax
-    je .done
+    je .tx_ok
     cmp [pit_ticks], ebp
-    jae .done
+    jae .tx_stall
     push ecx
     mov ecx, 100
     call iwi_delay_short
     pop ecx
     jmp .w_tx
+.tx_ok:
+    mov dword [iwi_tx_stall_cnt], 0
+    mov eax, [uptime_secs]
+    mov [iwi_last_tx_sec], eax
+    popad
+    ret
+.tx_stall:
+    inc dword [iwi_tx_stall_cnt]
+    mov eax, [uptime_secs]
+    mov [iwi_last_tx_sec], eax
 .done:
     popad
     ret
@@ -2176,6 +2190,27 @@ iwi_recv_eth:
     jne .none
 
     mov esi, [iwi_mmio]
+    ; Check hardware fatal error / radio-off interrupts immediately
+    mov eax, [esi + IWI_CSR_INTR]
+    test eax, IWI_INTR_FATAL_ERROR
+    jz .chk_rf_int
+    mov dword [esi + IWI_CSR_INTR], IWI_INTR_FATAL_ERROR
+    inc dword [iwi_fatal_cnt]
+    mov byte [wifi_connected], 0
+    mov byte [iwi_active], 0
+    mov dword [iwi_step_ptr], str_iwi_fatal
+    jmp .none
+.chk_rf_int:
+    test eax, IWI_INTR_RADIO_OFF
+    jz .rx_go
+    mov dword [esi + IWI_CSR_INTR], IWI_INTR_RADIO_OFF
+    mov byte [iwi_rf_on], 0
+    mov byte [wifi_rf_on], 0
+    mov byte [wifi_connected], 0
+    mov byte [iwi_active], 0
+    mov dword [iwi_step_ptr], str_iwi_rfkill
+    jmp .none
+.rx_go:
     mov ebx, [esi + IWI_CSR_RX_RIDX]
     mov dword [iwi_rx_consumed], 0
 .loop:
@@ -2190,13 +2225,27 @@ iwi_recv_eth:
     mov dl, [eax + 0]
     cmp dl, 3                           ; NOTIF
     jne .chk_frm
-    cmp byte [eax + 12], 10             ; ASSOCIATION
-    jne .adv
-    cmp byte [eax + 16], 0              ; DEASSOCIATED
-    jne .adv
+    mov cl, [eax + 12]
+    cmp cl, 10                          ; ASSOCIATION
+    jne .chk_bcn_notif
+    mov dl, [eax + 16]
+    mov [iwi_assoc_state], dl
+    cmp dl, 12                          ; anything other than IWI_ASSOCIATED (12) = lost link
+    je .adv
     mov byte [wifi_connected], 0
     mov byte [iwi_active], 0
     mov dword [iwi_step_ptr], str_iwi_deassoc
+    jmp .adv
+.chk_bcn_notif:
+    cmp cl, 17                          ; IWI_NOTIF_TYPE_BEACON_STATE
+    jne .adv
+    cmp dword [eax + 16], 1             ; BEACON_MISSED?
+    jne .adv
+    cmp dword [eax + 20], 16            ; >= 16 consecutive missed beacons?
+    jb .adv
+    mov byte [wifi_connected], 0
+    mov byte [iwi_active], 0
+    mov dword [iwi_step_ptr], str_iwi_bcn_lost
     jmp .adv
 
 .chk_frm:
@@ -2234,6 +2283,8 @@ iwi_recv_eth:
     jz .rx_plain
     cmp ecx, 24                         ; 8B CCMP + 8B LLC + 8B MIC min
     jb .adv
+    cmp ecx, 1580                       ; cap against 1600 B iwi_llc_buf
+    ja .adv
     push esi
     mov esi, wpa_ptk + 32               ; pairwise TK
     test byte [edx + 4], 0x01           ; Addr1 multicast/broadcast -> use GTK
@@ -2252,12 +2303,11 @@ iwi_recv_eth:
     jmp .adv                            ; MIC failed
 .ccmp_ok:
     inc byte [iwi_ccmp_ok_cnt]
+    mov byte [iwi_rx_was_enc], 1
     sub ecx, 16                         ; plaintext length (LLC + payload)
     jmp .check_llc
 
 .rx_plain:
-    cmp byte [iwi_ap_has_rsn], 1
-    je .adv                             ; drop unencrypted data on RSN link
     cmp ecx, 8
     jb .adv
     cmp ecx, 1520
@@ -2269,6 +2319,14 @@ iwi_recv_eth:
     rep movsb
     pop edx
     pop ecx
+    mov byte [iwi_rx_was_enc], 0
+    cmp byte [iwi_ap_has_rsn], 1
+    jne .check_llc
+    ; On RSN links, permit ONLY unencrypted EAPOL (0x888E) for PTK rekey handshakes
+    cmp dword [iwi_llc_buf + 0], 0x0003AAAA
+    jne .adv
+    cmp dword [iwi_llc_buf + 4], 0x8E880000
+    jne .adv
 
 .check_llc:
     cmp ecx, 8
@@ -2278,10 +2336,16 @@ iwi_recv_eth:
     cmp word [iwi_llc_buf + 4], 0x0000
     jne .adv
 
-    ; Handle post-association EAPOL Group Key Rekey (GTK rotation) cleanly
+    ; Refresh RX watchdog timestamp on any valid LLC frame
+    push eax
+    mov eax, [uptime_secs]
+    mov [iwi_last_rx_sec], eax
+    pop eax
+
+    ; Handle post-association EAPOL Group Key & Pairwise PTK Rekey cleanly
     cmp word [iwi_llc_buf + 6], 0x8E88  ; EAPOL 0x888E (BE)
     jne .not_eapol_rx
-    call iwi_handle_gtk_rekey
+    call iwi_handle_eapol_rekey
     jmp .adv
 .not_eapol_rx:
 
@@ -2331,8 +2395,10 @@ iwi_recv_eth:
     pop eax
     ret
 
-; Handle encrypted Group Key Handshake Msg 1/2 (GTK rotation after 4-way handshake)
-iwi_handle_gtk_rekey:
+; Handle post-association EAPOL-Key handshakes:
+;   - Group Key Handshake Msg 1/2 (GTK rotation)
+;   - Pairwise PTK Rekey Msg 1/4 -> Msg 2/4 and Msg 3/4 -> Msg 4/4 (using wpa_ptk_new)
+iwi_handle_eapol_rekey:
     pushad
     cmp byte [iwi_ap_has_rsn], 1
     jne .done
@@ -2345,20 +2411,23 @@ iwi_handle_gtk_rekey:
     jne .done
     mov ax, [edi + 5]                   ; Key Info (BE)
     xchg al, ah
-    ; Group key: Pairwise(0x0008)==0, Ack(0x0080)|MIC(0x0100)|Secure(0x0200)|Enc(0x1000)
-    test ax, 0x0008
-    jnz .done
-    and ax, 0x1380
-    cmp ax, 0x1380
-    jne .done
-
-    ; Echo version & replay counter
-    mov al, [edi + 0]
-    test al, al
+    mov [eap_key_info], ax
+    ; Echo AP protocol version (fallback 2) & replay counter
+    mov bl, [edi + 0]
+    test bl, bl
     jnz .gv_ok
-    mov al, 2
+    mov bl, 2
 .gv_ok:
-    mov [eap_ver], al
+    mov [eap_ver], bl
+    ; Save key descriptor version bits (low 3 bits, default 2)
+    mov bx, ax
+    and bx, 0x0007
+    test bx, bx
+    jnz .kdv_ok
+    mov bx, 2
+.kdv_ok:
+    mov [eap_kd_ver], bx
+
     push edi
     lea esi, [edi + 9]
     mov edi, eap_replay
@@ -2366,7 +2435,14 @@ iwi_handle_gtk_rekey:
     rep movsb
     pop edi
 
-    ; Unwrap GTK using KEK
+    ; Classify Group vs Pairwise rekey
+    test ax, 0x0008                     ; Pairwise bit?
+    jnz .pairwise_rekey
+
+    ; --- Case 1: Group Key Msg 1/2 (Ack|MIC|Secure|Enc = 0x1380) ---
+    and ax, 0x1380
+    cmp ax, 0x1380
+    jne .done
     movzx ecx, word [edi + 97]
     xchg cl, ch
     cmp ecx, 24
@@ -2382,13 +2458,227 @@ iwi_handle_gtk_rekey:
     call aes128_key_unwrap
     pop edi
     jnc .done
+    call iwi_extract_gtk_from_kde
+    ; Build 99-byte Group Key Msg 2/2 (KeyInfo = kdv | MIC(0x0100) | Secure(0x0200))
+    mov edi, eap_tx_buf
+    xor eax, eax
+    mov ecx, 26
+    rep stosd
+    mov al, [eap_ver]
+    mov [eap_tx_buf + 0], al
+    mov byte [eap_tx_buf + 1], 3
+    mov word [eap_tx_buf + 2], 0x5F00
+    mov byte [eap_tx_buf + 4], 2
+    mov ax, [eap_kd_ver]
+    or ax, 0x0300
+    xchg al, ah
+    mov [eap_tx_buf + 5], ax
+    mov esi, eap_replay
+    mov edi, eap_tx_buf + 9
+    mov ecx, 8
+    rep movsb
+    mov esi, wpa_ptk
+    mov eax, 16
+    mov edx, eap_tx_buf
+    mov ecx, 99
+    mov edi, eap_hash_tmp
+    call hmac_sha1
+    mov esi, eap_hash_tmp
+    mov edi, eap_tx_buf + 81
+    mov ecx, 16
+    rep movsb
+    mov ecx, 99
+    call iwi_tx_eapol_encrypted
+    inc dword [iwi_rekey_cnt]
+    jmp .done
 
+.pairwise_rekey:
+    mov dx, ax
+    and dx, 0x01C8                      ; Pairwise|Install|Ack|MIC
+    cmp dx, 0x0088                      ; PTK Rekey Msg 1/4
+    je .ptk_m1
+    cmp dx, 0x01C8                      ; PTK Rekey Msg 3/4
+    je .ptk_m3
+    jmp .done
+
+.ptk_m1:
+    ; Save ANonce from incoming EAPOL Msg 1/4
+    push edi
+    lea esi, [edi + 17]
+    mov edi, eap_anonce
+    mov ecx, 32
+    rep movsb
+    pop edi
+    ; Generate fresh SNonce
+    rdtsc
+    mov [eap_seed + 0], eax
+    mov [eap_seed + 4], edx
+    mov eax, [pit_ticks]
+    mov [eap_seed + 8], eax
+    mov dword [eap_seed + 12], 0x524B4559
+    mov esi, eap_seed
+    mov ecx, 16
+    mov edi, eap_snonce
+    call sha1_hash
+    inc dword [eap_seed + 12]
+    mov esi, eap_seed
+    mov ecx, 16
+    mov edi, eap_hash_tmp
+    call sha1_hash
+    mov esi, eap_hash_tmp
+    mov edi, eap_snonce + 20
+    mov ecx, 12
+    rep movsb
+
+    ; Preserve active wpa_ptk while deriving candidate into wpa_ptk_new!
+    push esi
+    push edi
+    mov esi, wpa_ptk
+    mov edi, eap_ptk_save
+    mov ecx, 16
+    rep movsd
+    pop edi
+    pop esi
+    mov esi, iwi_ap_bssid
+    mov edi, iwi_mac
+    mov eax, eap_anonce
+    mov ebx, eap_snonce
+    call wpa2_derive_ptk                ; writes new PTK to wpa_ptk
+    mov esi, wpa_ptk
+    mov edi, wpa_ptk_new
+    mov ecx, 16
+    rep movsd
+    mov esi, eap_ptk_save
+    mov edi, wpa_ptk
+    mov ecx, 16
+    rep movsd
+
+    ; Build 121-byte Msg 2/4 signed with wpa_ptk_new KCK
+    mov edi, eap_tx_buf
+    xor eax, eax
+    mov ecx, 32
+    rep stosd
+    mov al, [eap_ver]
+    mov [eap_tx_buf + 0], al
+    mov byte [eap_tx_buf + 1], 3
+    mov word [eap_tx_buf + 2], 0x7500
+    mov byte [eap_tx_buf + 4], 2
+    mov ax, [eap_kd_ver]
+    or ax, 0x0108                       ; Pairwise | MIC
+    xchg al, ah
+    mov [eap_tx_buf + 5], ax
+    mov esi, eap_replay
+    mov edi, eap_tx_buf + 9
+    mov ecx, 8
+    rep movsb
+    mov esi, eap_snonce
+    mov edi, eap_tx_buf + 17
+    mov ecx, 32
+    rep movsb
+    mov word [eap_tx_buf + 97], 0x1600
+    mov esi, iwi_rsn_ie_active
+    mov edi, eap_tx_buf + 99
+    mov ecx, 22
+    rep movsb
+    mov esi, wpa_ptk_new
+    mov eax, 16
+    mov edx, eap_tx_buf
+    mov ecx, 121
+    mov edi, eap_hash_tmp
+    call hmac_sha1
+    mov esi, eap_hash_tmp
+    mov edi, eap_tx_buf + 81
+    mov ecx, 16
+    rep movsb
+    mov ecx, 121
+    cmp byte [iwi_rx_was_enc], 1
+    jne .tx_m2_plain
+    call iwi_tx_eapol_encrypted
+    jmp .done
+.tx_m2_plain:
+    call iwi_tx_eapol_frame
+    jmp .done
+
+.ptk_m3:
+    ; Unwrap GTK (if encrypted KDE present) using wpa_ptk_new KEK
+    movzx ecx, word [edi + 97]
+    xchg cl, ch
+    test word [eap_key_info], 0x1000
+    jz .m3_send
+    cmp ecx, 24
+    jb .m3_send
+    cmp ecx, 168
+    ja .m3_send
+    test ecx, 7
+    jnz .m3_send
+    push edi
+    lea edx, [edi + 99]
+    mov esi, wpa_ptk_new + 16
+    mov edi, eap_kd_plain
+    call aes128_key_unwrap
+    pop edi
+    jnc .m3_send
+    call iwi_extract_gtk_from_kde
+
+.m3_send:
+    ; Build 99-byte Msg 4/4 signed with wpa_ptk_new KCK
+    mov edi, eap_tx_buf
+    xor eax, eax
+    mov ecx, 26
+    rep stosd
+    mov al, [eap_ver]
+    mov [eap_tx_buf + 0], al
+    mov byte [eap_tx_buf + 1], 3
+    mov word [eap_tx_buf + 2], 0x5F00
+    mov byte [eap_tx_buf + 4], 2
+    mov ax, [eap_kd_ver]
+    or ax, 0x0308                       ; Pairwise | MIC | Secure
+    xchg al, ah
+    mov [eap_tx_buf + 5], ax
+    mov esi, eap_replay
+    mov edi, eap_tx_buf + 9
+    mov ecx, 8
+    rep movsb
+    mov esi, wpa_ptk_new
+    mov eax, 16
+    mov edx, eap_tx_buf
+    mov ecx, 99
+    mov edi, eap_hash_tmp
+    call hmac_sha1
+    mov esi, eap_hash_tmp
+    mov edi, eap_tx_buf + 81
+    mov ecx, 16
+    rep movsb
+    ; Transmit Msg 4/4 under CURRENT TK before swapping in wpa_ptk_new!
+    mov ecx, 99
+    cmp byte [iwi_rx_was_enc], 1
+    jne .tx_m4_plain
+    call iwi_tx_eapol_encrypted
+    jmp .m3_install
+.tx_m4_plain:
+    call iwi_tx_eapol_frame
+.m3_install:
+    mov esi, wpa_ptk_new
+    mov edi, wpa_ptk
+    mov ecx, 12                         ; 48 bytes (KCK + KEK + TK)
+    rep movsd
+    mov dword [iwi_tx_pn + 0], 1
+    mov word [iwi_tx_pn + 4], 0
+    mov word [iwi_tx_seq], 0
+    inc dword [iwi_rekey_cnt]
+.done:
+    popad
+    ret
+
+; Helper: scan unwrapped eap_kd_plain (ECX = wrapped len) for GTK KDE
+iwi_extract_gtk_from_kde:
+    pushad
     mov esi, eap_kd_plain
     sub ecx, 8
     lea ebp, [esi + ecx]
 .gk_l:
     cmp esi, ebp
-    jae .send_g2
+    jae .done
     mov dl, [esi + 0]
     cmp dl, 0xDD
     jne .gk_nx
@@ -2407,7 +2697,7 @@ iwi_handle_gtk_rekey:
     rep movsb
     pop esi
     mov byte [iwi_gtk_ok], 1
-    jmp .send_g2
+    jmp .done
 .gk_nx:
     cmp dl, 0xDD
     je .gk_adv
@@ -2417,35 +2707,14 @@ iwi_handle_gtk_rekey:
     movzx eax, byte [esi + 1]
     lea esi, [esi + eax + 2]
     jmp .gk_l
+.done:
+    popad
+    ret
 
-.send_g2:
-    ; Build 99-byte Group Key Msg 2/2 (KeyInfo = 0x0302 BE: ver2+Group+MIC+Secure)
-    mov edi, eap_tx_buf
-    xor eax, eax
-    mov ecx, 26
-    rep stosd
-    mov al, [eap_ver]
-    mov [eap_tx_buf + 0], al
-    mov byte [eap_tx_buf + 1], 3
-    mov word [eap_tx_buf + 2], 0x5F00   ; body len = 95 (BE)
-    mov byte [eap_tx_buf + 4], 2
-    mov word [eap_tx_buf + 5], 0x0203   ; KeyInfo = 0x0302 (BE)
-    mov esi, eap_replay
-    mov edi, eap_tx_buf + 9
-    mov ecx, 8
-    rep movsb
-    mov esi, wpa_ptk
-    mov eax, 16
-    mov edx, eap_tx_buf
-    mov ecx, 99
-    mov edi, eap_hash_tmp
-    call hmac_sha1
-    mov esi, eap_hash_tmp
-    mov edi, eap_tx_buf + 81
-    mov ecx, 16
-    rep movsb
-
-    ; Build 24B protected 802.11 ToDS header & encrypt with TK!
+; Helper: send eap_tx_buf (ECX bytes) encrypted with active TK (wpa_ptk + 32)
+iwi_tx_eapol_encrypted:
+    pushad
+    push ecx
     mov edi, iwi_tx_hdr
     xor eax, eax
     mov ecx, 6
@@ -2471,26 +2740,143 @@ iwi_handle_gtk_rekey:
 
     mov dword [iwi_llc_buf + 0], 0x0003AAAA
     mov dword [iwi_llc_buf + 4], 0x8E880000
+    pop ecx
+    push ecx
     mov esi, eap_tx_buf
     mov edi, iwi_llc_buf + 8
-    mov ecx, 99
     rep movsb
-
+    pop ecx
+    add ecx, 8                          ; LLC + EAPOL body
+    push ecx
     mov esi, wpa_ptk + 32
     mov edx, iwi_tx_hdr
     mov ebx, iwi_tx_pn
     mov eax, iwi_llc_buf
-    mov ecx, 107                        ; 8B LLC + 99B EAPOL
     mov edi, iwi_ccmp_buf
     call ccmp_encrypt
     inc dword [iwi_tx_pn + 0]
     jnz .gpn_ok
     inc word [iwi_tx_pn + 4]
 .gpn_ok:
+    pop ecx
+    add ecx, 16                         ; +8B CCMP hdr +8B MIC
     mov esi, iwi_tx_hdr
     mov edx, iwi_ccmp_buf
-    mov ecx, 123                        ; 107 + 8B CCMP hdr + 8B MIC
     call iwi_tx_80211
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; iwi_tick_1hz: Self-healing Wi-Fi watchdog, idle keepalive, DHCP renew & reconnect
+; ----------------------------------------------------------------------------
+iwi_tick_1hz:
+    pushad
+    cmp byte [iwi_present], 1
+    jne .done
+    cmp byte [nic_present], 1
+    je .done
+
+    ; Poll live RF-Kill hardware switch
+    mov esi, [iwi_mmio]
+    test esi, esi
+    jz .done
+    mov eax, [esi + IWI_CSR_IO]
+    mov [wifi_hw_reg], eax
+    test eax, IWI_IO_RADIO_ENABLED
+    jnz .rf_is_on
+    mov byte [iwi_rf_on], 0
+    mov byte [wifi_rf_on], 0
+    cmp byte [iwi_active], 1
+    jne .done
+    mov byte [iwi_active], 0
+    mov byte [wifi_connected], 0
+    mov dword [iwi_step_ptr], str_iwi_rfkill
+    jmp .done
+.rf_is_on:
+    mov byte [iwi_rf_on], 1
+    mov byte [wifi_rf_on], 1
+
+    cmp byte [iwi_active], 1
+    jne .try_reconn
+
+    ; --- Connected Watchdog ---
+    cmp dword [iwi_tx_stall_cnt], 3
+    jae .drop_link
+    mov eax, [uptime_secs]
+    sub eax, [iwi_last_rx_sec]
+    cmp eax, 65
+    jae .drop_link
+
+    ; Idle keepalive: send ARP probe every 20s of TX silence (when no active stream/SSH)
+    cmp byte [ssh_tcp_open], 1
+    je .done
+    cmp byte [hkav_active], 1
+    je .done
+    mov eax, [uptime_secs]
+    sub eax, [iwi_last_tx_sec]
+    cmp eax, 20
+    jb .chk_dhcp_renew
+    call net_send_gw_arp_probe
+    mov eax, [uptime_secs]
+    mov [iwi_last_tx_sec], eax
+    jmp .done
+
+.chk_dhcp_renew:
+    cmp byte [dhcp_ok], 1
+    jne .done
+    mov eax, [dhcp_lease_secs]
+    shr eax, 1                          ; T1 = lease / 2
+    cmp eax, 300
+    jae .t1_ok
+    mov eax, 300
+.t1_ok:
+    mov ebx, [uptime_secs]
+    sub ebx, [dhcp_acquired_sec]
+    cmp ebx, eax
+    jb .done
+    call net_dhcp_acquire
+    jmp .done
+
+.drop_link:
+    mov byte [iwi_active], 0
+    mov byte [wifi_connected], 0
+    mov dword [iwi_step_ptr], str_iwi_reconn
+    mov dword [iwi_reconn_next_sec], 0
+    jmp .done
+
+.try_reconn:
+    cmp byte [iwi_want_connect], 1
+    jne .done
+    cmp byte [active_modal], DLG_NONE
+    jne .done
+    cmp byte [pen_cal_mode], 0
+    jne .done
+    mov eax, [uptime_secs]
+    cmp eax, [iwi_reconn_next_sec]
+    jb .done
+    mov dword [iwi_step_ptr], str_iwi_reconn
+    call iwi_probe_init
+    cmp byte [wifi_connected], 1
+    jne .rc_fail
+    call net_dhcp_acquire
+    mov dword [iwi_reconn_backoff], 3
+    mov dword [iwi_tx_stall_cnt], 0
+    mov eax, [uptime_secs]
+    mov [iwi_last_rx_sec], eax
+    mov [iwi_last_tx_sec], eax
+    inc dword [iwi_reconn_cnt]
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.rc_fail:
+    mov eax, [iwi_reconn_backoff]
+    shl eax, 1
+    cmp eax, 30
+    jbe .bo_ok
+    mov eax, 30
+.bo_ok:
+    mov [iwi_reconn_backoff], eax
+    add eax, [uptime_secs]
+    mov [iwi_reconn_next_sec], eax
 .done:
     popad
     ret
@@ -2547,6 +2933,16 @@ iwi_format_dbg_line:
     mov al, [iwi_ccmp_fail_cnt]
     call fmt_hex8_raw
     add edi, 2
+    mov dword [edi], " rc:"
+    add edi, 4
+    mov al, byte [iwi_reconn_cnt]
+    call fmt_hex8_raw
+    add edi, 2
+    mov dword [edi], " rk:"
+    add edi, 4
+    mov al, byte [iwi_rekey_cnt]
+    call fmt_hex8_raw
+    add edi, 2
     mov byte [edi], 0
     popad
     ret
@@ -2588,7 +2984,19 @@ iwi_rx_data_cnt:    db 0
 iwi_ccmp_ok_cnt:    db 0
 iwi_ccmp_fail_cnt:  db 0
 eap_ver:            db 2
-iwi_dbg_buf:        times 56 db 0
+eap_kd_ver:         dw 2
+iwi_rx_was_enc:     db 0
+iwi_want_connect:   db 0
+iwi_last_rx_sec:    dd 0
+iwi_last_tx_sec:    dd 0
+iwi_tx_stall_cnt:   dd 0
+iwi_fatal_cnt:      dd 0
+iwi_reconn_cnt:     dd 0
+iwi_rekey_cnt:      dd 0
+iwi_reconn_backoff: dd 3
+iwi_reconn_next_sec: dd 0
+eap_ptk_save:       times 64 db 0
+iwi_dbg_buf:        times 64 db 0
 
 bcn_ssid_len:       db 0
 bcn_rx_chan:        db 0
@@ -2670,4 +3078,7 @@ str_iwi_eap_m2:     db "WPA2 EAPOL M2 sent...", 0
 str_iwi_eap_m3:     db "WPA2 EAPOL M3 -> M4...", 0
 str_iwi_eap_f:      db "ERR: EAPOL timed out", 0
 str_iwi_deassoc:    db "Deassociated from AP", 0
+str_iwi_fatal:      db "ERR: Fatal card IRQ, resetting", 0
+str_iwi_bcn_lost:   db "Lost AP beacons, reconnecting", 0
+str_iwi_reconn:     db "Auto-reconnecting Wi-Fi...", 0
 str_iwi_conn:       db "CONNECTED (WPA2-AES)", 0

@@ -1650,8 +1650,9 @@ ssh_connect:
     mov ecx, 8
     rep movsd
 
-    ; TOFU Host Key Fingerprint (SHA-256 of K_S)
+    ; TOFU Host Key Fingerprint (SHA-256 of K_S) — abort on host-key mismatch!
     call ssh_tofu_check
+    jnc .fail
 
     ; 8. Derive keys 'A'..'F'
     mov al, 'A'
@@ -1843,7 +1844,9 @@ ssh_tofu_check:
     mov esi, str_ssh_hk_chg
     mov al, 4
     call term_print
-    jmp .done
+    popad
+    clc
+    ret
 .no_ln:
     pop esi
 .skip_nl:
@@ -1858,7 +1861,9 @@ ssh_tofu_check:
     mov esi, str_ssh_hk_ok
     mov al, 2
     call term_print
-    jmp .done
+    popad
+    stc
+    ret
 
 .record_new:
     mov esi, str_ssh_hk_new
@@ -1893,6 +1898,7 @@ ssh_tofu_check:
     call fs_write_file
 .done:
     popad
+    stc
     ret
 
 ; ============================================================================
@@ -1982,7 +1988,10 @@ ssh_do_userauth:
     sub ecx, SSH_MSG_STAGE
     call ssh_send_pkt
 
+    mov dword [ssh_ki_rounds], 8
 .ki_loop:
+    dec dword [ssh_ki_rounds]
+    js .fail
     mov edx, 1000
     call ssh_recv_pkt_filtered
     jnc .fail
@@ -2002,6 +2011,8 @@ ssh_do_userauth:
     call ssh_get_u32
     add esi, eax
     call ssh_get_u32                    ; num_prompts
+    cmp eax, 8
+    ja .fail
     mov ebp, eax
 
     mov edi, SSH_MSG_STAGE
@@ -2031,6 +2042,8 @@ ssh_do_userauth:
     popad
     clc
     ret
+
+ssh_ki_rounds: dd 0
 
 ; ssh_open_channel: opens session channel 0
 ssh_open_channel:
@@ -3044,6 +3057,19 @@ sftp_get:
     call ssh_get_u32
     test eax, eax
     jz .rdone
+    cmp eax, 16384
+    ja .fail_close
+    mov ecx, FS_MAX_SIZE
+    sub ecx, [sf_off]
+    jbe .rtrunc
+    cmp eax, ecx
+    jbe .sf_fit
+    mov edi, SSH_XFER_BUF
+    add edi, [sf_off]
+    add [sf_off], ecx
+    rep movsb
+    jmp .rtrunc
+.sf_fit:
     mov ecx, eax
     mov edi, SSH_XFER_BUF
     add edi, [sf_off]

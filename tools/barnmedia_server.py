@@ -17,16 +17,109 @@ Endpoints (HTTP/1.0, Connection: close):
 
 import argparse
 import http.server
+import io
 import json
 import os
+import re
 import shlex
 import shutil
 import socketserver
 import struct
 import subprocess
 import sys
+import threading
 import urllib.parse
+import urllib.request
 from pathlib import Path
+
+try:
+    from playwright.sync_api import sync_playwright
+    HAS_PLAYWRIGHT = True
+except Exception:
+    HAS_PLAYWRIGHT = False
+
+try:
+    from PIL import Image
+    HAS_PIL = True
+except Exception:
+    HAS_PIL = False
+
+_WEB_LOCK = threading.Lock()
+_WEB_PW = None
+_WEB_BROWSER = None
+_WEB_PAGE = None
+_WEB_CUR_URL = ""
+_WEB_CUR_W = 640
+_WEB_CUR_H = 360
+
+
+def _encode_baseline_jpg(raw_bytes, quality=72):
+    if HAS_PIL:
+        im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=quality, progressive=False, optimize=False, subsampling=2)
+        return buf.getvalue()
+    # Fallback via ffmpeg if Pillow isn't installed
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        p = subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+             "-vf", "format=yuvj420p", "-q:v", "6", "-f", "mjpeg", "pipe:1"],
+            input=raw_bytes, capture_output=True, timeout=15,
+        )
+        if p.returncode == 0 and p.stdout.startswith(b"\xff\xd8"):
+            return p.stdout
+    return raw_bytes
+
+
+def _ensure_pw_page(w, h):
+    global _WEB_PW, _WEB_BROWSER, _WEB_PAGE, _WEB_CUR_W, _WEB_CUR_H
+    w = max(320, min(1024, int(w)))
+    h = max(200, min(700, int(h)))
+    if _WEB_PAGE is None:
+        _WEB_PW = sync_playwright().start()
+        _WEB_BROWSER = _WEB_PW.chromium.launch(headless=True)
+        _WEB_PAGE = _WEB_BROWSER.new_page(viewport={"width": w, "height": h}, device_scale_factor=1)
+        _WEB_CUR_W, _WEB_CUR_H = w, h
+    elif w != _WEB_CUR_W or h != _WEB_CUR_H:
+        _WEB_PAGE.set_viewport_size({"width": w, "height": h})
+        _WEB_CUR_W, _WEB_CUR_H = w, h
+    return _WEB_PAGE
+
+
+def _capture_hkwb(page, code=200):
+    global _WEB_CUR_URL
+    title = (page.title() or "")[:62].encode("ascii", "replace")
+    url = (page.url or _WEB_CUR_URL)[:510].encode("ascii", "replace")
+    _WEB_CUR_URL = page.url or _WEB_CUR_URL
+    png = page.screenshot(type="png")
+    jpg = _encode_baseline_jpg(png, quality=72)
+    try:
+        info = page.evaluate("() => [Math.round(window.scrollY||0), Math.round(document.documentElement.scrollHeight||0)]")
+        sy, doch = int(info[0]), int(info[1])
+    except Exception:
+        sy, doch = 0, _WEB_CUR_H
+    hdr = struct.pack("<4sHHHHHIII", b"HKWB", int(code), _WEB_CUR_W, _WEB_CUR_H,
+                      len(title), len(url), len(jpg), max(0, sy), max(_WEB_CUR_H, doch))
+    return hdr + title + url + jpg
+
+
+def _reader_fetch_html(target_url):
+    req = urllib.request.Request(
+        target_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux i686) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,text/plain,*/*;q=0.5",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = resp.read(1040000)
+    html = data.decode("utf-8", errors="replace")
+    # Strip heavy non-renderable modern blocks
+    html = re.sub(r"<script\b[^>]*>.*?</script>", "", html, flags=re.I | re.S)
+    html = re.sub(r"<svg\b[^>]*>.*?</svg>", "", html, flags=re.I | re.S)
+    html = re.sub(r"<template\b[^>]*>.*?</template>", "", html, flags=re.I | re.S)
+    return html.encode("utf-8", errors="replace")
 
 DEFAULT_ROOTS = {
     "Barnmedia": "/mnt/usb20tb/Barnmedia",
@@ -330,6 +423,132 @@ class BarnmediaHandler(http.server.BaseHTTPRequestHandler):
 
         if route == "/stream":
             self._handle_stream(qs)
+            return
+
+        if route == "/web/ping":
+            eng = "playwright" if HAS_PLAYWRIGHT else "reader"
+            self._send_text(200, f"HACKOS_WEB OK engine={eng}\n")
+            return
+
+        if route == "/web/reader":
+            u = (qs.get("url") or [""])[0]
+            if not u.startswith(("http://", "https://")):
+                self._send_text(400, "Invalid URL\n")
+                return
+            try:
+                body = _reader_fetch_html(u)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception as exc:
+                self._send_text(502, f"Reader error: {exc}\n")
+            return
+
+        if route == "/web/nav" and HAS_PLAYWRIGHT:
+            u = (qs.get("url") or [""])[0]
+            w = int((qs.get("w") or ["640"])[0] or 640)
+            h = int((qs.get("h") or ["360"])[0] or 360)
+            with _WEB_LOCK:
+                try:
+                    page = _ensure_pw_page(w, h)
+                    resp = page.goto(u, wait_until="domcontentloaded", timeout=20000)
+                    page.wait_for_timeout(400)
+                    code = resp.status if resp else 200
+                    pkt = _capture_hkwb(page, code)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(pkt)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(pkt)
+                except Exception as exc:
+                    self._send_text(502, f"Nav error: {exc}\n")
+            return
+
+        if route == "/web/click" and HAS_PLAYWRIGHT:
+            x = int((qs.get("x") or ["0"])[0] or 0)
+            y = int((qs.get("y") or ["0"])[0] or 0)
+            w = int((qs.get("w") or ["640"])[0] or 640)
+            h = int((qs.get("h") or ["360"])[0] or 360)
+            with _WEB_LOCK:
+                try:
+                    page = _ensure_pw_page(w, h)
+                    page.mouse.click(x, y)
+                    page.wait_for_timeout(350)
+                    pkt = _capture_hkwb(page, 200)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(pkt)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(pkt)
+                except Exception as exc:
+                    self._send_text(502, f"Click error: {exc}\n")
+            return
+
+        if route == "/web/scroll" and HAS_PLAYWRIGHT:
+            dy = int((qs.get("dy") or ["120"])[0] or 120)
+            with _WEB_LOCK:
+                try:
+                    page = _ensure_pw_page(_WEB_CUR_W, _WEB_CUR_H)
+                    page.mouse.wheel(0, dy)
+                    page.wait_for_timeout(200)
+                    pkt = _capture_hkwb(page, 200)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(pkt)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(pkt)
+                except Exception as exc:
+                    self._send_text(502, f"Scroll error: {exc}\n")
+            return
+
+        if route == "/web/key" and HAS_PLAYWRIGHT:
+            key = (qs.get("k") or [""])[0]
+            txt = (qs.get("text") or [""])[0]
+            with _WEB_LOCK:
+                try:
+                    page = _ensure_pw_page(_WEB_CUR_W, _WEB_CUR_H)
+                    if txt:
+                        page.keyboard.type(txt)
+                    elif key:
+                        page.keyboard.press(key)
+                    page.wait_for_timeout(250)
+                    pkt = _capture_hkwb(page, 200)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(pkt)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(pkt)
+                except Exception as exc:
+                    self._send_text(502, f"Key error: {exc}\n")
+            return
+
+        if route in ("/web/back", "/web/fwd", "/web/reload") and HAS_PLAYWRIGHT:
+            with _WEB_LOCK:
+                try:
+                    page = _ensure_pw_page(_WEB_CUR_W, _WEB_CUR_H)
+                    if route == "/web/back":
+                        page.go_back(wait_until="domcontentloaded", timeout=15000)
+                    elif route == "/web/fwd":
+                        page.go_forward(wait_until="domcontentloaded", timeout=15000)
+                    else:
+                        page.reload(wait_until="domcontentloaded", timeout=15000)
+                    page.wait_for_timeout(350)
+                    pkt = _capture_hkwb(page, 200)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(pkt)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(pkt)
+                except Exception as exc:
+                    self._send_text(502, f"Hist error: {exc}\n")
             return
 
         self._send_text(404, "Not found\n")

@@ -1113,24 +1113,45 @@ x25519_scalarmult:
 ; ============================================================================
 ; 5. RFC 8446 TLS 1.3 Client State Machine (TLS_AES_128_GCM_SHA256)
 ; ============================================================================
-; PRNG helper: mixes RDTSC, PIT ticks, RTC, and counter via SHA-256 -> EDI (32B)
+; PRNG helper: forward-secret SHA-256 CTR-DRBG mixing RDTSC, PIT, RTC, input & state -> EDI (32B)
 tls_prng32:
     pushad
     mov [tp_out], edi
     rdtsc
-    mov [tp_seed + 0], eax
-    mov [tp_seed + 4], edx
+    xor [tp_seed + 0], eax
+    xor [tp_seed + 4], edx
     mov eax, [pit_ticks]
-    xor eax, [tp_ctr]
-    mov [tp_seed + 8], eax
+    xor [tp_seed + 8], eax
     mov eax, [rtc_sec]
-    mov [tp_seed + 12], eax
+    xor [tp_seed + 12], eax
+    mov eax, [mouse_x]
+    xor [tp_seed + 16], eax
+    mov eax, [mouse_y]
+    xor [tp_seed + 20], eax
+    mov eax, [irq_kbd_cnt]
+    xor [tp_seed + 24], eax
     inc dword [tp_ctr]
     mov eax, [tp_ctr]
-    add [tp_seed + 16], eax
+    add [tp_seed + 28], eax
+    ; Ratchet state: seed = SHA256(seed)
+    mov esi, tp_seed
+    mov ecx, 32
+    mov edi, tp_seed
+    call sha256_hash
+    ; Output with domain separation: out = SHA256(seed ^ ctr)
+    mov eax, [tp_ctr]
+    xor [tp_seed + 28], eax
     mov esi, tp_seed
     mov ecx, 32
     mov edi, [tp_out]
+    call sha256_hash
+    ; Forward-secrecy ratchet: seed = SHA256(seed || ctr')
+    inc dword [tp_ctr]
+    mov eax, [tp_ctr]
+    xor [tp_seed + 24], eax
+    mov esi, tp_seed
+    mov ecx, 32
+    mov edi, tp_seed
     call sha256_hash
     popad
     ret
@@ -1286,8 +1307,8 @@ tls_send_encrypted:
     mov [tls_tx_in_len], ecx
     mov [tls_tx_ctype], bl
 
-    ; Stage plaintext || inner_type in TLS_DEC_BUF
-    mov edi, TLS_DEC_BUF
+    ; Stage plaintext || inner_type in dedicated TLS_TX_BUF (never clobbers TLS_DEC_BUF!)
+    mov edi, TLS_TX_BUF
     rep movsb
     mov al, [tls_tx_ctype]
     mov [edi], al
@@ -1316,7 +1337,7 @@ tls_send_encrypted:
     mov dword [gcm_nonce], tls_nonce_buf
     mov dword [gcm_aad], TLS_ENC_BUF
     mov dword [gcm_aad_len], 5
-    mov dword [gcm_in], TLS_DEC_BUF
+    mov dword [gcm_in], TLS_TX_BUF
     mov [gcm_in_len], ecx
     mov dword [gcm_out], TLS_ENC_BUF + 5
     lea eax, [TLS_ENC_BUF + 5 + ecx]
@@ -1584,6 +1605,18 @@ tls_connect:
     mov edx, tls_server_pub
     mov edi, tls_shared
     call x25519_scalarmult
+
+    ; RFC 7748 Section 6.1: reject all-zero shared secret (low-order curve point)
+    xor eax, eax
+    mov ecx, 8
+    mov esi, tls_shared
+.x25519_zchk:
+    or eax, [esi]
+    add esi, 4
+    dec ecx
+    jnz .x25519_zchk
+    test eax, eax
+    jz .err_sh
 
     ; Derive TLS 1.3 Handshake Traffic Secrets (RFC 8446 Section 7.1)
     ; empty_hash = SHA256("")

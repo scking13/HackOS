@@ -43,6 +43,7 @@ kernel_entry:
     call wacom_init
     call detect_cpu
     call perf_init
+    call heap_init
     call btn_init
     call ac97_init
     call mp3_init
@@ -55,6 +56,8 @@ kernel_entry:
     call smb_selftest
     call img_selftest
     call term_init
+    call js_init
+    call js_selftest
     call web_init
     call files_init
     call note_init
@@ -64,9 +67,11 @@ kernel_entry:
     call gcal_selftest
     call fs_init
     call fs_load_all_state
+    call pkg_init
     call ssh_load_hosts
     call gem_init
     call gh_init
+    call doom_init
 
     ; Initial render before enabling interrupts
     call gui_render_scene
@@ -88,6 +93,10 @@ kernel_entry:
     jmp .play_snd
 .try_wifi:
     call iwi_probe_init
+    cmp byte [iwi_present], 1
+    jne .no_iwi_want
+    mov byte [iwi_want_connect], 1
+.no_iwi_want:
     cmp byte [wifi_connected], 1
     jne .play_snd
     call net_dhcp_acquire
@@ -98,17 +107,18 @@ kernel_entry:
     call gcal_sync_current_view
 .wifi_no_gcal:
     mov byte [gui_full_dirty], 1
-    jmp main_loop
 
 .play_snd:
-    mov esi, melody_boot
-    call sound_play_melody
+    call sound_play_boot_ambient
 
 main_loop:
     call wacom_poll
     call ac97_poll
     call h264_poll
     call hkav_poll
+    call web_js_poll
+    call doom_poll
+    call pkg_poll_all
     cmp byte [ssh_tcp_open], 1
     jne .chk_hkav_net
     call ssh_poll
@@ -122,12 +132,16 @@ main_loop:
     cmp byte [alt_tab_pending], 1
     jne .chk_start_key
     mov byte [alt_tab_pending], 0
+    cmp byte [active_modal], DLG_NONE
+    jne .chk_start_key
     call gui_alt_tab
 
 .chk_start_key:
     cmp byte [start_menu_pending], 1
     jne .chk_alt_f4_key
     mov byte [start_menu_pending], 0
+    cmp byte [active_modal], DLG_NONE
+    jne .chk_alt_f4_key
     call gui_toggle_start_menu
 
 .chk_alt_f4_key:
@@ -140,12 +154,16 @@ main_loop:
     cmp byte [run_dlg_pending], 1
     jne .chk_perf_key
     mov byte [run_dlg_pending], 0
+    cmp byte [active_modal], DLG_NONE
+    jne .chk_perf_key
     call gui_open_run_dialog
 
 .chk_perf_key:
     cmp byte [perf_open_pending], 1
     jne .chk_btn_action
     mov byte [perf_open_pending], 0
+    cmp byte [active_modal], DLG_NONE
+    jne .chk_btn_action
     mov edi, WIN_PERFMON
     call win_restore_and_focus
     mov byte [gui_full_dirty], 1
@@ -168,6 +186,7 @@ main_loop:
     call cal_check_reminders
     call gh_tick_1hz
     call perf_tick_1hz
+    call iwi_tick_1hz
     mov byte [gui_full_dirty], 1
 
 .mouse_step:
@@ -234,6 +253,10 @@ main_loop:
 %include "src/kernel/app_greenhouse.asm"
 %include "src/kernel/hdd_install.asm"
 %include "src/kernel/app_paint.asm"
+%include "src/kernel/app_doom.asm"
+%include "src/kernel/abi.asm"
+%include "src/kernel/pkg.asm"
+%include "src/kernel/ui_kit.asm"
 %include "src/kernel/gui.asm"
 %include "src/kernel/gui_icons.asm"
 %include "src/kernel/gui_shell.asm"
@@ -326,7 +349,7 @@ md_path_buf:        resb 128
 media_ext_track:    resb 96
 paint_bmp_lut:      resb 256
 arp_reply_buf:      resb 128
-fs_cfg_buf:         resb 128
+fs_cfg_buf:         resb 256
 note_tmp_line:      resb 128
 term_in_buf:        resb 128
 term_cmd_work:      resb 128
@@ -340,6 +363,7 @@ ssh_p_arg2:         resb 128
 
 ; Reclaimed v0.15.0 high-RAM .bss buffers (~5.6 KB saved from kernel.bin)
 wpa_ptk:            resb 64
+wpa_ptk_new:        resb 64
 sha_pad:            resb 128
 hm_key:             resb 64
 hm_outer:           resb 96
@@ -399,11 +423,13 @@ note_find_buf:      resb 64
 note_repl_buf:      resb 64
 run_in_buf:         resb 68
 panic_line:         resb 64
-wacom_rx_ring:      resb 64
+wacom_rx_ring:      resb 512
 barn_host:          resb 64
 hkav_cur_share:     resb 48
 hkav_cur_path:      resb 256
 hkav_req_buf:       resb 512
+kbd_down:           resb 128
+kbd_e0_down:        resb 128
 bss_end:
 
 %if (text_end - kernel_entry) > 524288

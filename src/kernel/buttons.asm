@@ -263,8 +263,7 @@ btn_poll_pending:
           jmp .done
 .a_theme: call gui_next_theme
           jmp .done
-.a_chime: mov esi, melody_boot
-          call sound_play_melody
+.a_chime: call sound_play_boot_ambient
           jmp .done
 .a_max:   movzx edx, byte [z_order + WIN_COUNT - 1]
           imul esi, edx, WIN_STRUCT_SZ
@@ -709,15 +708,15 @@ draw_diag_buttons:
     test byte [ps2_buttons], 1
     mov esi, str_bt_ml
     call .draw_pill
-    add eax, 28
+    add eax, 42
     test byte [ps2_buttons], 4
     mov esi, str_bt_mm
     call .draw_pill
-    add eax, 28
+    add eax, 42
     test byte [ps2_buttons], 2
     mov esi, str_bt_mr
     call .draw_pill
-    add eax, 34
+    add eax, 44
     mov esi, str_bt_whl
     mov edi, [thm_panel_fg]
     call gfx_draw_string
@@ -763,7 +762,7 @@ draw_diag_buttons:
     mov esi, str_bt_side
     call .draw_pill
     add eax, 48
-    test byte [pen_buttons], 4
+    test byte [pen_eraser], 1
     mov esi, str_bt_ers
     call .draw_pill
     add eax, 48

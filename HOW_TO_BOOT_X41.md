@@ -1,4 +1,4 @@
-# Booting & Installing HackOS 95 (v0.15.1 — Live MP3 Ring Streaming, AC'97 Underrun Recovery & 16 MB Large-File Transfers) on an IBM ThinkPad X41 Tablet
+# Booting & Installing HackOS 95 (v0.18.0 — Desktop Icon Fix, Self-Healing Wi-Fi, Modern File Explorer + SMB Sidebar, Modern Web Engine & HackDOOM) on an IBM ThinkPad X41 Tablet
 
 HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% standalone on the **IBM ThinkPad X41 Tablet**:
 - Dual-theme **Cyber 3.11 / Classic 3.11** desktop (9 apps + featured Gemini AI bar in Program Manager)
@@ -14,7 +14,37 @@ HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% stan
 
 ---
 
-## 1. What's New in v0.15.1 (Live MP3 Ring Streaming, AC'97 Underrun Fix & 16 MB Transfers)
+## 1. What's New in v0.18.0 (Desktop Icon Fix, Self-Healing Wi-Fi, Modern File Explorer + SMB Sidebar, Modern Web Engine & HackDOOM)
+
+- **Desktop Icon Double-Click Fix (`src/kernel/gui.asm`, `src/kernel/gui_shell.asm`, `src/kernel/ui_kit.asm`):**
+  - Preserved `ECX` across `ui_is_dblclick` and reloaded `[desk_sel_idx]` before calling `gui_launch_desktop_icon`, with bounds guards in `win_restore_and_focus` and `gui_launch_desktop_icon`.
+  - Widened the double-click tolerance window to `65` ticks / `±16 px` for easier clicking on mouse and X41 stylus.
+- **Self-Healing Wi-Fi Stability (`src/kernel/entry.asm`, `src/kernel/wifi.asm`, `src/kernel/net.asm`, `src/kernel/iwi2915.asm`):**
+  - Enabled continuous `net_poll_idle` (up to `16` frames/tick) even while SMB2 is connected, with proper server FIN/RST handling and fixed bare keepalive ACKs (`mov bl, 0x10` + sender MAC copy).
+  - Added `iwi_tick_1hz` watchdog (RF-Kill polling, TX stall / 65s RX silence detection, 20s idle gateway ARP keepalive, DHCP T1 renew using parsed Option 51 lease time, and exponential-backoff auto-reconnect).
+  - Upgraded rekey handling to `iwi_handle_eapol_rekey` (GTK Group Key Msg 1/2 + Pairwise PTK Rekey Msg 1/4 & 3/4 via `wpa_ptk_new` staging) and added `rc:XX rk:XX` diagnostics to `iwi_format_dbg_line`.
+  - Handled `IWI_INTR_FATAL_ERROR`, `IWI_INTR_RADIO_OFF`, missed beacons, and unexpected deassociations cleanly.
+- **Modern File Explorer & Integrated Samba/SMB2 Sidebar (`src/kernel/app_files.asm`, `src/kernel/gui.asm`):**
+  - Redesigned layout (`720×480` default; `600×420` fallback on 640×480) with Back/Fwd/Up/Refresh history (16 entries), clickable Address Bar (`C:`, `\\host`, `\\host\share`), live Search/Filter box, context command ribbon, and widened `[List|Grid]` toggle.
+  - Added left navigation sidebar (`THIS PC` + category filters; `NETWORK (SMB)` with `Discover LAN`, saved server, up to 2 discovered hosts, up to 4 disk shares, and `+ Add / Creds...`) plus a collapsible SMB Connect/Credentials drawer.
+  - Added sortable Details view with procedural color icons, human-readable sizes (`B`/`KB`/`MB`), Grid/Tile view, proportional scrollbar, and status bar.
+- **Cyber Browser Modern Web Upgrades (`src/kernel/bootinfo.inc`, `src/kernel/net.asm`, `src/kernel/img.asm`, `src/kernel/web_js_dom.asm`, `src/kernel/web_net.asm`, `src/kernel/web_render.asm`, `src/kernel/web_ui.asm`, `src/kernel/gui.asm`, `tools/barnmedia_server.py`, `tools/install_barnmedia_skserver.sh`):**
+  - Expanded HTML buffers to `1 MB` each (`HTML_BUF_ADDR`, `HTML_BODY_BUF`), upgraded image cache to `16` slots (`4 MB`), added Chrome 120 `User-Agent`, `Accept-Encoding: gzip, deflate, identity`, and real RFC 1952 `img_gunzip` / RFC 1950 `img_inflate_zlib` decompression.
+  - Added `[Mod]` bridge mode (`HKWB` v1 JPEG frame protocol via `tools/barnmedia_server.py` `/web/*` endpoints) supporting optional headless Chromium (`playwright` + `pillow`) or zero-dependency TLS 1.3 Reader fallback.
+  - Fixed `web_modern_click` coordinate clamping / `EAX` preservation, `web_modern_scroll` `EAX` preservation, and `.mod_done` `web_loading`/history cleanup.
+  - To update `skserver`, copy/run `tools/install_barnmedia_skserver.sh` (and optionally `pip install playwright pillow && playwright install chromium` for full Chromium `[Mod]` rendering).
+- **Pure-Assembly HackDOOM v2.0 (`src/kernel/app_doom.asm`, `src/kernel/doom_maps.inc`, `src/kernel/gui.asm`):**
+  - Exact 16.16 fixed-point **DDA 3D raycaster** (zero fisheye, exact `wallX` mapping, `side==1` face darkening, distance shading, muzzle-flash lighting, view bob, `DOOM_ZBUF` depth buffer).
+  - **Z-buffered billboard renderer** with 40 procedural `32×32` sprites (2-frame animated Zombieman, Shotgun Guy, Imp, Pinky, Cacodemon, Baron of Hell boss, Barrel, 2-frame Explosion, all pickups/keys/weapons, projectiles, bullet puffs, blood splatters) and 16 procedural `64×64` wall textures (`STARTAN`, `TECHWALL`, `STARG3`, `COMPBLUE`, `BRICK`, `DOOR`, `EXIT`, `NUKEAGE`, `BLUEDOOR`, `REDDOOR`, `YELLOWDOOR`, `CRATE`, `SECRET`, `EXITPAD`, `MARBLE`, `NUKEPIPE`).
+  - **5 full `24×24` Episode 1 maps** (`E1M1: Hangar` .. `E1M5: Phobos Anomaly`), **6 weapons** (Fist/Chainsaw, Pistol, Shotgun 5-pellet spread, Chaingun, Rocket Launcher w/ splash & chain reactions, Plasma Rifle), distinct ammo pools, Mouse Wheel cycling (`doom_handle_wheel`), smooth sliding doors & secret pushwalls, Nukeage damage, armor absorption, wall-colliding AI, fog-of-war `Tab` automap, animated Doomguy status bar, title screen with animated Doom fire, Skill/Pause/Controls/Intermission/Death/Victory menus, cheats (`iddqd`, `idkfa`), and PC speaker SFX + looping E1M1 riff (`B`).
+- **Build Sizes (HackDOOM v2.0):**
+  - `mbr.bin`: `512 / 512` B (untouched)
+  - `stage2.bin`: `1,467 / 8,192` B (untouched)
+  - `kernel.bin`: `459,999 / 524,288` B (`64,289` B free in RAM)
+  - `kernel.lz4`: `302,583 / 311,296` B (`8,713` B free compressed on disk)
+  - `hackos.img`: `1,474,560` B
+
+## 2. Previous Milestone: v0.15.1 (Live MP3 Ring Streaming, AC'97 Underrun Fix & 16 MB Transfers)
 
 - **AC'97 DMA Underrun Recovery & 683 ms Cushion (`src/kernel/ac97.asm`):**
   - Fixed the ICH6 `PO_SR.DCH` underrun deadlock where a halted DMA ring caused `(lvi - civ) & 31` to read `31` and stop refilling forever; added automatic `PO_SR` clear, `LVI` resync, and DMA restart.

@@ -253,6 +253,9 @@ irq_wacom_serial:
     in al, dx
     pop edx
 
+WACOM_RX_SZ     equ 512
+WACOM_RX_MASK   equ 511
+
 .drain:
     push edx
     add dx, 5
@@ -261,10 +264,10 @@ irq_wacom_serial:
     test al, 0x01
     jz .eoi
     in al, dx
-    ; Enqueue into 64-byte ring buffer (defer parsing & fs_save_wacom to main_loop)
+    ; Enqueue into 512-byte ring buffer (defer parsing & fs_save_wacom to main_loop)
     mov ecx, [wacom_rx_head]
     lea ebx, [ecx + 1]
-    and ebx, 63
+    and ebx, WACOM_RX_MASK
     cmp ebx, [wacom_rx_tail]
     je .drain
     mov [wacom_rx_ring + ecx], al
@@ -286,7 +289,7 @@ wacom_poll:
     je .uart_l
     mov al, [wacom_rx_ring + ecx]
     inc ecx
-    and ecx, 63
+    and ecx, WACOM_RX_MASK
     mov [wacom_rx_tail], ecx
     call wacom_feed_byte
     jmp .ring_l
@@ -489,10 +492,16 @@ wacom_feed_byte:
     jmp .done
 
 .normal_map:
-    ; Combine with PS/2 buttons
+    ; Combine with PS/2 buttons atomically against IRQ12
+    pushfd
+    cli
     mov al, [ps2_buttons]
     or al, [pen_buttons]
     mov [mouse_buttons], al
+    popfd
+    ; Do not snap cursor to (0,0) when stylus lifts out of proximity
+    cmp byte [pen_in_prox], 1
+    jne .done
 
     ; Stop auto-drifting max once query succeeded or calibrated
     cmp byte [wacom_query_ok], 1
