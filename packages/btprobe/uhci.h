@@ -89,6 +89,8 @@ typedef struct {
     void          *dma_raw;          /* unaligned calloc pointer */
     uint32_t       dma_base;         /* 4096-byte aligned physical base */
     uint32_t       last_td_ctrl;     /* raw ctrl word of last failed TD */
+    uint32_t       last_td_token;    /* raw token word of last failed TD */
+    char           last_fail_stage[20];
 
     uint8_t        intr_toggle;
     uint8_t        intr_armed;

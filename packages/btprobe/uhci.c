@@ -369,7 +369,10 @@ static int uhci_wait_td(UhciState *st, int slot, UhciTD *td, uint32_t timeout_ms
     while ((td->ctrl & UHCI_TD_ACTIVE) != 0u) {
         if ((g_os->ticks_ms() - t0) >= timeout_ms) {
             st->last_td_ctrl = td->ctrl;
+            st->last_td_token = td->token;
             qh_async->elem_link = UHCI_LP_TERM;
+            /* Wait >1 USB frame (~1.5 ms) so HC releases TD_CTRL before reuse */
+            for (int u = 0; u < 1500; u++) io_delay();
             return -2; /* timeout */
         }
         io_delay();
@@ -381,6 +384,7 @@ static int uhci_wait_td(UhciState *st, int slot, UhciTD *td, uint32_t timeout_ms
     qh_async->elem_link = UHCI_LP_TERM;
     if (td->ctrl & UHCI_TD_ERR_MASK) {
         st->last_td_ctrl = td->ctrl;
+        st->last_td_token = td->token;
         return -1;
     }
     return (int)td_actlen(td->ctrl);
@@ -397,15 +401,29 @@ static int uhci_run_single_td(UhciState *st, int slot, uint8_t pid, uint8_t addr
     td->token = td_token(pid, addr, ep, toggle, len);
     td->buffer = (len == 0u) ? 0u : buf_phys;
 
+    __asm__ volatile("" ::: "memory");
     qh_async->elem_link = slot_ptr(st, slot, DMA_OFF_TD_CTRL);
     return uhci_wait_td(st, slot, td, timeout_ms);
+}
+
+static uint16_t uhci_slot_io(const UhciState *st, int slot) {
+    for (int i = 0; i < st->ctrl_count; i++) {
+        if (!st->ctrls[i].is_ehci && (int)st->ctrls[i].uhci_slot == slot) {
+            return st->ctrls[i].io_base;
+        }
+    }
+    return 0u;
 }
 
 /* Phase-by-phase UHCI Control transfer (avoids SPD short-packet bug) */
 static int uhci_control_xfer(UhciState *st, int slot, uint8_t addr, uint8_t mps, uint8_t low_speed,
                              const uint8_t setup8[8], uint8_t *data, uint16_t len,
-                             int is_in, uint32_t timeout_ms) {
+                             int is_in, uint32_t timeout_ms, const char *tag) {
     if (mps == 0u) mps = 8u;
+    uint16_t io = uhci_slot_io(st, slot);
+    if (io != 0u) {
+        outw((uint16_t)(io + UHCI_USBSTS), 0x003Fu); /* clear sticky status before transfer */
+    }
 
     uint8_t *setup_buf = (uint8_t *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_CTRL_SETUP);
     uint8_t *data_buf  = (uint8_t *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_CTRL_BUF);
@@ -414,7 +432,10 @@ static int uhci_control_xfer(UhciState *st, int slot, uint8_t addr, uint8_t mps,
     /* SETUP phase (D=0) */
     int rc = uhci_run_single_td(st, slot, UHCI_PID_SETUP, addr, 0u, 0u, low_speed,
                                 slot_ptr(st, slot, DMA_OFF_CTRL_SETUP), 8u, timeout_ms);
-    if (rc < 0) return rc;
+    if (rc < 0) {
+        snprintf(st->last_fail_stage, sizeof(st->last_fail_stage), "%s:SET", tag ? tag : "CTL");
+        return rc;
+    }
 
     /* DATA phase (D toggles 1,0,1,...) */
     uint16_t done = 0u;
@@ -429,7 +450,10 @@ static int uhci_control_xfer(UhciState *st, int slot, uint8_t addr, uint8_t mps,
         rc = uhci_run_single_td(st, slot, is_in ? UHCI_PID_IN : UHCI_PID_OUT, addr, 0u,
                                 toggle, low_speed, slot_ptr(st, slot, DMA_OFF_CTRL_BUF),
                                 chunk, timeout_ms);
-        if (rc < 0) return rc;
+        if (rc < 0) {
+            snprintf(st->last_fail_stage, sizeof(st->last_fail_stage), "%s:DAT", tag ? tag : "CTL");
+            return rc;
+        }
         if (is_in) {
             if (data && rc > 0) {
                 memcpy(data + done, data_buf, (size_t)rc);
@@ -445,7 +469,10 @@ static int uhci_control_xfer(UhciState *st, int slot, uint8_t addr, uint8_t mps,
     /* STATUS phase (opposite direction, 0 B encoded as 0x7FF, D=1) */
     uint8_t st_pid = (len == 0u || !is_in) ? UHCI_PID_IN : UHCI_PID_OUT;
     rc = uhci_run_single_td(st, slot, st_pid, addr, 0u, 1u, low_speed, 0u, 0u, timeout_ms);
-    if (rc < 0) return rc;
+    if (rc < 0) {
+        snprintf(st->last_fail_stage, sizeof(st->last_fail_stage), "%s:STA", tag ? tag : "CTL");
+        return rc;
+    }
     return (int)done;
 }
 
@@ -456,30 +483,36 @@ static int uhci_reset_port(UhciController *c, int port, uint8_t *out_ls,
     if (out_pre) *out_pre = v;
     if ((v & 0x0001u) == 0u) return 0;
 
-    /* Assert Port Reset (PR) for 60 ms */
+    /* 1. Assert Port Reset (PR) for 50 ms */
     outw(portsc, 0x0200u);
-    g_os->sleep_ms(60);
+    g_os->sleep_ms(50);
+
+    /* 2. Clear PR and wait only ~50 us (MUST be <3 ms so device doesn't enter USB Suspend!) */
     outw(portsc, 0x0000u);
-    g_os->sleep_ms(10);
+    for (int u = 0; u < 50; u++) io_delay();
+
+    /* 3. Immediately clear CSC|PEDC and assert PED=1 so SOF packets start right away */
+    outw(portsc, 0x000Au);
+    io_delay();
+    outw(portsc, 0x0004u);
 
     int enabled = 0;
-    for (int i = 0; i < 10; i++) {
-        v = inw(portsc);
-        if (v & 0x000Au) {
-            outw(portsc, (uint16_t)((v & 0x0004u) | 0x000Au)); /* clear CSC|PEDC */
-        }
-        outw(portsc, 0x0004u); /* set PED */
-        g_os->sleep_ms(10);
+    for (int i = 0; i < 20; i++) {
+        for (int u = 0; u < 100; u++) io_delay();
         v = inw(portsc);
         if (v & 0x0004u) {
             enabled = 1;
             break;
         }
+        outw(portsc, 0x0004u);
     }
+    /* Clear any lingering CSC|PEDC while preserving PED */
+    outw(portsc, (uint16_t)((v & 0x0004u) | 0x000Au));
     if (out_post) *out_post = v;
     if (!enabled) return -1;
     *out_ls = (uint8_t)((v & 0x0100u) ? 1u : 0u);
-    g_os->sleep_ms(30); /* settle after PED=1 */
+    /* 4. With PED=1 (SOFs flowing every 1 ms), wait 20 ms TRSTRCY recovery */
+    g_os->sleep_ms(20);
     return 1;
 }
 
@@ -545,6 +578,7 @@ static void uhci_arm_intr(UhciState *st) {
     td->token = td_token(UHCI_PID_IN, dev->addr, ep, st->intr_toggle, mps);
     td->buffer = slot_ptr(st, slot, DMA_OFF_INTR_BUF);
 
+    __asm__ volatile("" ::: "memory");
     qh_intr->elem_link = slot_ptr(st, slot, DMA_OFF_TD_INTR);
     st->intr_armed = 1u;
 }
@@ -559,11 +593,11 @@ static int uhci_attach_bt_dev(UhciState *st, int dev_idx) {
     uint8_t cfg_val = bt->cfg_val ? bt->cfg_val : 1u;
     uint8_t setup_cfg[8] = { 0x00u, 0x09u, cfg_val, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
     int rc = uhci_control_xfer(st, slot, bt->addr, bt->ep0_mps, bt->low_speed,
-                               setup_cfg, NULL, 0u, 0, 300u);
+                               setup_cfg, NULL, 0u, 0, 300u, "SETCFG");
     if (rc < 0) {
         uhci_refresh_one(owner);
-        ulog(st, "SET_CFG(%u) fail rc=%d TD=%08X STS=%04X",
-             cfg_val, rc, st->last_td_ctrl, owner->usbsts);
+        ulog(st, "SET_CFG(%u) %s rc=%d TD=%08X STS=%04X",
+             cfg_val, st->last_fail_stage, rc, st->last_td_ctrl, owner->usbsts);
         return -1;
     }
     g_os->sleep_ms(20);
@@ -598,17 +632,19 @@ static int uhci_enum_port(UhciState *st, int ctrl_idx, int port, int mark_new) {
 
     uint8_t tmp[1024];
     uint8_t setup_dev8[8] = { 0x80u, 0x06u, 0x00u, 0x01u, 0x00u, 0x00u, 0x08u, 0x00u };
-    int rc = uhci_control_xfer(st, slot, 0u, 8u, low_speed, setup_dev8, tmp, 8u, 1, 300u);
-    if (rc < 8) {
-        /* Retry once with a fresh port reset */
+    int rc = uhci_control_xfer(st, slot, 0u, 8u, low_speed, setup_dev8, tmp, 8u, 1, 300u, "D8");
+    if (rc < 8 && !low_speed) {
+        /* Fallback: fresh reset + Windows-style 64-byte GET_DESC(18) */
         (void)uhci_reset_port(c, port, &low_speed, &pre, &post);
-        rc = uhci_control_xfer(st, slot, 0u, 8u, low_speed, setup_dev8, tmp, 8u, 1, 350u);
+        uint8_t setup_dev18_0[8] = { 0x80u, 0x06u, 0x00u, 0x01u, 0x00u, 0x00u, 18u, 0x00u };
+        rc = uhci_control_xfer(st, slot, 0u, 64u, low_speed, setup_dev18_0, tmp, 18u, 1, 350u, "D18F");
     }
     if (rc < 8) {
         c->port_tried |= (uint8_t)(1u << port);
         uhci_refresh_one(c);
-        ulog(st, "  U%d P%d: GET_DESC(8) rc=%d TD=%08X STS=%04X FR=%04X",
-             slot, port, rc, st->last_td_ctrl, c->usbsts, c->frnum);
+        ulog(st, "  U%d P%d: %s rc=%d TD=%08X TOK=%08X STS=%04X FR=%04X",
+             slot, port, st->last_fail_stage, rc, st->last_td_ctrl,
+             st->last_td_token, c->usbsts, c->frnum);
         return -1;
     }
     uint8_t ep0_mps = tmp[7];
@@ -616,26 +652,31 @@ static int uhci_enum_port(UhciState *st, int ctrl_idx, int port, int mark_new) {
         ep0_mps = 8u;
     }
 
+    /* Windows-style clean reset right before SET_ADDRESS */
+    (void)uhci_reset_port(c, port, &low_speed, &pre, &post);
+
     uint8_t addr = c->next_addr++;
     if (c->next_addr > 120u) c->next_addr = 1u;
     uint8_t setup_addr[8] = { 0x00u, 0x05u, addr, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
-    rc = uhci_control_xfer(st, slot, 0u, ep0_mps, low_speed, setup_addr, NULL, 0u, 0, 300u);
+    rc = uhci_control_xfer(st, slot, 0u, ep0_mps, low_speed, setup_addr, NULL, 0u, 0, 300u, "ADDR");
     if (rc < 0) {
         c->port_tried |= (uint8_t)(1u << port);
         uhci_refresh_one(c);
-        ulog(st, "  U%d P%d: SET_ADDR(%u) rc=%d TD=%08X STS=%04X",
-             slot, port, addr, rc, st->last_td_ctrl, c->usbsts);
+        ulog(st, "  U%d P%d: %s(%u) rc=%d TD=%08X TOK=%08X STS=%04X",
+             slot, port, st->last_fail_stage, addr, rc,
+             st->last_td_ctrl, st->last_td_token, c->usbsts);
         return -1;
     }
-    g_os->sleep_ms(10);
+    g_os->sleep_ms(15);
 
     uint8_t setup_dev18[8] = { 0x80u, 0x06u, 0x00u, 0x01u, 0x00u, 0x00u, 18u, 0x00u };
-    rc = uhci_control_xfer(st, slot, addr, ep0_mps, low_speed, setup_dev18, tmp, 18u, 1, 300u);
+    rc = uhci_control_xfer(st, slot, addr, ep0_mps, low_speed, setup_dev18, tmp, 18u, 1, 300u, "D18");
     if (rc < 18) {
         c->port_tried |= (uint8_t)(1u << port);
         uhci_refresh_one(c);
-        ulog(st, "  U%d P%d: GET_DESC(18) rc=%d TD=%08X STS=%04X",
-             slot, port, rc, st->last_td_ctrl, c->usbsts);
+        ulog(st, "  U%d P%d: %s rc=%d TD=%08X TOK=%08X STS=%04X",
+             slot, port, st->last_fail_stage, rc,
+             st->last_td_ctrl, st->last_td_token, c->usbsts);
         return -1;
     }
 
@@ -663,7 +704,7 @@ static int uhci_enum_port(UhciState *st, int ctrl_idx, int port, int mark_new) {
     }
 
     uint8_t setup_cfg9[8] = { 0x80u, 0x06u, 0x00u, 0x02u, 0x00u, 0x00u, 9u, 0x00u };
-    rc = uhci_control_xfer(st, slot, addr, ep0_mps, low_speed, setup_cfg9, tmp, 9u, 1, 300u);
+    rc = uhci_control_xfer(st, slot, addr, ep0_mps, low_speed, setup_cfg9, tmp, 9u, 1, 300u, "CFG9");
     if (rc >= 9) {
         uint16_t wtot = (uint16_t)(tmp[2] | ((uint16_t)tmp[3] << 8));
         if (wtot > sizeof(tmp)) wtot = (uint16_t)sizeof(tmp);
@@ -671,7 +712,7 @@ static int uhci_enum_port(UhciState *st, int ctrl_idx, int port, int mark_new) {
             0x80u, 0x06u, 0x00u, 0x02u, 0x00u, 0x00u,
             (uint8_t)(wtot & 0xFFu), (uint8_t)(wtot >> 8)
         };
-        rc = uhci_control_xfer(st, slot, addr, ep0_mps, low_speed, setup_cfg, tmp, wtot, 1, 450u);
+        rc = uhci_control_xfer(st, slot, addr, ep0_mps, low_speed, setup_cfg, tmp, wtot, 1, 450u, "CFG");
         if (rc >= 9) {
             uhci_parse_config(dev, tmp, rc);
         }
@@ -895,7 +936,7 @@ int uhci_hci_send_cmd(UhciState *st, const uint8_t *cmd, uint16_t len) {
         (uint8_t)(len & 0xFFu), (uint8_t)(len >> 8)
     };
     return uhci_control_xfer(st, slot, bt->addr, bt->ep0_mps, bt->low_speed,
-                             setup, (uint8_t *)(uintptr_t)cmd, len, 0, 500u);
+                             setup, (uint8_t *)(uintptr_t)cmd, len, 0, 500u, "HCI");
 }
 
 int uhci_hci_poll_intr(UhciState *st, uint8_t *out_pkt, uint16_t max_len, int *out_short_pkt) {

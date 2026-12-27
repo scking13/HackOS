@@ -63,7 +63,7 @@ static void app_run_probe(BtProbeApp *a) {
     a->dev_scroll = 0;
     a->usb_scroll = 0;
 
-    app_log(a, "=== BT Probe 95 v0.2.0 ===");
+    app_log(a, "=== BT Probe 95 v0.2.1 ===");
     int rc = uhci_probe_and_attach(&a->uhci, app_log, a);
     if (rc != 0) {
         snprintf(a->status, sizeof(a->status), "No BT HCI yet - plug dongle in (live watch)");
@@ -124,10 +124,11 @@ static void app_save_log(BtProbeApp *a) {
     size_t cap = 16384;
 
     pos += (size_t)snprintf(buf + pos, cap - pos,
-        "BT Probe 95 v0.2.0 Diagnostic Log\n"
-        "Controllers: %d, USB Devices: %d, BT Dev Idx: %d, LastTD: 0x%08X\n",
+        "BT Probe 95 v0.2.1 Diagnostic Log\n"
+        "Controllers: %d, USB Devices: %d, BT Dev Idx: %d, LastStage: %s LastTD: 0x%08X LastTok: 0x%08X\n",
         a->uhci.ctrl_count, a->uhci.dev_count, a->uhci.bt_dev_idx,
-        (unsigned)a->uhci.last_td_ctrl);
+        a->uhci.last_fail_stage[0] ? a->uhci.last_fail_stage : "none",
+        (unsigned)a->uhci.last_td_ctrl, (unsigned)a->uhci.last_td_token);
 
     for (int i = 0; i < a->uhci.ctrl_count && pos + 200 < cap; i++) {
         const UhciController *c = &a->uhci.ctrls[i];
@@ -256,8 +257,10 @@ static void draw_usb_watch(BtProbeApp *a, int cx, int cy, int cw, int py, int ph
                          tag, d->is_new ? " *NEW*" : "");
                 col = d->is_new ? COL_NEW_GREEN : (d->is_bt_hci ? accent : fg);
             } else if (c->portsc[p] & 0x0001u) {
-                snprintf(pbuf, sizeof(pbuf), "  P%d [%04X] connected (enum fail TD=%08X)",
-                         p, c->portsc[p], (unsigned)a->uhci.last_td_ctrl);
+                snprintf(pbuf, sizeof(pbuf), "  P%d [%04X] fail %s TD=%08X",
+                         p, c->portsc[p],
+                         a->uhci.last_fail_stage[0] ? a->uhci.last_fail_stage : "enum",
+                         (unsigned)a->uhci.last_td_ctrl);
                 col = 0x00F59E0Bu;
             } else {
                 snprintf(pbuf, sizeof(pbuf), "  P%d [%04X] empty", p, c->portsc[p]);
@@ -400,7 +403,7 @@ static void app_draw(uint32_t ctx, int cx, int cy, int cw, int ch) {
         }
     }
 
-    g_os->ui_draw_status_bar(a->status, "UHCI + HCI v0.2");
+    g_os->ui_draw_status_bar(a->status, "UHCI + HCI v0.2.1");
 }
 
 static void app_key(uint32_t ctx, uint32_t ch, uint32_t mods) {
