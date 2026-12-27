@@ -535,6 +535,36 @@ def main():
         assert m.rects > 0, "expected draw calls"
         return f"init/draw/close OK ({m.rects} rects, leaked={len(m.allocs)})"
 
+    def t_btprobe():
+        m = MockOS()
+        def scan_and_save(vt):
+            # Verify initial hardware card rendered 0A12:0001 and BT 4.0 / SSP:Y / EDR:Y
+            joined = "\n".join(m.strings)
+            assert "0A12:0001" in joined, f"missing USB ID in draw: {m.strings}"
+            assert "BT 4.0" in joined and "SSP:Y" in joined and "EDR:Y" in joined, f"missing HCI info: {m.strings}"
+
+            # Start BT scan via Space key, pump on_poll for Inquiry + EIR + RNR
+            vt.on_key(0, ord(" "), 0)
+            for _ in range(12):
+                vt.on_poll(0, m.ticks)
+                m.ticks += 20
+            m.strings.clear()
+            vt.on_draw(0, 0, 0, 620, 460)
+            joined = "\n".join(m.strings)
+            assert "JBL Flip 6" in joined and "[A2DP]" in joined and "-54" in joined, f"missing EIR speaker: {m.strings}"
+            assert "Sony WH-1000XM5" in joined and "-67" in joined, f"missing RNR device: {m.strings}"
+
+            # Save btprobe.log via 's' key
+            vt.on_key(0, ord("s"), 0)
+            assert "btprobe.log" in m.vfs, "btprobe.log not written to VFS"
+            log_txt = bytes(m.vfs["btprobe.log"]).decode("latin1", "replace")
+            for needle in ("0A12:0001", "8086:2658", "LMP=6", "00:1A:7D:DA:71:13", "JBL Flip 6", "Sony WH-1000XM5"):
+                assert needle in log_txt, f"missing {needle!r} in btprobe.log"
+
+        run_gui("btprobe.dll", m, 620, 460, after_init=scan_and_save)
+        assert len(m.allocs) == 0, f"leaked {len(m.allocs)} alloc(s)"
+        return f"probe + scan + EIR/RNR + log OK ({len(m.vfs['btprobe.log'])} B, leaked=0)"
+
     print(f"Testing HackOS host DLLs in {DLL_DIR}...")
     for name, fn in [
         ("lua", t_lua),
@@ -551,6 +581,7 @@ def main():
         ("doom", t_doom),
         ("life95", t_life95),
         ("peanutgb", t_peanutgb),
+        ("btprobe", t_btprobe),
     ]:
         test(name, fn)
 

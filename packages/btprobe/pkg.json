@@ -1,0 +1,21 @@
+{
+  "name": "btprobe",
+  "title": "BT Probe 95",
+  "version": "0.1.0",
+  "type": "gui",
+  "lang": "c",
+  "format": "elf32",
+  "crt": "gui",
+  "entry": "app_init",
+  "def_w": 620,
+  "def_h": 460,
+  "min_w": 540,
+  "min_h": 380,
+  "license": "MIT",
+  "summary": "UHCI USB & Bluetooth Classic HCI Probe / Speaker Scanner",
+  "sources": [
+    "uhci.c",
+    "hci.c",
+    "btprobe.c"
+  ]
+}
