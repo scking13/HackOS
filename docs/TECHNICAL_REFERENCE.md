@@ -216,5 +216,20 @@ ch:06 au:09 as:0C eap:4 gtk:1 dh:3 ok:04 er:00
     - `T1-DEMO` (`6:H264`, 160×128 MP4, animated): **46.48 dB** (`changed=True`, I-frame max diff = 3)
     - `T2-320` (HTTP `curl -p`, 320×240 MP4, P-frames 2–4): **46.48–46.50 dB**
     - `T3-ANXB` (SMB2 `smb play`, 160×128 Annex-B): **46.47 dB**
+- **v0.17.0 Barnmedia Live LAN A/V Streaming (`HKAV` v1):**
+  - **Companion Server (`tools/barnmedia_server.py`, `tools/install_barnmedia_skserver.sh`):** Pure Python 3 stdlib HTTP/1.0 server (port `8095`, systemd unit `barnmedia-stream.service` on `skserver`) exposing `/ping`, `/shares`, `/browse`, and `/stream`. Transcodes any file from `Barnmedia` (`/mnt/usb20tb/Barnmedia`), `Media` (`/srv/localnet/media`), or `Shared` (`/srv/localnet/shared`) via `ffmpeg` (`libx264` Constrained Baseline `-bf 0 -coder 0` + `libmp3lame` 44.1 kHz stereo MP3) over FLV, parsed into `HKAV` v1 packets.
+  - **`HKAV` v1 Wire Protocol:**
+    - 32-byte header: `<4sHHIIIIII` (`"HKAV"`, version `1`, flags bit0=video/bit1=audio, `out_w`, `out_h`, `fps`, `44100`, `2`, `duration_sec`).
+    - 12-byte packet header: `<BBHII` (`type` 1=video NAL / 2=MP3 audio / 3=EOF, `flags`, `0`, `pts_ms`, `payload_len`) + raw payload.
+  - **Live Client (`src/kernel/hkav.asm`, wired in `entry.asm`):** Uses sub-arenas inside `MEDIA_FILE_BUF` (`0x01800000`): `HKAV_MP3_BUF` (256 KB), `HKAV_PKT_BUF` (256 KB), `HKAV_HTTP_BUF` (64 KB), `HKAV_VID_META` (128×16 B), `HKAV_VID_DATA` (128×64 KB = 8 MB). Runs a non-blocking 4-phase pump in `hkav_poll` (TCP drain with backpressure, up to 6 MP3 frames/tick, A/V clock-synced H.264 decode with frame-drop catchup, clean EOF).
+  - **Module Hooks:** `h264.asm` (`h264_live_mode`, `h264_live_init`, `h264_live_decode_nal`), `mp3.asm` (`mp3_stream_reset`), `audio_dec.asm` (`HKAV` silence jitter guard in `media_fill_dma_buf`), `smb2.asm` (`smb_suspended`, `smb_suspend_tcp`, `smb_ensure_connected` preserving `smb_cwd`), `app_files.asm` (`.m4b`/`.flv`/`.ts`/`.wmv` + auto-upgrade), `app_media.asm` (`[-30s]`/`[+30s]`, pause/resume, `Left`/`Right` seek), `app_term.asm` (`barn` CLI + `smb play` auto-upgrade).
+  - **Binary Budgets:** `mbr.bin = 512 / 512` B (untouched), `stage2.bin = 1,467 / 8,192` B, `kernel.bin = 385,912 / 524,288` B (~138 KB free in RAM), `kernel.lz4 = 275,970 / 311,296` B (~35 KB free on disk).
+  - **QEMU Verification (`verify_v17_0_barnmedia.py`):**
+    - `T1`: `barn host 10.0.2.2:8095` → `BARNMEDIA OK`; `barn ls Barnmedia` lists `audiobook.m4b` & `test_movie.mkv`.
+    - `T2-LIVE-AV` (`smb play test_movie.mkv` auto-upgrade): **46.54 dB** PSNR vs FFmpeg + live MP3 PCM (`pcm_peak = 16384`).
+    - `T3-SEEK` (`barn seek 1`): **46.52 dB** PSNR vs FFmpeg.
+    - `T4-AUDIO` (`barn audio Barnmedia audiobook.m4b`): live MP3 streaming (`pcm_peak = 4904`, live spectrum bars).
+    - `T5`: `smb ls` after streaming seamlessly reconnected via `smb_ensure_connected`.
+    - `T6`: Offline `6:H264` demo & all 7 self-test pills green.
 - **Single-threaded Polling Net:** Blocking loops use `hlt` with PIT tick deadlines (`10 ms` granularity).
 - **QEMU TCG Boot Time:** Boot-time 4096-iter `PBKDF2-HMAC-SHA1` self-test takes ~8–12 s in unaccelerated QEMU TCG (fast on real Pentium M silicon).

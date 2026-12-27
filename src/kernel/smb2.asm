@@ -43,6 +43,7 @@ SMBW_RPC_TX         equ 0x5500          ; 512 B DCE/RPC request staging
 smb_init:
     pushad
     mov byte [smb_connected], 0
+    mov byte [smb_suspended], 0
     mov byte [smb_crypto_ok], 0
     mov word [smb_dialect], 0
     mov word [smb_port], 445
@@ -1721,6 +1722,7 @@ smb_connect_with_tree:
 ; ----------------------------------------------------------------------------
 smb_connect_share:
     pushad
+    call hkav_stop
     cmp byte [smb_connected], 1
     jne .go
     call smb_disconnect
@@ -1736,6 +1738,7 @@ smb_connect_share:
     jnc .fail
 
     mov byte [smb_connected], 1
+    mov byte [smb_suspended], 0
     mov byte [smb_cwd], 0
     mov byte [smb_ui_view], 0
     mov dword [smb_status_ptr], str_smb_st_ok
@@ -1752,6 +1755,47 @@ smb_connect_share:
            clc
            ret
 
+; smb_suspend_tcp: releases TCP socket for live HKAV streaming while preserving smb_cwd/listing
+smb_suspend_tcp:
+    pushad
+    cmp byte [smb_connected], 1
+    jne .done
+    call smb_close_session_only
+    mov byte [smb_connected], 0
+    mov byte [smb_suspended], 1
+.done:
+    popad
+    ret
+
+; smb_ensure_connected: transparently re-connects a suspended SMB2 session
+smb_ensure_connected:
+    cmp byte [smb_connected], 1
+    jne .chk_sus
+    stc
+    ret
+.chk_sus:
+    cmp byte [smb_suspended], 1
+    jne .no
+    cmp byte [smb_host], 0
+    je .no
+    cmp byte [smb_share], 0
+    je .no
+    pushad
+    call hkav_stop
+    mov esi, smb_share
+    call smb_connect_with_tree
+    jnc .r_fail
+    mov byte [smb_connected], 1
+    mov byte [smb_suspended], 0
+    popad
+    stc
+    ret
+.r_fail:
+    popad
+.no:
+    clc
+    ret
+
 smb_disconnect:
     pushad
     cmp byte [smb_connected], 1
@@ -1762,6 +1806,7 @@ smb_disconnect:
     call tcp_close
 .rst:
     mov byte [smb_connected], 0
+    mov byte [smb_suspended], 0
     mov dword [smb_dir_count], 0
     mov dword [smb_status_ptr], str_smb_st_idle
     popad
@@ -2386,6 +2431,7 @@ smb_ioctl_transceive:
 ; Output: CF=1 on success (populates SMB_SHARE_TABLE & smb_share_count)
 smb_enum_shares:
     pushad
+    call hkav_stop
     cmp byte [smb_connected], 1
     jne .go
     call smb_disconnect
@@ -2801,8 +2847,8 @@ smb_list_dir:
     mov dword [smb_dir_count], 0
     mov dword [smb_dir_scroll], 0
     mov dword [smb_dir_sel], 0
-    cmp byte [smb_connected], 1
-    jne .fail
+    call smb_ensure_connected
+    jnc .fail
 
     mov esi, smb_cwd
     mov al, 1                           ; directory
@@ -2974,8 +3020,8 @@ smb_read_file:
     mov [smb_rd_dst], edi
     mov [smb_rd_max], ecx
     mov dword [smb_rd_total], 0
-    cmp byte [smb_connected], 1
-    jne .fail
+    call smb_ensure_connected
+    jnc .fail
 
     xor al, al                          ; regular file
     call smb_create_open
@@ -3210,6 +3256,7 @@ str_st_abc:     db "abc", 0
 str_st_hithere: db "Hi There", 0
 
 smb_connected:      db 0
+smb_suspended:      db 0
 smb_crypto_ok:      db 0
 smb_dialect:        dw 0
 smb_port:           dw 445

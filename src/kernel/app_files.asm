@@ -574,12 +574,13 @@ files_ext_tmp: times 8 db 0
 files_ext_tbl:
     db 1, "mp3", 0, 1, "wav", 0, 1, "qoa", 0, 1, "mod", 0, 1, "adp", 0
     db 1, "aif", 0, 1, "aiff", 0, 1, "flac", 0, 1, "ogg", 0, 1, "opus", 0
-    db 1, "m4a", 0, 1, "aac", 0, 1, "wma", 0, 1, "mp2", 0
+    db 1, "m4a", 0, 1, "m4b", 0, 1, "aac", 0, 1, "wma", 0, 1, "mp2", 0
     db 2, "htm", 0, 2, "html", 0
     db 3, "bmp", 0
     db 4, "gif", 0, 4, "png", 0, 4, "jpg", 0, 4, "jpeg", 0
     db 5, "mp4", 0, 5, "mkv", 0, 5, "avi", 0, 5, "mov", 0, 5, "m4v", 0
     db 5, "webm", 0, 5, "mpg", 0, 5, "mpeg", 0, 5, "h264", 0, 5, "264", 0
+    db 5, "flv", 0, 5, "ts", 0, 5, "wmv", 0
     db 6, "zip", 0, 6, "iso", 0, 6, "bin", 0, 6, "exe", 0, 6, "pdf", 0
     db 6, "tar", 0, 6, "gz", 0, 6, "7z", 0, 6, "rar", 0, 6, "img", 0
     db 0xFF
@@ -1818,7 +1819,18 @@ files_smb_open_sel:
     pop ecx
     pop esi
     jc .aud_full_chk
-    ; Unsupported container/codec detected in first 4 KB!
+    ; Unsupported container/codec detected in first 4 KB: try live Barnmedia audio stream!
+    push ebx
+    mov bl, 1
+    call hkav_open_smb_file
+    pop ebx
+    jnc .aud_unsup_err
+    mov dword [smb_status_ptr], str_hkav_st_live
+    mov edi, WIN_MEDIA
+    call win_restore_and_focus
+    jmp .done
+.aud_unsup_err:
+    call smb_ensure_connected
     call ac97_stop_stream
     mov byte [media_state], MEDIA_STOPPED
     mov dword [audio_codec], CODEC_NONE
@@ -1840,6 +1852,22 @@ files_smb_open_sel:
     call win_restore_and_focus
     jmp .done
 .aud_full_chk:
+    ; If file is larger than MEDIA_FILE_MAX (16 MB), stream live audio via Barnmedia
+    cmp dword [smb_cur_eof_hi], 0
+    jne .aud_try_live
+    cmp dword [smb_cur_eof_lo], MEDIA_FILE_MAX
+    jbe .aud_chk_4k
+.aud_try_live:
+    mov bl, 1
+    call hkav_open_smb_file
+    jnc .aud_live_fb
+    mov dword [smb_status_ptr], str_hkav_st_live
+    mov edi, WIN_MEDIA
+    call win_restore_and_focus
+    jmp .done
+.aud_live_fb:
+    call smb_ensure_connected
+.aud_chk_4k:
     ; If file is larger than 4 KB, download the full file (up to MEDIA_FILE_MAX)
     cmp dword [smb_cur_eof_lo], 4096
     jbe .aud_play_go
@@ -1865,9 +1893,19 @@ files_smb_open_sel:
     jmp .done
 
 .open_vid:
-    ; 4 KB pre-flight probe: reject unsupported MKV/AVI/WebM without full read
+    ; Try live Barnmedia A/V transcode stream first (supports any MKV/AVI/HEVC/1080p!)
     mov dword [smb_status_ptr], str_smb_st_ld
     call term_live_flush
+    mov bl, 0
+    call hkav_open_smb_file
+    jnc .vid_direct_fb
+    mov dword [smb_status_ptr], str_hkav_st_live
+    mov edi, WIN_MEDIA
+    call win_restore_and_focus
+    jmp .done
+.vid_direct_fb:
+    call smb_ensure_connected
+    ; Fallback: 4 KB pre-flight probe for direct SMB2 H.264 Baseline playback (<= 16 MB)
     mov esi, SMB_WORK_BUF + SMBW_PATH_REL
     mov edi, MEDIA_FILE_BUF
     mov ecx, 4096

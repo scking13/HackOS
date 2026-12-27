@@ -160,6 +160,21 @@ HackOS is a pure **32-bit x86 NASM Assembly** operating system running 100% stan
     - Terminal SMB2: **`smb play <video.mp4>`**
     - **File Manager (`HackFS` / `SMB LAN`):** Click any `.mp4`/`.m4v`/`.mov`/`.h264`/`.264` file to open directly in Media Player 95 Video Mode.
   - Stage 2 now transparently decompresses the `HLZ4`-compressed kernel (`kernel.lz4` on disk, `LBA 17..624`, 304 KB slot) to up to **512 KB** in RAM (`0x00010000`), leaving ample headroom for future codecs and features.
+- **v0.17 — Barnmedia Live LAN A/V Streaming (`skserver` → X41 Tablet):**
+  - **One-command setup on `skserver` (Ubuntu):** Copy `tools/barnmedia_server.py` and `tools/install_barnmedia_skserver.sh` to `skserver` and run:
+    ```bash
+    bash install_barnmedia_skserver.sh
+    ```
+    This installs `ffmpeg` if needed, starts the `barnmedia-stream` systemd service on port `8095` (exposing `Barnmedia`, `Media`, and `Shared`), and verifies `/ping`.
+  - **Connect from HackOS Terminal:**
+    - `barn host <skserver-ip>:8095` — saves server host & verifies `BARNMEDIA OK`
+    - `barn ls [share] [path]` — browse shares/folders over HTTP
+    - `barn play <share> <path> [sec]` — stream live H.264 Baseline video + MP3 AC'97 audio
+    - `barn audio <share> <path> [sec]` — audio-only live MP3 stream (FLAC, M4B, M4A, Opus, Ogg, huge MP3s)
+    - `barn seek <sec>` — jump to any timestamp in the stream
+    - `barn q <240|360>` — toggle 320×240 or 480×360 transcode resolution
+    - `barn stop` — close active stream
+  - **Automatic Upgrade in File Manager & Terminal:** Once `barn host` (or your SMB2 host) is set, clicking any `.mkv`/`.mp4`/`.avi`/`.mov`/`.m4v`/`.flv`/`.ts`/`.wmv` movie or unsupported/large (>16 MB) audio file (`.flac`/`.m4b`/`.m4a`/`.opus`/`.ogg`/`.wma`) in **HackFS → SMB LAN** (or `smb play <file>`) automatically streams live via `HKAV` with **`[-30s]` / `[+30s]`** seeking and **`Space`** pause/resume — and transparently reconnects SMB2 when you return to browsing!
 
 ---
 

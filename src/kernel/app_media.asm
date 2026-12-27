@@ -61,6 +61,7 @@ media_play_loaded:
 ; 1-click demo launchers (EDI = 1..6: Synth/ADPCM/QOA/MOD/MP3/H264)
 media_play_demo:
     pushad
+    call hkav_stop
     call ac97_stop_stream
     call h264_stop
     mov byte [h264_active], 0
@@ -110,6 +111,7 @@ media_open_and_play_video:
     pushad
     push esi
     push ecx
+    call hkav_stop
     call ac97_stop_stream
     mov byte [audio_mp3_stream], 0
     mov byte [audio_mp3_eof], 1
@@ -182,6 +184,7 @@ media_open_and_play_mem:
     mov byte [h264_active], 0
     push esi
     push ecx
+    call hkav_stop
     call ac97_stop_stream
     ; Copy track name into media_ext_track unless already pointing at it or url buf
     cmp edx, media_ext_track
@@ -282,6 +285,7 @@ media_stream_url:
     pushad
     cmp dword [media_url_len], 8
     jb .bad_url
+    call hkav_stop
     call ac97_stop_stream
     mov byte [audio_mp3_stream], 0
     mov byte [audio_mp3_eof], 1
@@ -414,7 +418,12 @@ media_handle_key:
     jmp .done
 .k_spc:
     cmp al, ' '
-    jne .k_v
+    jne .k_left
+    cmp byte [hkav_active], 1
+    jne .k_spc_nh
+    call hkav_toggle_pause
+    jmp .done
+.k_spc_nh:
     cmp byte [h264_active], 1
     jne .k_spc_aud
     xor byte [h264_playing], 1
@@ -429,6 +438,22 @@ media_handle_key:
     jmp .done
 .k_res:
     call media_play_loaded
+    jmp .done
+.k_left:
+    cmp al, 0x81                        ; Left arrow -> seek -30s (live stream)
+    jne .k_right
+    cmp byte [hkav_active], 1
+    jne .done
+    mov eax, -30
+    call hkav_seek_rel
+    jmp .done
+.k_right:
+    cmp al, 0x82                        ; Right arrow -> seek +30s (live stream)
+    jne .k_v
+    cmp byte [hkav_active], 1
+    jne .done
+    mov eax, 30
+    call hkav_seek_rel
     jmp .done
 .k_v:
     cmp al, 'v'
@@ -553,6 +578,13 @@ media_handle_click:
     jl .done
     cmp eax, 62
     jge .vb_pause
+    cmp byte [hkav_active], 1
+    jne .vb_pl_off
+    cmp byte [hkav_paused], 1
+    jne .done
+    call hkav_toggle_pause
+    jmp .done
+.vb_pl_off:
     mov byte [h264_playing], 1
     mov byte [media_state], MEDIA_PLAYING
     mov byte [gui_full_dirty], 1
@@ -560,6 +592,11 @@ media_handle_click:
 .vb_pause:
     cmp eax, 120
     jge .vb_stop
+    cmp byte [hkav_active], 1
+    jne .vb_pa_off
+    call hkav_toggle_pause
+    jmp .done
+.vb_pa_off:
     mov byte [h264_playing], 0
     mov byte [media_state], MEDIA_PAUSED
     mov byte [gui_full_dirty], 1
@@ -567,6 +604,13 @@ media_handle_click:
 .vb_stop:
     cmp eax, 174
     jge .vb_step
+    cmp byte [hkav_active], 1
+    jne .vb_st_off
+    call hkav_stop
+    mov byte [media_state], MEDIA_STOPPED
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.vb_st_off:
     call h264_stop
     call h264_rewind
     call h264_decode_next_frame
@@ -576,6 +620,12 @@ media_handle_click:
 .vb_step:
     cmp eax, 228
     jge .vb_loop
+    cmp byte [hkav_active], 1
+    jne .vb_step_off
+    mov eax, -30
+    call hkav_seek_rel
+    jmp .done
+.vb_step_off:
     mov byte [h264_playing], 0
     call h264_decode_next_frame
     mov byte [gui_full_dirty], 1
@@ -583,12 +633,19 @@ media_handle_click:
 .vb_loop:
     cmp eax, 284
     jge .vb_aud
+    cmp byte [hkav_active], 1
+    jne .vb_loop_off
+    mov eax, 30
+    call hkav_seek_rel
+    jmp .done
+.vb_loop_off:
     xor byte [h264_loop], 1
     mov byte [gui_full_dirty], 1
     jmp .done
 .vb_aud:
     cmp eax, 348
     jg .done
+    call hkav_stop
     call h264_stop
     mov byte [h264_active], 0
     mov byte [media_state], MEDIA_STOPPED
@@ -610,6 +667,11 @@ media_handle_click:
 .tb_pause:
     cmp eax, 128
     jge .tb_stop
+    cmp byte [hkav_active], 1
+    jne .tb_pa_off
+    call hkav_toggle_pause
+    jmp .done
+.tb_pa_off:
     call ac97_stop_stream
     mov byte [media_state], MEDIA_PAUSED
     mov byte [gui_full_dirty], 1
@@ -617,6 +679,13 @@ media_handle_click:
 .tb_stop:
     cmp eax, 184
     jge .tb_vis
+    cmp byte [hkav_active], 1
+    jne .tb_st_off
+    call hkav_stop
+    mov byte [media_state], MEDIA_STOPPED
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.tb_st_off:
     call ac97_stop_stream
     call audio_rewind
     mov byte [media_state], MEDIA_STOPPED
@@ -987,6 +1056,18 @@ draw_client_media:
     xor esi, esi
     push eax
     push edx
+    cmp byte [hkav_active], 1
+    jne .pb_chk_mp3
+    mov edi, [hkav_duration_sec]
+    test edi, edi
+    jz .pb_zero
+    mov eax, [hkav_cur_ms]
+    xor edx, edx
+    mov ecx, 1000
+    div ecx
+    add eax, [hkav_seek_sec]
+    jmp .pb_div
+.pb_chk_mp3:
     cmp byte [audio_mp3_stream], 1
     jne .pb_frames
     mov edi, [mp3_buf_len]
@@ -1314,12 +1395,27 @@ draw_media_video:
     sub ecx, 222
     mov edx, 10
     xor esi, esi
+    cmp byte [hkav_active], 1
+    jne .vp_off_pb
+    mov edi, [hkav_duration_sec]
+    test edi, edi
+    jz .vp_d
+    push eax
+    push edx
+    mov eax, [hkav_cur_ms]
+    xor edx, edx
+    mov ecx, 1000
+    div ecx
+    add eax, [hkav_seek_sec]
+    jmp .vp_calc
+.vp_off_pb:
     mov edi, [h264_total_frames]
     test edi, edi
     jz .vp_d
     push eax
     push edx
     mov eax, [h264_cur_frame]
+.vp_calc:
     mov ecx, 100
     mul ecx
     div edi
@@ -1355,11 +1451,20 @@ draw_media_video:
     mov eax, 174
     mov ecx, 50
     mov esi, str_md_b_step
+    cmp byte [hkav_active], 1
+    jne .vb_l3
+    mov esi, str_md_b_m30
+.vb_l3:
     call ui_draw_btn
     mov eax, 228
     mov ecx, 52
     mov esi, str_md_b_loop
     xor edi, edi
+    cmp byte [hkav_active], 1
+    jne .vb_l4
+    mov esi, str_md_b_p30
+    jmp .lp_n
+.vb_l4:
     cmp byte [h264_loop], 1
     jne .lp_n
     mov edi, 1
@@ -1542,6 +1647,8 @@ str_md_d5_b:        db "5:MP3", 0
 str_md_d6_b:        db "6:H264", 0
 str_md_b_step:      db "Step", 0
 str_md_b_loop:      db "Loop", 0
+str_md_b_m30:       db "-30s", 0
+str_md_b_p30:       db "+30s", 0
 str_md_b_aud:       db "Audio", 0
 str_md_vx:          db "x", 0
 str_md_vsl:         db "/", 0

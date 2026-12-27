@@ -309,6 +309,29 @@ mp3_pow2_q2:
     fstp st1
     ret
 
+; mp3_stream_reset: ESI = live byte queue base -> resets decoder state cleanly
+mp3_stream_reset:
+    pushad
+    mov [mp3_buf_start], esi
+    mov [mp3_buf_pos], esi
+    mov [mp3_buf_end], esi
+    mov dword [mp3_buf_len], 0
+    mov dword [mp3_res_len], 0
+    mov dword [mp3_rate], 44100
+    mov dword [mp3_channels], 2
+    mov dword [mp3_bitrate], 128
+    mov dword [mp3_frame_samples], 1152
+    mov dword [mp3_frames_dec], 0
+    mov edi, MP3_PREV_BUF
+    xor eax, eax
+    mov ecx, (4608 + 8192 + 2048 + 4608) / 4
+    rep stosd
+    mov edi, MP3_IST_POS
+    mov ecx, 96 / 4
+    rep stosd
+    popad
+    ret
+
 ; ----------------------------------------------------------------------------
 ; mp3_open: validates stream, skips stacked ID3v2 tags + v2.4 footers
 ;   Input:  ESI = buffer, ECX = byte length

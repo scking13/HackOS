@@ -49,6 +49,7 @@ kernel_entry:
     call audio_selftest
     call h264_init
     call h264_selftest
+    call hkav_init
     call media_init
     call smb_init
     call smb_selftest
@@ -107,11 +108,14 @@ main_loop:
     call wacom_poll
     call ac97_poll
     call h264_poll
+    call hkav_poll
     cmp byte [ssh_tcp_open], 1
-    jne .net_idle
+    jne .chk_hkav_net
     call ssh_poll
     jmp .after_net
-.net_idle:
+.chk_hkav_net:
+    cmp byte [hkav_active], 1
+    je .after_net
     call net_poll_idle
 .after_net:
 
@@ -200,6 +204,7 @@ main_loop:
 %include "src/kernel/audio_dec.asm"
 %include "src/kernel/mp4.asm"
 %include "src/kernel/h264.asm"
+%include "src/kernel/hkav.asm"
 %include "src/kernel/app_media.asm"
 %include "src/kernel/pci.asm"
 %include "src/kernel/wifi.asm"
@@ -395,6 +400,10 @@ note_repl_buf:      resb 64
 run_in_buf:         resb 68
 panic_line:         resb 64
 wacom_rx_ring:      resb 64
+barn_host:          resb 64
+hkav_cur_share:     resb 48
+hkav_cur_path:      resb 256
+hkav_req_buf:       resb 512
 bss_end:
 
 %if (text_end - kernel_entry) > 524288

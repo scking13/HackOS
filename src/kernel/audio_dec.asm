@@ -439,6 +439,17 @@ media_fill_dma_buf:
     mov ebx, [audio_play_frame]
     cmp ebx, eax
     jb .copy
+    ; Live HKAV stream jitter guard: output silence without advancing play_frame
+    cmp byte [hkav_active], 1
+    jne .not_hkav_und
+    cmp byte [hkav_eof], 0
+    jne .not_hkav_und
+    xor eax, eax
+    rep stosd
+    popad
+    stc
+    ret
+.not_hkav_und:
     cmp byte [audio_loop], 1
     jne .eof
     call audio_rewind

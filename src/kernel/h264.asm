@@ -55,6 +55,7 @@ h264_init:
     pushad
     mov byte [h264_active], 0
     mov byte [h264_playing], 0
+    mov byte [h264_live_mode], 0
     mov byte [h264_loop], 0
     mov byte [h264_eof], 0
     mov byte [h264_selftest_ok], 0
@@ -4760,6 +4761,7 @@ h264_open_mem:
     mov [h264_src_len], ecx
     mov byte [h264_active], 0
     mov byte [h264_playing], 0
+    mov byte [h264_live_mode], 0
     mov byte [h264_eof], 0
     mov byte [h264_sps_valid], 0
     mov byte [h264_pps_valid], 0
@@ -4928,9 +4930,99 @@ h264_stop:
     mov byte [h264_playing], 0
     ret
 
+; h264_live_init: EAX=w, EBX=h, ECX=fps -> prepares DPB & live decoder state
+h264_live_init:
+    pushad
+    mov byte [h264_sps_valid], 0
+    mov byte [h264_pps_valid], 0
+    mov dword [h264_cur_frame], 0
+    mov dword [h264_total_frames], 0
+    mov dword [h264_dpb_slot], 0
+    mov byte [h264_eof], 0
+    mov [h264_disp_w], eax
+    mov [h264_disp_h], ebx
+    mov [h264_fps], ecx
+    mov dword [h264_cur_y], H264_DPB_BASE
+    mov dword [h264_cur_u], H264_DPB_BASE + H264_U_OFF
+    mov dword [h264_cur_v], H264_DPB_BASE + H264_V_OFF
+    mov dword [h264_ref_y], H264_DPB_BASE + H264_DPB_SLOT_SZ
+    mov dword [h264_ref_u], H264_DPB_BASE + H264_DPB_SLOT_SZ + H264_U_OFF
+    mov dword [h264_ref_v], H264_DPB_BASE + H264_DPB_SLOT_SZ + H264_V_OFF
+    mov byte [h264_active], 1
+    mov byte [h264_playing], 1
+    mov byte [h264_live_mode], 1
+    mov dword [h264_err_ptr], str_h264_ok
+    popad
+    ret
+
+; h264_live_decode_nal: ESI=raw NAL (starts w/ 1B hdr), ECX=len, BL=render_rgb(0/1)
+;   Output: CF=1 if a slice frame was decoded (RGB updated if BL!=0), CF=0 otherwise
+h264_live_decode_nal:
+    pushad
+    test ecx, ecx
+    jle .no_slice
+    mov al, [esi]
+    and al, 0x1F
+    cmp al, 7                           ; SPS
+    jne .chk_pps
+    call h264_parse_sps_nal
+    jmp .no_slice
+.chk_pps:
+    cmp al, 8                           ; PPS
+    jne .chk_sl
+    call h264_parse_pps_nal
+    jmp .no_slice
+.chk_sl:
+    cmp al, 5                           ; IDR slice
+    je .do_sl
+    cmp al, 1                           ; Non-IDR slice
+    jne .no_slice
+.do_sl:
+    push ebx
+    ; Rotate DPB slot (cur becomes ref for next P-frame)
+    mov eax, [h264_cur_y]
+    mov [h264_ref_y], eax
+    mov eax, [h264_cur_u]
+    mov [h264_ref_u], eax
+    mov eax, [h264_cur_v]
+    mov [h264_ref_v], eax
+
+    mov eax, [h264_dpb_slot]
+    inc eax
+    and eax, 7
+    mov [h264_dpb_slot], eax
+    imul eax, H264_DPB_SLOT_SZ
+    add eax, H264_DPB_BASE
+    mov [h264_cur_y], eax
+    lea edx, [eax + H264_U_OFF]
+    mov [h264_cur_u], edx
+    lea edx, [eax + H264_V_OFF]
+    mov [h264_cur_v], edx
+
+    call h264_nal_to_rbsp
+    call h264_decode_slice_nal
+    pop ebx
+    jnc .no_slice
+    call h264_deblock_frame
+    test bl, bl
+    jz .skip_rgb
+    call h264_yuv_to_rgb32
+.skip_rgb:
+    inc dword [h264_cur_frame]
+    popad
+    stc
+    ret
+.no_slice:
+    popad
+    clc
+    ret
+
 h264_poll:
+    cmp byte [h264_live_mode], 1
+    je .live_ret
     cmp byte [h264_active], 1
     je .chk_p
+.live_ret:
     ret
 .chk_p:
     cmp byte [h264_playing], 1
@@ -4995,6 +5087,7 @@ h264_selftest:
 ; ----------------------------------------------------------------------------
 h264_active:        db 0
 h264_playing:       db 0
+h264_live_mode:     db 0
 h264_loop:          db 1
 h264_eof:           db 0
 h264_selftest_ok:   db 0

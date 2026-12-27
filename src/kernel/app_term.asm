@@ -4473,6 +4473,7 @@ term_colors:
 term_cmd_table:
     dd str_c_help,    cmd_help,      str_h_help
     dd str_c_smb,     cmd_smb,       str_h_smb
+    dd str_c_barn,    cmd_barn,      str_h_barn
     dd str_c_wget,    cmd_wget,      str_h_wget
     dd str_c_curl,    cmd_curl,      str_h_curl
     dd str_c_ssh,     cmd_ssh,       str_h_ssh
@@ -4523,6 +4524,8 @@ term_cmd_table:
 ; Command names & short help
 str_c_smb:      db "smb", 0
 str_h_smb:      db "SMB2/Samba share (status|connect|ls|cd|play|get)", 0
+str_c_barn:     db "barn", 0
+str_h_barn:     db "Barnmedia stream (host|ls|play|audio|seek|q|stop)", 0
 
 ; Helper: read next space-delimited token (or "..." / '...') from [ESI] -> EDI (max ECX)
 smb_tok:
@@ -4574,6 +4577,248 @@ smb_tok:
     pop ebx
     pop eax
     ret
+
+; ----------------------------------------------------------------------------
+; cmd_barn: Barnmedia live A/V stream CLI (host|ls|play|audio|seek|q|stop)
+; ----------------------------------------------------------------------------
+; Helper: parse decimal ASCII at ESI -> EAX
+barn_parse_u32:
+    push ebx
+    push edx
+    xor eax, eax
+.l:
+    movzx ebx, byte [esi]
+    sub bl, '0'
+    cmp bl, 9
+    ja .d
+    imul eax, 10
+    movzx ebx, bl
+    add eax, ebx
+    inc esi
+    jmp .l
+.d:
+    pop edx
+    pop ebx
+    ret
+
+cmd_barn:
+    pushad
+    mov [smb_cli_arg], esi
+    cmp byte [esi], 0
+    je .status
+    mov edi, smb_cli_tok
+    mov ecx, 31
+    call smb_tok
+
+    mov esi, smb_cli_tok
+    mov edi, str_bn_host
+    call str_icmp_eq
+    jc .do_host
+    mov edi, str_bn_ls
+    call str_icmp_eq
+    jc .do_ls
+    mov edi, str_bn_play
+    call str_icmp_eq
+    jc .do_play
+    mov edi, str_bn_audio
+    call str_icmp_eq
+    jc .do_audio
+    mov edi, str_bn_seek
+    call str_icmp_eq
+    jc .do_seek
+    mov edi, str_bn_q
+    call str_icmp_eq
+    jc .do_q
+    mov edi, str_bn_stop
+    call str_icmp_eq
+    jc .do_stop
+.status:
+    mov esi, str_bn_st_hdr
+    mov al, 1
+    call term_print
+    mov esi, barn_host
+    cmp byte [esi], 0
+    jne .st_h
+    mov esi, smb_host_clean
+.st_h:
+    mov al, 0
+    call term_print
+    mov eax, [barn_quality_w]
+    mov edi, num_buf
+    call fmt_dec
+    mov esi, num_buf
+    mov al, 2
+    call term_print
+    popad
+    ret
+
+.do_host:
+    mov esi, [smb_cli_arg]
+    mov edi, smb_cli_tok
+    mov ecx, 31
+    call smb_tok
+    mov edi, barn_host
+    mov ecx, 62
+    call smb_tok
+    ; Parse optional :port
+    mov word [barn_port], 8095
+    mov esi, barn_host
+.hp_l:
+    lodsb
+    test al, al
+    jz .hp_ping
+    cmp al, ':'
+    jne .hp_l
+    mov byte [esi - 1], 0
+    call barn_parse_u32
+    test eax, eax
+    jz .hp_ping
+    mov [barn_port], ax
+.hp_ping:
+    call hkav_ping
+    jnc .ping_fail
+    mov esi, str_hkav_ping_ok
+    mov al, 2
+    call term_print
+    popad
+    ret
+.ping_fail:
+    mov esi, str_bn_err_ping
+    mov al, 4
+    call term_print
+    popad
+    ret
+
+.do_ls:
+    mov esi, [smb_cli_arg]
+    mov edi, smb_cli_tok
+    mov ecx, 31
+    call smb_tok
+    mov edi, shs_buf                    ; share
+    mov ecx, 46
+    call smb_tok
+    mov edi, term_tmp_name              ; rel path
+    mov ecx, 66
+    call smb_tok
+    mov esi, shs_buf
+    mov edx, term_tmp_name
+    call hkav_http_browse
+    jnc .ls_err
+    popad
+    ret
+.ls_err:
+    mov esi, str_hkav_st_err
+    mov al, 4
+    call term_print
+    popad
+    ret
+
+.do_play:
+    xor bl, bl
+    jmp .play_common
+.do_audio:
+    mov bl, 1
+.play_common:
+    push ebx
+    mov esi, [smb_cli_arg]
+    mov edi, smb_cli_tok
+    mov ecx, 31
+    call smb_tok                        ; skip play/audio
+    mov edi, shs_buf                    ; share
+    mov ecx, 46
+    call smb_tok
+    mov edi, smb_cli_tok                ; path
+    mov ecx, 94
+    call smb_tok
+    push esi
+    mov edi, term_tmp_name              ; optional start_sec
+    mov ecx, 16
+    call smb_tok
+    mov esi, term_tmp_name
+    xor eax, eax
+    cmp byte [esi], 0
+    je .pc_go
+    call barn_parse_u32
+.pc_go:
+    pop esi
+    pop ebx
+    mov esi, shs_buf
+    mov edx, smb_cli_tok
+    call hkav_open_stream
+    jnc .pc_err
+    mov edi, WIN_MEDIA
+    call win_restore_and_focus
+    mov esi, str_hkav_st_live
+    mov al, 2
+    call term_print
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+.pc_err:
+    mov esi, str_hkav_st_err
+    mov al, 4
+    call term_print
+    popad
+    ret
+
+.do_seek:
+    mov esi, [smb_cli_arg]
+    mov edi, smb_cli_tok
+    mov ecx, 31
+    call smb_tok
+    mov edi, smb_cli_tok
+    mov ecx, 16
+    call smb_tok
+    mov esi, smb_cli_tok
+    call barn_parse_u32
+    call hkav_seek_abs
+    popad
+    ret
+
+.do_q:
+    mov esi, [smb_cli_arg]
+    mov edi, smb_cli_tok
+    mov ecx, 31
+    call smb_tok
+    mov edi, smb_cli_tok
+    mov ecx, 16
+    call smb_tok
+    mov esi, smb_cli_tok
+    call barn_parse_u32
+    cmp eax, 360
+    je .q_360
+    mov dword [barn_quality_w], 320
+    mov esi, str_bn_q240
+    jmp .q_pr
+.q_360:
+    mov dword [barn_quality_w], 480
+    mov esi, str_bn_q360
+.q_pr:
+    mov al, 2
+    call term_print
+    popad
+    ret
+
+.do_stop:
+    call hkav_stop
+    mov esi, str_bn_stopped
+    mov al, 1
+    call term_print
+    popad
+    ret
+
+str_bn_host:     db "host", 0
+str_bn_ls:       db "ls", 0
+str_bn_play:     db "play", 0
+str_bn_audio:    db "audio", 0
+str_bn_seek:     db "seek", 0
+str_bn_q:        db "q", 0
+str_bn_stop:     db "stop", 0
+str_bn_st_hdr:   db "Barnmedia server (host/width):", 0
+str_bn_err_ping: db "Barnmedia server unreachable.", 0
+str_bn_q240:     db "Quality set: 320x240", 0
+str_bn_q360:     db "Quality set: 480x360", 0
+str_bn_stopped:  db "Stream stopped.", 0
 
 cmd_smb:
     pushad
@@ -4958,6 +5203,70 @@ cmd_smb:
     je .done
     mov esi, smb_cli_tok
     call smb_build_rel_path
+    ; Auto-upgrade videos / unsupported audio to live Barnmedia HKAV stream!
+    mov esi, smb_cli_tok
+    call files_classify_ext
+    cmp al, 5
+    jne .pl_not_vid
+    mov bl, 0
+    call hkav_open_smb_file
+    jnc .pl_direct
+    mov edi, WIN_MEDIA
+    call win_restore_and_focus
+    mov esi, str_hkav_st_live
+    mov al, 2
+    call term_print
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+.pl_not_vid:
+    cmp al, 1
+    jne .pl_direct
+    ; Probe first 4 KB: if unsupported codec (FLAC/M4B/M4A/Opus/Ogg), stream live audio
+    mov esi, SMB_WORK_BUF + SMBW_PATH_REL
+    mov edi, MEDIA_FILE_BUF
+    mov ecx, 4096
+    call smb_read_file
+    jnc .io_err
+    mov esi, MEDIA_FILE_BUF
+    mov ecx, eax
+    push eax
+    call audio_probe_mem
+    pop eax
+    jc .pl_direct_sz
+    mov bl, 1
+    call hkav_open_smb_file
+    jnc .pl_direct_err
+    mov edi, WIN_MEDIA
+    call win_restore_and_focus
+    mov esi, str_hkav_st_live
+    mov al, 2
+    call term_print
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+.pl_direct_sz:
+    cmp dword [smb_cur_eof_hi], 0
+    jne .pl_aud_live
+    cmp dword [smb_cur_eof_lo], MEDIA_FILE_MAX
+    jbe .pl_direct
+.pl_aud_live:
+    mov bl, 1
+    call hkav_open_smb_file
+    jnc .pl_direct
+    mov edi, WIN_MEDIA
+    call win_restore_and_focus
+    mov esi, str_hkav_st_live
+    mov al, 2
+    call term_print
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+.pl_direct_err:
+    call smb_ensure_connected
+    jmp .play_err
+.pl_direct:
+    call smb_ensure_connected
     mov esi, SMB_WORK_BUF + SMBW_PATH_REL
     mov edi, MEDIA_FILE_BUF
     mov ecx, MEDIA_FILE_MAX
