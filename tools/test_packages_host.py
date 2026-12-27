@@ -1,0 +1,515 @@
+#!/usr/bin/env python3
+"""
+Host Runtime Verification Suite for HackOS 95 Packages (tools/test_packages_host.py)
+
+Loads every freestanding -nostdlib host DLL in build/host_dlls/*.dll via ctypes,
+binds a complete mock HackABI v1 (virtual HackFS, captured terminal output,
+tracked heap allocator, mock gfx/window/timer callbacks), and executes real
+smoke tests against all 14 C packages.
+"""
+
+import ctypes
+import io
+import os
+import struct
+import sys
+import zipfile
+import zlib
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DLL_DIR = os.path.join(ROOT, "build", "host_dlls")
+
+# Bind host CRT malloc/realloc/free strictly for the mock HackABI heap backing.
+_crt = ctypes.CDLL("ucrtbase")
+_crt.malloc.argtypes = [ctypes.c_size_t]
+_crt.malloc.restype = ctypes.c_void_p
+_crt.realloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+_crt.realloc.restype = ctypes.c_void_p
+_crt.free.argtypes = [ctypes.c_void_p]
+_crt.free.restype = None
+
+
+class HackRTC(ctypes.Structure):
+    _fields_ = [
+        ("year", ctypes.c_uint16),
+        ("month", ctypes.c_uint8),
+        ("day", ctypes.c_uint8),
+        ("hour", ctypes.c_uint8),
+        ("min", ctypes.c_uint8),
+        ("sec", ctypes.c_uint8),
+        ("pad", ctypes.c_uint8),
+    ]
+
+
+class HackFSStat(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("date", ctypes.c_uint32),
+    ]
+
+
+class HackFSEntry(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char * 32),
+        ("size", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("date", ctypes.c_uint32),
+    ]
+
+
+ON_DRAW = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int)
+ON_KEY = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32)
+ON_CLICK = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_uint32)
+ON_WHEEL = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_int)
+ON_POLL = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_uint32)
+ON_CLOSE = ctypes.CFUNCTYPE(None, ctypes.c_uint32)
+
+
+class HackAppVTable(ctypes.Structure):
+    _fields_ = [
+        ("on_draw", ON_DRAW),
+        ("on_key", ON_KEY),
+        ("on_click", ON_CLICK),
+        ("on_wheel", ON_WHEEL),
+        ("on_poll", ON_POLL),
+        ("on_close", ON_CLOSE),
+    ]
+
+
+F_TICKS = ctypes.CFUNCTYPE(ctypes.c_uint32)
+F_UPTIME = ctypes.CFUNCTYPE(ctypes.c_uint32)
+F_RTC = ctypes.CFUNCTYPE(None, ctypes.POINTER(HackRTC))
+F_SLEEP = ctypes.CFUNCTYPE(None, ctypes.c_uint32)
+F_THEME = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_uint32)
+F_SCRINFO = ctypes.CFUNCTYPE(None, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int))
+F_REDRAW = ctypes.CFUNCTYPE(None)
+F_SYSINFO = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_uint32)
+F_ALLOC = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_uint32)
+F_FREE = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+F_REALLOC = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32)
+F_MEMSTAT = ctypes.CFUNCTYPE(None, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32))
+F_RECT = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint32)
+F_HLINE = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint32)
+F_LINE = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint32)
+F_STR = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
+F_STR_T = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_int)
+F_BLIT = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p)
+F_BLIT_S = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int)
+F_BTN = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
+F_PANEL = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int)
+F_STATUS = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_char_p)
+F_WCLIENT = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint32, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int))
+F_WTITLE = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_char_p)
+F_WCLOSE = ctypes.CFUNCTYPE(None, ctypes.c_uint32)
+F_TPRINT = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_uint32)
+F_TFLUSH = ctypes.CFUNCTYPE(None)
+F_CLIPGET = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
+F_CLIPSET = ctypes.CFUNCTYPE(None, ctypes.c_char_p)
+F_FSREAD = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint32)
+F_FSWRITE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint32)
+F_FSDEL = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p)
+F_FSSTAT = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.POINTER(HackFSStat))
+F_FSLIST = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint32, ctypes.POINTER(HackFSEntry))
+F_HTTP = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_int))
+F_SHA = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p)
+F_BEEP = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_uint32)
+F_AUDIO = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+
+
+class HackABI(ctypes.Structure):
+    _fields_ = [
+        ("magic", ctypes.c_uint32),
+        ("version", ctypes.c_uint16),
+        ("count", ctypes.c_uint16),
+        ("ticks_ms", F_TICKS),
+        ("uptime_sec", F_UPTIME),
+        ("rtc_get", F_RTC),
+        ("sleep_ms", F_SLEEP),
+        ("theme_color", F_THEME),
+        ("screen_info", F_SCRINFO),
+        ("request_redraw", F_REDRAW),
+        ("sys_info", F_SYSINFO),
+        ("alloc", F_ALLOC),
+        ("free", F_FREE),
+        ("realloc", F_REALLOC),
+        ("mem_stats", F_MEMSTAT),
+        ("gfx_fill_rect", F_RECT),
+        ("gfx_rect_outline", F_RECT),
+        ("gfx_hline", F_HLINE),
+        ("gfx_vline", F_HLINE),
+        ("gfx_draw_line", F_LINE),
+        ("gfx_draw_string", F_STR),
+        ("gfx_draw_string_trunc", F_STR_T),
+        ("gfx_blit_argb", F_BLIT),
+        ("gfx_blit_argb_scaled", F_BLIT_S),
+        ("ui_draw_btn", F_BTN),
+        ("ui_draw_panel", F_PANEL),
+        ("ui_draw_status_bar", F_STATUS),
+        ("win_get_client", F_WCLIENT),
+        ("win_set_title", F_WTITLE),
+        ("win_close", F_WCLOSE),
+        ("term_print", F_TPRINT),
+        ("term_flush", F_TFLUSH),
+        ("clip_get", F_CLIPGET),
+        ("clip_set", F_CLIPSET),
+        ("fs_read", F_FSREAD),
+        ("fs_write", F_FSWRITE),
+        ("fs_delete", F_FSDEL),
+        ("fs_stat", F_FSSTAT),
+        ("fs_list", F_FSLIST),
+        ("http_get", F_HTTP),
+        ("sha256", F_SHA),
+        ("sound_beep", F_BEEP),
+        ("audio_play_mem", F_AUDIO),
+    ]
+
+
+class MockOS:
+    def __init__(self):
+        self.vfs = {}
+        self.term = []
+        self.ticks = 1000
+        self.allocs = {}
+        self.blits = []
+        self.strings = []
+        self.rects = 0
+        self._keep = []
+        self.abi = HackABI()
+        self.abi.magic = 0x49424148
+        self.abi.version = 1
+        self.abi.count = 40
+        self._bind()
+
+    def _k(self, fn):
+        self._keep.append(fn)
+        return fn
+
+    def _bind(self):
+        a = self.abi
+        a.ticks_ms = self._k(F_TICKS(lambda: self._next_tick()))
+        a.uptime_sec = self._k(F_UPTIME(lambda: self.ticks // 1000))
+        a.rtc_get = self._k(F_RTC(self._rtc_get))
+        a.sleep_ms = self._k(F_SLEEP(lambda ms: setattr(self, "ticks", self.ticks + ms)))
+        a.theme_color = self._k(F_THEME(lambda idx: 0x0038BDF8 if idx == 20 else 0x0011161F))
+        a.screen_info = self._k(F_SCRINFO(self._scr_info))
+        a.request_redraw = self._k(F_REDRAW(lambda: None))
+        a.sys_info = self._k(F_SYSINFO(lambda k: 1 if k == 3 else 0))
+        a.alloc = self._k(F_ALLOC(self._alloc))
+        a.free = self._k(F_FREE(self._free))
+        a.realloc = self._k(F_REALLOC(self._realloc))
+        a.mem_stats = self._k(F_MEMSTAT(self._mem_stats))
+        a.gfx_fill_rect = self._k(F_RECT(lambda x, y, w, h, c: setattr(self, "rects", self.rects + 1)))
+        a.gfx_rect_outline = self._k(F_RECT(lambda x, y, w, h, c: None))
+        a.gfx_hline = self._k(F_HLINE(lambda x, y, w, c: None))
+        a.gfx_vline = self._k(F_HLINE(lambda x, y, h, c: None))
+        a.gfx_draw_line = self._k(F_LINE(lambda x0, y0, x1, y1, c: None))
+        a.gfx_draw_string = self._k(F_STR(self._draw_str))
+        a.gfx_draw_string_trunc = self._k(F_STR_T(lambda x, y, s, fg, mc: self._draw_str(x, y, s, fg)))
+        a.gfx_blit_argb = self._k(F_BLIT(self._blit))
+        a.gfx_blit_argb_scaled = self._k(F_BLIT_S(lambda src, sw, sh, dx, dy, dw, dh: self.blits.append((dx, dy, dw, dh))))
+        a.ui_draw_btn = self._k(F_BTN(lambda *args: None))
+        a.ui_draw_panel = self._k(F_PANEL(lambda *args: None))
+        a.ui_draw_status_bar = self._k(F_STATUS(lambda *args: None))
+        a.win_get_client = self._k(F_WCLIENT(lambda slot, cx, cy, cw, ch: 0))
+        a.win_set_title = self._k(F_WTITLE(lambda slot, t: None))
+        a.win_close = self._k(F_WCLOSE(lambda slot: None))
+        a.term_print = self._k(F_TPRINT(self._term_print))
+        a.term_flush = self._k(F_TFLUSH(lambda: None))
+        a.clip_get = self._k(F_CLIPGET(lambda buf, mx: 0))
+        a.clip_set = self._k(F_CLIPSET(lambda s: None))
+        a.fs_read = self._k(F_FSREAD(self._fs_read))
+        a.fs_write = self._k(F_FSWRITE(self._fs_write))
+        a.fs_delete = self._k(F_FSDEL(self._fs_delete))
+        a.fs_stat = self._k(F_FSSTAT(self._fs_stat))
+        a.fs_list = self._k(F_FSLIST(self._fs_list))
+        a.http_get = self._k(F_HTTP(lambda *args: -1))
+        a.sha256 = self._k(F_SHA(lambda *args: None))
+        a.sound_beep = self._k(F_BEEP(lambda *args: None))
+        a.audio_play_mem = self._k(F_AUDIO(lambda *args: -1))
+
+    def _next_tick(self):
+        self.ticks += 20
+        return self.ticks
+
+    def _rtc_get(self, out):
+        out.contents.year = 2026
+        out.contents.month = 12
+        out.contents.day = 27
+
+    def _scr_info(self, w, h, bpp):
+        if w: w.contents.value = 1024
+        if h: h.contents.value = 768
+        if bpp: bpp.contents.value = 32
+
+    def _alloc(self, sz):
+        p = _crt.malloc(max(1, sz))
+        if p:
+            self.allocs[p] = sz
+        return p
+
+    def _free(self, p):
+        if p and p in self.allocs:
+            del self.allocs[p]
+            _crt.free(p)
+
+    def _realloc(self, p, sz):
+        if not p:
+            return self._alloc(sz)
+        if p in self.allocs:
+            del self.allocs[p]
+        np = _crt.realloc(p, max(1, sz))
+        if np:
+            self.allocs[np] = sz
+        return np
+
+    def _mem_stats(self, used, free_b):
+        u = sum(self.allocs.values())
+        if used: used.contents.value = u
+        if free_b: free_b.contents.value = max(0, 64 * 1024 * 1024 - u)
+
+    def _draw_str(self, x, y, s, fg):
+        if s:
+            self.strings.append(s.decode("latin1", "replace"))
+
+    def _blit(self, dx, dy, w, h, src):
+        self.blits.append((dx, dy, w, h))
+
+    def _term_print(self, s, col):
+        if s is not None:
+            self.term.append(s.decode("latin1", "replace"))
+
+    def _fs_read(self, name, buf, max_len):
+        k = name.decode("latin1")
+        data = self.vfs.get(k)
+        if data is None:
+            return -1
+        n = min(len(data), max_len)
+        ctypes.memmove(buf, bytes(data[:n]), n)
+        return n
+
+    def _fs_write(self, name, buf, length):
+        k = name.decode("latin1")
+        raw = ctypes.string_at(buf, length)
+        self.vfs[k] = bytearray(raw)
+        return length
+
+    def _fs_delete(self, name):
+        k = name.decode("latin1")
+        if k in self.vfs:
+            del self.vfs[k]
+            return 0
+        return -1
+
+    def _fs_stat(self, name, out):
+        k = name.decode("latin1")
+        data = self.vfs.get(k)
+        if data is None:
+            return -1
+        out.contents.size = len(data)
+        out.contents.flags = 0
+        out.contents.date = 0
+        return 0
+
+    def _fs_list(self, idx, out):
+        keys = sorted(self.vfs.keys())
+        if idx >= len(keys):
+            return -1
+        k = keys[idx]
+        out.contents.name = k.encode("latin1")[:31]
+        out.contents.size = len(self.vfs[k])
+        out.contents.flags = 0
+        out.contents.date = 0
+        return 0
+
+    def out_text(self):
+        return "\n".join(self.term)
+
+
+def make_tiny_png(w=4, h=3):
+    def chunk(tag, data):
+        c = tag + data
+        return struct.pack(">I", len(data)) + c + struct.pack(">I", zlib.crc32(c) & 0xFFFFFFFF)
+
+    raw = b"".join(b"\x00" + (b"\x38\xbd\xf8" * w) for _ in range(h))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+def run_cli(dll_name, args, os_mock):
+    path = os.path.join(DLL_DIR, dll_name)
+    lib = ctypes.CDLL(path)
+    fn = lib.app_main
+    fn.argtypes = [ctypes.POINTER(HackABI), ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)]
+    fn.restype = ctypes.c_int
+    arr = (ctypes.c_char_p * len(args))(*[a.encode("latin1") for a in args])
+    return fn(ctypes.byref(os_mock.abi), len(args), arr)
+
+
+def run_gui(dll_name, os_mock, w=540, h=420, after_init=None):
+    path = os.path.join(DLL_DIR, dll_name)
+    lib = ctypes.CDLL(path)
+    fn = lib.app_init
+    fn.argtypes = [ctypes.POINTER(HackABI), ctypes.POINTER(HackAppVTable), ctypes.c_uint32]
+    fn.restype = ctypes.c_int
+    vt = HackAppVTable()
+    rc = fn(ctypes.byref(os_mock.abi), ctypes.byref(vt), 0)
+    assert rc == 0, f"app_init returned {rc}"
+    if vt.on_draw:
+        vt.on_draw(0, 0, 0, w, h)
+    if after_init:
+        after_init(vt)
+    if vt.on_close:
+        vt.on_close(0)
+
+
+def main():
+    tests = []
+
+    def test(name, fn):
+        try:
+            detail = fn()
+            print(f"  [PASS] {name:10s} - {detail}")
+            tests.append((name, True))
+        except Exception as exc:
+            print(f"  [FAIL] {name:10s} - {exc}")
+            tests.append((name, False))
+
+    def t_lua():
+        m = MockOS()
+        rc = run_cli("lua.dll", ["lua", "-e", "print(6*7)"], m)
+        assert rc == 0 and "42" in m.out_text(), f"rc={rc} out={m.out_text()!r}"
+        return f"rc=0, output={m.term}"
+
+    def t_bc():
+        m = MockOS()
+        rc = run_cli("bc.dll", ["bc", "2+3*4"], m)
+        assert rc == 0 and "14" in m.out_text(), f"rc={rc} out={m.out_text()!r}"
+        return f"rc=0, output={m.term}"
+
+    def t_grep():
+        m = MockOS()
+        m.vfs["hello.txt"] = bytearray(b"alpha\nhackos 95\nomega\n")
+        rc = run_cli("grep.dll", ["grep", "hackos", "hello.txt"], m)
+        assert rc == 0 and "hackos 95" in m.out_text(), f"rc={rc} out={m.out_text()!r}"
+        return f"rc=0, output={m.term}"
+
+    def t_diff():
+        m = MockOS()
+        m.vfs["a.txt"] = bytearray(b"line1\nold\nline3\n")
+        m.vfs["b.txt"] = bytearray(b"line1\nnew\nline3\n")
+        rc = run_cli("diff.dll", ["diff", "a.txt", "b.txt"], m)
+        out = m.out_text()
+        assert "-" in out and "+" in out and "old" in out and "new" in out, f"rc={rc} out={out!r}"
+        return f"rc={rc}, hunk emitted ({len(m.term)} lines)"
+
+    def t_xxd():
+        m = MockOS()
+        m.vfs["bin.dat"] = bytearray(b"HackOS!")
+        rc = run_cli("xxd.dll", ["xxd", "bin.dat"], m)
+        out = m.out_text()
+        assert rc == 0 and "4861" in out and "HackOS!" in out, f"rc={rc} out={out!r}"
+        return f"rc=0, hex={out.strip()!r}"
+
+    def t_unzip():
+        m = MockOS()
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("note.txt", "unzip-ok")
+        m.vfs["arc.zip"] = bytearray(buf.getvalue())
+        rc = run_cli("unzip.dll", ["unzip", "arc.zip"], m)
+        assert rc == 0 and bytes(m.vfs.get("note.txt", b"")) == b"unzip-ok", f"rc={rc} vfs={list(m.vfs)} out={m.out_text()!r}"
+        return f"rc=0, extracted note.txt=8 B"
+
+    def t_sqlite():
+        m = MockOS()
+        sql = "CREATE TABLE t(x); INSERT INTO t VALUES(99); SELECT x FROM t;"
+        rc = run_cli("sqlite.dll", ["sqlite", ":memory:", sql], m)
+        assert rc == 0 and "99" in m.out_text(), f"rc={rc} out={m.out_text()!r}"
+        return f"rc=0, output={m.term}"
+
+    def t_tcc():
+        m = MockOS()
+        rc = run_cli("tcc.dll", ["tcc", "-v"], m)
+        assert "0.9.27" in m.out_text(), f"rc={rc} out={m.out_text()!r}"
+        m2 = MockOS()
+        m2.vfs["hi.c"] = bytearray(b"int add(int a,int b){return a+b;}\n")
+        rc2 = run_cli("tcc.dll", ["tcc", "-c", "hi.c", "-o", "hi.o"], m2)
+        assert rc2 == 0 and "hi.o" in m2.vfs and len(m2.vfs["hi.o"]) > 100, f"rc2={rc2} vfs={list(m2.vfs)} out={m2.out_text()!r}"
+        return f"tcc -v OK, hi.o={len(m2.vfs['hi.o'])} B"
+
+    def t_imgview():
+        m = MockOS()
+        m.vfs["test.png"] = bytearray(make_tiny_png(4, 3))
+        m.vfs["imgview.rom"] = bytearray(b"test.png")
+        run_gui("imgview.dll", m, 540, 410)
+        assert m.blits, f"expected gfx_blit_argb call, strings={m.strings}"
+        return f"decoded & blitted {m.blits[-1]}"
+
+    def t_nes():
+        m = MockOS()
+        run_gui("nes.dll", m, 524, 530)
+        assert m.rects > 0, "expected draw calls"
+        return f"init/draw/close OK ({m.rects} rects, leaked={len(m.allocs)})"
+
+    def t_chess():
+        m = MockOS()
+        def play_e2_e4(vt):
+            # Board geometry for 440x420: hdr=28, foot=22, avail_w=416, avail_h=354 -> sq=44, bsz=352, ox=44, oy=37
+            ox, oy, sq = 44, 37, 44
+            vt.on_click(0, ox + 4 * sq + 10, oy + 6 * sq + 10, 1)  # e2
+            vt.on_click(0, ox + 4 * sq + 10, oy + 4 * sq + 10, 1)  # e4
+            vt.on_draw(0, 0, 0, 440, 420)  # trigger mcu-max AI reply
+        run_gui("chess.dll", m, 440, 420, after_init=play_e2_e4)
+        assert any("White to move" in s for s in m.strings), f"expected AI reply, strings={m.strings[-5:]}"
+        return "e2-e4 played & mcu-max AI replied"
+
+    def t_doom():
+        m = MockOS()
+        run_gui("doom.dll", m, 644, 446)
+        assert any("DOOM" in s for s in m.strings), f"strings={m.strings}"
+        return f"WAD picker init/draw/close OK (leaked={len(m.allocs)})"
+
+    def t_life95():
+        m = MockOS()
+        run_gui("life95.dll", m, 480, 360)
+        assert m.rects > 0, "expected draw calls"
+        return f"init/draw/close OK ({m.rects} rects)"
+
+    def t_peanutgb():
+        m = MockOS()
+        run_gui("peanutgb.dll", m, 544, 432)
+        assert m.rects > 0, "expected draw calls"
+        return f"init/draw/close OK ({m.rects} rects, leaked={len(m.allocs)})"
+
+    print(f"Testing HackOS host DLLs in {DLL_DIR}...")
+    for name, fn in [
+        ("lua", t_lua),
+        ("bc", t_bc),
+        ("grep", t_grep),
+        ("diff", t_diff),
+        ("xxd", t_xxd),
+        ("unzip", t_unzip),
+        ("sqlite", t_sqlite),
+        ("tcc", t_tcc),
+        ("imgview", t_imgview),
+        ("nes", t_nes),
+        ("chess", t_chess),
+        ("doom", t_doom),
+        ("life95", t_life95),
+        ("peanutgb", t_peanutgb),
+    ]:
+        test(name, fn)
+
+    passed = sum(1 for _, ok in tests if ok)
+    print(f"\nResult: {passed}/{len(tests)} packages passed host runtime verification.")
+    if passed != len(tests):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -123,6 +123,21 @@ gfx_bevel_95:
     cmp edx, 2
     jl .b95_done
 
+    ; Modern Neo-Cyber theme (3): flat 1px hairline borders instead of 2px 4-color ridges
+    cmp byte [theme_id], 3
+    jne .b95_retro
+    mov esi, [thm_bevel_hi]
+    cmp edi, 1
+    je .b95_ms
+    cmp edi, 2
+    jne .b95_mo
+.b95_ms:
+    mov esi, [thm_grid_line]
+.b95_mo:
+    call gfx_rect_outline
+    jmp .b95_done
+
+.b95_retro:
     cmp edi, 2
     je .b95_thin_sunken
     cmp edi, 3

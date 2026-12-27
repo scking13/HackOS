@@ -81,6 +81,7 @@ ACT_THEME_CYBER     equ 32
 ACT_THEME_CLASSIC   equ 33
 ACT_THEME_SYNTH     equ 34
 ACT_THEME_NEXT      equ 35
+ACT_THEME_NEO       equ 36
 ACT_CASCADE         equ 36
 ACT_TILE            equ 37
 ACT_MIN_ALL         equ 38
@@ -114,8 +115,41 @@ gui_draw_wallpaper:
     je .wp_matrix
     jmp .wp_solid
 
-; --- 0: Cyber Horizon (vertical sky + glowing bar + perspective floor grid) ---
+; --- 0: Cyber Horizon (or Atmospheric Carbon dot-grid in Neo-Cyber theme 3) ---
 .wp_horizon:
+    cmp byte [theme_id], 3
+    jne .wp_hor_retro
+    ; Calm modern matte vertical carbon gradient + subtle 48px micro-dot grid
+    xor eax, eax
+    xor ebx, ebx
+    mov ecx, [screen_w]
+    mov edx, [wp_work_h]
+    mov esi, [thm_hor_sky1]
+    mov edi, [thm_hor_sky2]
+    call gfx_vgradient_rect
+    mov ebx, 24
+.nd_y:
+    cmp ebx, [wp_work_h]
+    jge .wp_done
+    mov eax, 24
+.nd_x:
+    cmp eax, [screen_w]
+    jge .nd_ny
+    push eax
+    push ebx
+    mov ecx, 2
+    mov edx, 2
+    mov esi, 0x001E293B
+    call gfx_fill_rect
+    pop ebx
+    pop eax
+    add eax, 48
+    jmp .nd_x
+.nd_ny:
+    add ebx, 48
+    jmp .nd_y
+
+.wp_hor_retro:
     ; y_hor = wp_work_h * 62 / 100
     mov eax, [wp_work_h]
     imul eax, 62
@@ -373,9 +407,11 @@ gui_draw_wallpaper:
     call gfx_draw_scanlines
 
 .wp_hud:
-    ; Subtle bottom-right cyber HUD watermark just above taskbar
+    ; Subtle bottom-right HUD watermark just above taskbar
     cmp byte [theme_id], 1
     je .wp_hud_classic
+    cmp byte [theme_id], 3
+    je .wp_hud_neo
     mov eax, [screen_w]
     sub eax, 260
     mov ebx, [wp_work_h]
@@ -386,6 +422,26 @@ gui_draw_wallpaper:
     add ebx, 18
     mov esi, str_hud_line2
     mov edi, [thm_btn_fg]
+    call gfx_draw_string
+    popad
+    ret
+.wp_hud_neo:
+    mov eax, [screen_w]
+    sub eax, 224
+    mov ebx, [wp_work_h]
+    sub ebx, 36
+    push eax
+    push ebx
+    mov ecx, 24
+    mov edx, 2
+    mov esi, [thm_accent]
+    call gfx_fill_rect
+    pop ebx
+    pop eax
+    add eax, 32
+    sub ebx, 6
+    mov esi, str_hud_neo
+    mov edi, 0x0064748B
     call gfx_draw_string
     popad
     ret
@@ -602,13 +658,19 @@ draw_taskbar:
     mov ebx, [tb_y]
     mov ecx, [screen_w]
     mov edx, TASKBAR_H
-    mov esi, [thm_frame]
+    mov esi, [thm_deck_bg]
     call gfx_fill_rect
 
-    ; Top 2px Win95 raised edge
+    ; Top edge (1px hairline in Neo-Cyber, 2px ridge + neon trace in retro themes)
     xor eax, eax
     mov ebx, [tb_y]
     mov ecx, [screen_w]
+    cmp byte [theme_id], 3
+    jne .tb_top_retro
+    mov esi, [thm_bevel_lo]
+    call gfx_hline
+    jmp .tb_start
+.tb_top_retro:
     mov esi, [thm_bevel_hi]
     call gfx_hline
     inc ebx
@@ -755,6 +817,16 @@ draw_taskbar:
     mov ecx, [tb_task_bw]
     mov edx, 24
     mov esi, [thm_btn_bg]
+    cmp byte [theme_id], 3
+    jne .tk_bg_retro
+    cmp byte [tb_is_act], 1
+    je .tk_bg2_go
+    mov esi, [thm_deck_bg]
+    call gfx_fill_rect
+    mov esi, [thm_bevel_lo]
+    call gfx_rect_outline
+    jmp .tk_no_bar
+.tk_bg_retro:
     cmp byte [tb_is_act], 1
     jne .tk_bg2
     mov esi, [thm_panel_bg]
@@ -766,6 +838,20 @@ draw_taskbar:
     mov edi, 1
 .tk_bv:
     call gfx_bevel_95
+    jmp .tk_bar_chk
+.tk_bg2_go:
+    call gfx_fill_rect
+    mov esi, [thm_bevel_hi]
+    call gfx_rect_outline
+    ; Modern dock bottom 2px centered accent underline on active window
+    add eax, 8
+    add ebx, 21
+    sub ecx, 16
+    mov edx, 2
+    mov esi, [thm_accent]
+    call gfx_fill_rect
+    jmp .tk_no_bar
+.tk_bar_chk:
     ; Top neon accent bar on active task button
     cmp byte [tb_is_act], 1
     jne .tk_no_bar
@@ -847,12 +933,17 @@ draw_taskbar:
     mov edi, 2                          ; thin sunken
     call gfx_bevel_95
 
-    ; Theme badge ("CYB" / "95 " / "SYN")
+    ; Theme badge ("NEO" / "CYB" / "95 " / "SYN")
     mov eax, [tb_tray_x]
     add eax, 6
     mov ebx, [tb_y]
     add ebx, 7
     mov esi, str_tr_cyb
+    cmp byte [theme_id], 3
+    jne .tr_t1
+    mov esi, str_tr_neo
+    jmp .tr_td
+.tr_t1:
     cmp byte [theme_id], 1
     jne .tr_t2
     mov esi, str_tr_95
@@ -1860,6 +1951,8 @@ gui_exec_menu_action:
     je .a_th1
     cmp eax, ACT_THEME_SYNTH
     je .a_th2
+    cmp eax, ACT_THEME_NEO
+    je .a_th3
     cmp eax, ACT_THEME_NEXT
     je .a_thn
     cmp eax, ACT_CASCADE
@@ -2048,6 +2141,11 @@ gui_exec_menu_action:
           cmp byte [desktop_wp_id], 3
           jne .th_ap
           mov byte [desktop_wp_id], 0
+          jmp .th_ap
+.a_th3:   mov byte [theme_id], 3
+          cmp byte [desktop_wp_id], 3
+          jne .th_ap
+          mov byte [desktop_wp_id], 0
 .th_ap:   call gui_apply_theme
           mov byte [gui_full_dirty], 1
           popad
@@ -2106,7 +2204,7 @@ gui_exec_menu_action:
 gui_next_theme:
     pushad
     inc byte [theme_id]
-    cmp byte [theme_id], 2
+    cmp byte [theme_id], 3
     jbe .nt_wp
     mov byte [theme_id], 0
 .nt_wp:
@@ -2444,6 +2542,10 @@ dlg_draw_frame:
     cmp byte [theme_id], 1
     je .df_tb
     mov esi, [thm_accent]
+    cmp byte [theme_id], 3
+    jne .df_ol
+    mov esi, 0x002D4B68
+.df_ol:
     call gfx_rect_outline
 .df_tb:
     ; Gradient titlebar
@@ -2454,6 +2556,16 @@ dlg_draw_frame:
     mov esi, [thm_title_act]
     mov edi, [thm_title_act2]
     call gfx_hgradient_rect
+    cmp byte [theme_id], 3
+    jne .df_t_txt
+    push ebx
+    sub ebx, 4
+    mov esi, [thm_accent]
+    call gfx_hline
+    inc ebx
+    call gfx_hline
+    pop ebx
+.df_t_txt:
     pop esi
     add eax, 8
     add ebx, 3
@@ -2467,10 +2579,17 @@ dlg_draw_frame:
     add ebx, 7
     mov ecx, 18
     mov edx, 16
+    cmp byte [theme_id], 3
+    je .df_cb_neo
     mov esi, [thm_btn_bg]
     call gfx_fill_rect
     xor edi, edi
     call gfx_bevel_95
+    mov esi, [thm_btn_fg]
+    jmp .df_cb_x
+.df_cb_neo:
+    mov esi, [thm_accent2]
+.df_cb_x:
     add eax, 5
     add ebx, 4
     push eax
@@ -2479,7 +2598,6 @@ dlg_draw_frame:
     add ecx, 7
     mov edx, ebx
     add edx, 7
-    mov esi, [thm_btn_fg]
     call gfx_draw_line
     inc eax
     inc ecx
@@ -2612,7 +2730,7 @@ gui_dlg_display:
     xor edi, edi
     call gfx_bevel_95
 
-    ; Scheme label + 3 buttons
+    ; Scheme label + 4 buttons (Neo-Cyber, Cyber 95, Classic 95, Neon Synth)
     mov eax, [dlg_x]
     add eax, 20
     mov ebx, [dlg_y]
@@ -2623,7 +2741,18 @@ gui_dlg_display:
 
     mov eax, 20
     mov ebx, 198
-    mov ecx, 124
+    mov ecx, 94
+    mov esi, str_dp_s3
+    xor edi, edi
+    cmp byte [theme_id], 3
+    jne .ds3
+    mov edi, 1
+.ds3:
+    call dlg_draw_btn
+
+    mov eax, 122
+    mov ebx, 198
+    mov ecx, 94
     mov esi, str_dp_s0
     xor edi, edi
     cmp byte [theme_id], 0
@@ -2632,9 +2761,9 @@ gui_dlg_display:
 .ds0:
     call dlg_draw_btn
 
-    mov eax, 154
+    mov eax, 224
     mov ebx, 198
-    mov ecx, 124
+    mov ecx, 94
     mov esi, str_dp_s1
     xor edi, edi
     cmp byte [theme_id], 1
@@ -2643,9 +2772,9 @@ gui_dlg_display:
 .ds1:
     call dlg_draw_btn
 
-    mov eax, 288
+    mov eax, 326
     mov ebx, 198
-    mov ecx, 128
+    mov ecx, 94
     mov esi, str_dp_s2
     xor edi, edi
     cmp byte [theme_id], 2
@@ -3392,12 +3521,20 @@ gui_modal_click:
     ret
 
 .mc_disp:
-    ; Scheme row y=198..222
+    ; Scheme row y=198..222 (Neo-Cyber, Cyber 95, Classic 95, Neon Synth)
     cmp ebx, 198
     jl .md_wp
     cmp ebx, 222
     jge .md_wp
-    cmp eax, 144
+    cmp eax, 118
+    jge .mds0
+    mov byte [theme_id], 3
+    call gui_apply_theme
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+.mds0:
+    cmp eax, 220
     jge .mds1
     mov byte [theme_id], 0
     call gui_apply_theme
@@ -3405,7 +3542,7 @@ gui_modal_click:
     popad
     ret
 .mds1:
-    cmp eax, 278
+    cmp eax, 322
     jge .mds2
     mov byte [theme_id], 1
     call gui_apply_theme
@@ -3904,6 +4041,7 @@ menu_file_items:
     dd 0, 0, 0
 
 menu_view_items:
+    dd str_mv_t3,   11, ACT_THEME_NEO
     dd str_mv_t0,   11, ACT_THEME_CYBER
     dd str_mv_t1,   11, ACT_THEME_CLASSIC
     dd str_mv_t2,   11, ACT_THEME_SYNTH
@@ -3964,6 +4102,8 @@ str_hud_line1:      db "HackOS 95 // CYBER ED. v0.14", 0
 str_hud_line2:      db "IBM X41T // 32-BIT x86 ASM", 0
 str_hud_classic:    db "HackOS 95 // X41 Tablet", 0
 str_tb_start:       db "Start", 0
+str_hud_neo:        db "HackOS // NEO-CARBON", 0
+str_tr_neo:         db "NEO", 0
 str_tr_cyb:         db "CYB", 0
 str_tr_95:          db "95 ", 0
 str_tr_syn:         db "SYN", 0
@@ -4026,9 +4166,11 @@ str_ed_clr:         db "Clear Field", 0
 
 str_dlg_disp_t:     db "Display Properties", 0
 str_dp_scheme:      db "Color Scheme:", 0
+str_mv_t3:          db "Neo-Cyber (Modern)", 0
 str_dp_s0:          db "Cyber 95", 0
 str_dp_s1:          db "Classic 95", 0
 str_dp_s2:          db "Neon Synth", 0
+str_dp_s3:          db "Neo-Cyber", 0
 str_dp_wp:          db "Desktop Wallpaper:", 0
 str_dp_w0:          db "Horizon", 0
 str_dp_w1:          db "Grid", 0

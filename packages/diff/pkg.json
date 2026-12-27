@@ -1,0 +1,39 @@
+{
+  "name": "diff",
+  "title": "diff (libdiff)",
+  "version": "1.0.0",
+  "type": "cli",
+  "lang": "c",
+  "format": "elf32",
+  "crt": "cli",
+  "license": "MIT",
+  "summary": "Unified file diff via upstream kristapsdz/libdiff",
+  "opt": "-Os",
+  "cflags": [],
+  "sources": [
+    "diff_cli.c"
+  ],
+  "generated_files": {
+    "config.h": "#include <sys/types.h>\n#define HAVE_REALLOCARRAY 1\n"
+  },
+  "upstream": {
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/kristapsdz/libdiff/aadb3d7fe4dcb4b212c77e4fc6c2599826aeb50a/diff.c",
+        "sha256": "7d516e98d230d805e46a2e05d629095570f1c4f84c1251026d98eca8a07e42b8",
+        "dest": "diff.c"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/kristapsdz/libdiff/aadb3d7fe4dcb4b212c77e4fc6c2599826aeb50a/diff.h",
+        "sha256": "fd122b5e68461a4b19aa00d708bb358945a4979ae037b76b8202ab04177662e8",
+        "dest": "diff.h"
+      }
+    ],
+    "sources": [
+      "diff.c"
+    ],
+    "include_dirs": [
+      "."
+    ]
+  }
+}

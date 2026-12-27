@@ -1,10 +1,12 @@
-/*
- * HackOS 95 - Freestanding string.h shim (backed by sdk/hacklibc.c)
- */
 #ifndef _HACKOS_STRING_H
 #define _HACKOS_STRING_H
 
 #include <stddef.h>
+#include <stdint.h>
+
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
 
 void  *memcpy(void *dst, const void *src, size_t n);
 void  *memmove(void *dst, const void *src, size_t n);
@@ -22,9 +24,18 @@ int    strcmp(const char *a, const char *b);
 int    strncmp(const char *a, const char *b, size_t n);
 int    strcasecmp(const char *a, const char *b);
 int    strncasecmp(const char *a, const char *b, size_t n);
+int    strcoll(const char *a, const char *b);
+size_t strxfrm(char *dst, const char *src, size_t n);
 char  *strchr(const char *s, int c);
 char  *strrchr(const char *s, int c);
 char  *strstr(const char *haystack, const char *needle);
+char  *strpbrk(const char *s, const char *accept);
+size_t strspn(const char *s, const char *accept);
+size_t strcspn(const char *s, const char *reject);
+char  *strtok(char *str, const char *delim);
+char  *strtok_r(char *str, const char *delim, char **saveptr);
 char  *strdup(const char *s);
+char  *strndup(const char *s, size_t n);
+char  *strerror(int errnum);
 
 #endif /* _HACKOS_STRING_H */

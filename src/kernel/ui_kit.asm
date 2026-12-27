@@ -596,7 +596,16 @@ ui_line_draw:
     mov [ui_ld_buf], esi
     mov [ui_ld_flg], edi
 
-    ; Box fill (white in light mode / Classic 95, else thm_cell_bg)
+    ; Box fill (Neo-Cyber uses calm matte dark inputs even when UI_LD_LIGHT is set)
+    cmp byte [theme_id], 3
+    jne .ld_retro
+    mov esi, [thm_panel_bg]
+    push eax
+    mov eax, [thm_panel_fg]
+    mov [ui_ld_fg], eax
+    pop eax
+    jmp .bg_go
+.ld_retro:
     mov esi, [thm_cell_bg]
     mov dword [ui_ld_fg], 0
     test edi, UI_LD_LIGHT
@@ -709,6 +718,17 @@ ui_draw_btn:
     push edi
     push esi
     mov esi, [thm_btn_bg]
+    cmp byte [theme_id], 3
+    jne .btn_bg_go
+    test edi, 1
+    jz .btn_bg_d
+    mov esi, [thm_menu_hl_bg]
+    jmp .btn_bg_go
+.btn_bg_d:
+    test edi, 2
+    jz .btn_bg_go
+    mov esi, 0x003A1822
+.btn_bg_go:
     call gfx_fill_rect
     test edi, 1
     jz .bev_std
@@ -719,6 +739,10 @@ ui_draw_btn:
     test edi, 2
     jz .bev_norm
     mov esi, 0x00FF5050
+    cmp byte [theme_id], 3
+    jne .bev_d_go
+    mov esi, [thm_accent2]
+.bev_d_go:
     call gfx_rect_outline
     jmp .txt
 .bev_norm:
@@ -755,11 +779,17 @@ ui_draw_btn:
     test edi, 1
     jz .fg_chk_d
     mov edi, [thm_accent]
+    cmp byte [theme_id], 3
+    jne .fg_go
+    mov edi, [thm_menu_hl_fg]
     jmp .fg_go
 .fg_chk_d:
     test edi, 2
     jz .fg_norm
     mov edi, 0x00FF7070
+    cmp byte [theme_id], 3
+    jne .fg_go
+    mov edi, 0x00FDA4AF
     jmp .fg_go
 .fg_norm:
     mov edi, [thm_btn_fg]
@@ -787,9 +817,14 @@ ui_draw_tab:
     mov esi, [thm_panel_bg]
     call gfx_fill_rect
     mov esi, [thm_accent]
+    cmp byte [theme_id], 3
+    jne .tab_ol
+    mov esi, [thm_bevel_hi]
+.tab_ol:
     call gfx_rect_outline
     push edx
     mov edx, 2
+    mov esi, [thm_accent]
     call gfx_fill_rect
     pop edx
     mov edi, [thm_accent]

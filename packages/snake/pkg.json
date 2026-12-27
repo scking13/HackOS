@@ -1,0 +1,16 @@
+{
+  "name": "snake",
+  "title": "Neon Snake 95",
+  "version": "1.0.0",
+  "type": "gui",
+  "lang": "asm",
+  "format": "elf32",
+  "entry": "app_init",
+  "def_w": 380,
+  "def_h": 370,
+  "min_w": 350,
+  "min_h": 320,
+  "license": "MIT",
+  "summary": "Classic arcade Snake in x86 ASM",
+  "sources": ["snake.asm"]
+}

@@ -1,0 +1,17 @@
+{
+  "name": "peanutgb",
+  "title": "Peanut-GB",
+  "version": "2.0.0",
+  "type": "gui",
+  "lang": "c",
+  "format": "elf32",
+  "crt": "gui",
+  "entry": "app_init",
+  "def_w": 544,
+  "def_h": 432,
+  "min_w": 512,
+  "min_h": 422,
+  "license": "MIT",
+  "summary": "Game Boy emulator (upstream Peanut-GB)",
+  "sources": ["peanutgb.c"]
+}

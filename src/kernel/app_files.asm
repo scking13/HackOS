@@ -2509,6 +2509,7 @@ files_smb_save_local:
     call smb_read_file
     pop esi
     jnc .err
+    call fm_trunc_keep_ext
     mov edx, MEDIA_FILE_BUF
     mov ecx, eax
     mov bl, 1
@@ -2521,6 +2522,82 @@ files_smb_save_local:
     mov dword [smb_status_ptr], str_fm_err
 .done:
     popad
+    ret
+
+; fm_trunc_keep_ext: truncates ESI to <=31 chars preserving file extension (.gb, .gbc, etc.)
+; Output: ESI = assoc_ho_name (NUL-terminated, <=31 bytes)
+fm_trunc_keep_ext:
+    push eax
+    push ebx
+    push ecx
+    push edx
+    push edi
+    push esi
+    call str_len                        ; eax = total len
+    cmp eax, 31
+    jbe .copy_all
+    ; Find last '.' in [esi .. esi+eax-1]
+    mov ecx, eax                        ; total len
+    lea edx, [esi + ecx - 1]            ; end ptr
+    mov ebx, edx
+.find_dot:
+    cmp ebx, esi
+    jb .copy_all
+    cmp byte [ebx], '.'
+    je .got_dot
+    dec ebx
+    jmp .find_dot
+.got_dot:
+    lea edx, [esi + ecx]                ; one past end
+    sub edx, ebx                        ; ext_len (including '.')
+    cmp edx, 2
+    jb .copy_all
+    cmp edx, 8
+    ja .copy_all
+    ; Copy base up to (31 - ext_len) bytes
+    mov ecx, 31
+    sub ecx, edx
+    mov edi, assoc_ho_name
+.cp_base:
+    test ecx, ecx
+    jz .trim_base
+    lodsb
+    mov [edi], al
+    inc edi
+    dec ecx
+    jmp .cp_base
+.trim_base:
+    cmp edi, assoc_ho_name
+    jbe .cp_ext
+    cmp byte [edi - 1], ' '
+    je .tb_dec
+    cmp byte [edi - 1], '.'
+    jne .cp_ext
+.tb_dec:
+    dec edi
+    jmp .trim_base
+.cp_ext:
+    mov esi, ebx
+.ce_l:
+    lodsb
+    mov [edi], al
+    inc edi
+    test al, al
+    jnz .ce_l
+    jmp .done_ext
+.copy_all:
+    mov esi, [esp]
+    mov edi, assoc_ho_name
+    mov ecx, 31
+    call sys_copy_bounded
+.done_ext:
+    add esp, 4                          ; discard saved original esi
+    mov esi, assoc_ho_name
+    pop edi
+    pop edx
+    pop ecx
+    pop ebx
+    pop eax
     ret
 
 ; ----------------------------------------------------------------------------

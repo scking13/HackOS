@@ -1,0 +1,17 @@
+{
+  "name": "life95",
+  "title": "Conway's Life 95",
+  "version": "1.0.0",
+  "type": "gui",
+  "lang": "c",
+  "format": "elf32",
+  "crt": "gui",
+  "entry": "app_init",
+  "def_w": 360,
+  "def_h": 336,
+  "min_w": 350,
+  "min_h": 320,
+  "license": "MIT",
+  "summary": "Conway's Game of Life (100% C)",
+  "sources": ["life95.c"]
+}

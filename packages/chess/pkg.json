@@ -1,0 +1,39 @@
+{
+  "name": "chess",
+  "title": "Chess (mcu-max)",
+  "version": "1.0.5",
+  "type": "gui",
+  "lang": "c",
+  "format": "elf32",
+  "license": "MIT",
+  "summary": "Embedded chess engine powered by upstream Gissio/mcu-max",
+  "opt": "-O2",
+  "def_w": 440,
+  "def_h": 420,
+  "min_w": 320,
+  "min_h": 310,
+  "cflags": [],
+  "sources": [
+    "chess_hackos.c"
+  ],
+  "upstream": {
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/Gissio/mcu-max/a6da8c2e3f26007477088e2a4560825780914983/src/mcu-max.c",
+        "sha256": "babd6d15a31ab86f7e3066fefdaf43e92ffc41c4fc56416a6c96934f1c48e9f4",
+        "dest": "mcu-max.c"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/Gissio/mcu-max/a6da8c2e3f26007477088e2a4560825780914983/src/mcu-max.h",
+        "sha256": "f4582f17f506aca98bca87c248fd77c883ab6ab067082d533dc757fa71930043",
+        "dest": "mcu-max.h"
+      }
+    ],
+    "sources": [
+      "mcu-max.c"
+    ],
+    "include_dirs": [
+      "."
+    ]
+  }
+}

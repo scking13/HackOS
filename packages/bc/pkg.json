@@ -1,0 +1,36 @@
+{
+  "name": "bc",
+  "title": "bc (tinyexpr)",
+  "version": "1.0.0",
+  "type": "cli",
+  "lang": "c",
+  "format": "elf32",
+  "crt": "cli",
+  "license": "zlib",
+  "summary": "Expression calculator via upstream tinyexpr",
+  "opt": "-Os",
+  "cflags": [],
+  "sources": [
+    "bc_cli.c"
+  ],
+  "upstream": {
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/codeplea/tinyexpr/ba2e32bbcc2d1e644a7e132d24c2f542821cabe0/tinyexpr.c",
+        "sha256": "d98452135db9fbd7c233b23e66103450d785df5251067799ddf3cc6bbd96611a",
+        "dest": "tinyexpr.c"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/codeplea/tinyexpr/ba2e32bbcc2d1e644a7e132d24c2f542821cabe0/tinyexpr.h",
+        "sha256": "6644032507c078167a7ec6e134b6f5bd2147f4d96d955923285dac8c6feb16d8",
+        "dest": "tinyexpr.h"
+      }
+    ],
+    "sources": [
+      "tinyexpr.c"
+    ],
+    "include_dirs": [
+      "."
+    ]
+  }
+}

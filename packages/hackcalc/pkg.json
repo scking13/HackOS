@@ -1,0 +1,16 @@
+{
+  "name": "hackcalc",
+  "title": "HackCalc 95",
+  "version": "1.0.0",
+  "type": "gui",
+  "lang": "asm",
+  "format": "elf32",
+  "entry": "app_init",
+  "def_w": 286,
+  "def_h": 382,
+  "min_w": 280,
+  "min_h": 372,
+  "license": "MIT",
+  "summary": "Desktop calculator in x86 ASM",
+  "sources": ["hackcalc.asm"]
+}

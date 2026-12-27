@@ -53,123 +53,61 @@ COL_MAGENTA     equ 0x00800080
 ;   2 = Neon Synth
 ; ----------------------------------------------------------------------------
 gui_apply_theme:
-    cmp byte [theme_id], 1
-    je .classic95
-    cmp byte [theme_id], 2
-    je .synth95
+    pushad
+    movzx eax, byte [theme_id]
+    cmp eax, 3
+    jbe .ok
+    mov eax, 3
+.ok:
+    imul esi, eax, 34 * 4
+    add esi, thm_pal_tbl
+    mov edi, thm_desktop
+    mov ecx, 34
+    rep movsd
+    popad
+    ret
 
+thm_pal_tbl:
     ; --- 0: Cyber 95 ---
-    mov dword [thm_desktop],      0x0008121C
-    mov dword [thm_grid_bg],      0x0011283C
-    mov dword [thm_deck_bg],      0x001B2A3A
-    mov dword [thm_frame],        0x001B2A3A
-    mov dword [thm_bevel_hi],     0x003D6888
-    mov dword [thm_bevel_mid_hi], 0x00263B50
-    mov dword [thm_bevel_lo],     0x000F1924
-    mov dword [thm_bevel_dk],     0x00050A10
-    mov dword [thm_btn_bg],       0x001F3244
-    mov dword [thm_btn_fg],       0x00D8F4FF
-    mov dword [thm_title_act],    0x00003464
-    mov dword [thm_title_act2],   0x00008CB4
-    mov dword [thm_title_fg],     0x00E8FCFF
-    mov dword [thm_title_ina],    0x00131E2A
-    mov dword [thm_title_ina2],   0x00203042
-    mov dword [thm_title_ina_fg], 0x008AA4B8
-    mov dword [thm_menu_bg],      0x00162432
-    mov dword [thm_menu_fg],      0x00D8F4FF
-    mov dword [thm_menu_hl_bg],   0x00005C88
-    mov dword [thm_menu_hl_fg],   0x00FFFFFF
-    mov dword [thm_accent],       0x0000F0FF
-    mov dword [thm_accent2],      0x00FF2090
-    mov dword [thm_panel_bg],     0x000B1520
-    mov dword [thm_panel_fg],     0x00E0F2FF
-    mov dword [thm_cell_bg],      0x00132A3C
-    mov dword [thm_cell_dim],     0x0009131E
-    mov dword [thm_grid_line],    0x00244A64
-    mov dword [thm_today_bg],     0x0000D0E0
-    mov dword [thm_sel_bg],       0x00FFB800
-    mov dword [thm_hor_sky1],     0x00030812
-    mov dword [thm_hor_sky2],     0x000C2846
-    mov dword [thm_hor_floor1],   0x0008182C
-    mov dword [thm_hor_floor2],   0x0003070D
-    mov dword [thm_hor_grid],     0x0010506C
-    ret
-
-.classic95:
+    dd 0x0008121C, 0x0011283C, 0x001B2A3A, 0x001B2A3A
+    dd 0x003D6888, 0x00263B50, 0x000F1924, 0x00050A10
+    dd 0x001F3244, 0x00D8F4FF, 0x00003464, 0x00008CB4
+    dd 0x00E8FCFF, 0x00131E2A, 0x00203042, 0x008AA4B8
+    dd 0x00162432, 0x00D8F4FF, 0x00005C88, 0x00FFFFFF
+    dd 0x0000F0FF, 0x00FF2090, 0x000B1520, 0x00E0F2FF
+    dd 0x00132A3C, 0x0009131E, 0x00244A64, 0x0000D0E0
+    dd 0x00FFB800, 0x00030812, 0x000C2846, 0x0008182C
+    dd 0x0003070D, 0x0010506C
     ; --- 1: Classic Windows 95 ---
-    mov dword [thm_desktop],      0x00008080
-    mov dword [thm_grid_bg],      0x00006E6E
-    mov dword [thm_deck_bg],      0x00C0C0C0
-    mov dword [thm_frame],        0x00C0C0C0
-    mov dword [thm_bevel_hi],     0x00FFFFFF
-    mov dword [thm_bevel_mid_hi], 0x00DFDFDF
-    mov dword [thm_bevel_lo],     0x00808080
-    mov dword [thm_bevel_dk],     0x00000000
-    mov dword [thm_btn_bg],       0x00C0C0C0
-    mov dword [thm_btn_fg],       0x00000000
-    mov dword [thm_title_act],    0x00000080
-    mov dword [thm_title_act2],   0x001084D0
-    mov dword [thm_title_fg],     0x00FFFFFF
-    mov dword [thm_title_ina],    0x00808080
-    mov dword [thm_title_ina2],   0x00B5B5B5
-    mov dword [thm_title_ina_fg], 0x00DFDFDF
-    mov dword [thm_menu_bg],      0x00C0C0C0
-    mov dword [thm_menu_fg],      0x00000000
-    mov dword [thm_menu_hl_bg],   0x00000080
-    mov dword [thm_menu_hl_fg],   0x00FFFFFF
-    mov dword [thm_accent],       0x00000080
-    mov dword [thm_accent2],      0x001084D0
-    mov dword [thm_panel_bg],     0x00FFFFFF
-    mov dword [thm_panel_fg],     0x00000000
-    mov dword [thm_cell_bg],      0x00F0F0F0
-    mov dword [thm_cell_dim],     0x00DCDCDC
-    mov dword [thm_grid_line],    0x00808080
-    mov dword [thm_today_bg],     0x0080E0FF
-    mov dword [thm_sel_bg],       0x00FFFF00
-    mov dword [thm_hor_sky1],     0x00004060
-    mov dword [thm_hor_sky2],     0x00008080
-    mov dword [thm_hor_floor1],   0x00006060
-    mov dword [thm_hor_floor2],   0x00003848
-    mov dword [thm_hor_grid],     0x0000A0A0
-    ret
-
-.synth95:
+    dd 0x00008080, 0x00006E6E, 0x00C0C0C0, 0x00C0C0C0
+    dd 0x00FFFFFF, 0x00DFDFDF, 0x00808080, 0x00000000
+    dd 0x00C0C0C0, 0x00000000, 0x00000080, 0x001084D0
+    dd 0x00FFFFFF, 0x00808080, 0x00B5B5B5, 0x00DFDFDF
+    dd 0x00C0C0C0, 0x00000000, 0x00000080, 0x00FFFFFF
+    dd 0x00000080, 0x001084D0, 0x00FFFFFF, 0x00000000
+    dd 0x00F0F0F0, 0x00DCDCDC, 0x00808080, 0x0080E0FF
+    dd 0x00FFFF00, 0x00004060, 0x00008080, 0x00006060
+    dd 0x00003848, 0x0000A0A0
     ; --- 2: Neon Synth ---
-    mov dword [thm_desktop],      0x000D0618
-    mov dword [thm_grid_bg],      0x00261240
-    mov dword [thm_deck_bg],      0x00201530
-    mov dword [thm_frame],        0x00201530
-    mov dword [thm_bevel_hi],     0x005A3882
-    mov dword [thm_bevel_mid_hi], 0x0033204C
-    mov dword [thm_bevel_lo],     0x00120A1E
-    mov dword [thm_bevel_dk],     0x0006030C
-    mov dword [thm_btn_bg],       0x002A1C40
-    mov dword [thm_btn_fg],       0x00F4DCFF
-    mov dword [thm_title_act],    0x00A80064
-    mov dword [thm_title_act2],   0x001E2888
-    mov dword [thm_title_fg],     0x00FFFFFF
-    mov dword [thm_title_ina],    0x00181026
-    mov dword [thm_title_ina2],   0x0028183C
-    mov dword [thm_title_ina_fg], 0x00A084B8
-    mov dword [thm_menu_bg],      0x001A1028
-    mov dword [thm_menu_fg],      0x00F4DCFF
-    mov dword [thm_menu_hl_bg],   0x0090005C
-    mov dword [thm_menu_hl_fg],   0x00FFFFFF
-    mov dword [thm_accent],       0x00FF2A9D
-    mov dword [thm_accent2],      0x0000F0FF
-    mov dword [thm_panel_bg],     0x0010081E
-    mov dword [thm_panel_fg],     0x00F4E4FF
-    mov dword [thm_cell_bg],      0x001D1030
-    mov dword [thm_cell_dim],     0x000D0618
-    mov dword [thm_grid_line],    0x004A246E
-    mov dword [thm_today_bg],     0x00FF2A9D
-    mov dword [thm_sel_bg],       0x0000E8FF
-    mov dword [thm_hor_sky1],     0x00080214
-    mov dword [thm_hor_sky2],     0x003A0A4A
-    mov dword [thm_hor_floor1],   0x001E0830
-    mov dword [thm_hor_floor2],   0x00090312
-    mov dword [thm_hor_grid],     0x008A1A6C
-    ret
+    dd 0x000D0618, 0x00261240, 0x00201530, 0x00201530
+    dd 0x005A3882, 0x0033204C, 0x00120A1E, 0x0006030C
+    dd 0x002A1C40, 0x00F4DCFF, 0x00A80064, 0x001E2888
+    dd 0x00FFFFFF, 0x00181026, 0x0028183C, 0x00A084B8
+    dd 0x001A1028, 0x00F4DCFF, 0x0090005C, 0x00FFFFFF
+    dd 0x00FF2A9D, 0x0000F0FF, 0x0010081E, 0x00F4E4FF
+    dd 0x001D1030, 0x000D0618, 0x004A246E, 0x00FF2A9D
+    dd 0x0000E8FF, 0x00080214, 0x003A0A4A, 0x001E0830
+    dd 0x00090312, 0x008A1A6C
+    ; --- 3: Neo-Cyber (Modern Matte Obsidian-Carbon) ---
+    dd 0x000D1117, 0x00151C26, 0x0012171F, 0x00161B22
+    dd 0x00303B4C, 0x00212A36, 0x00252E3C, 0x000B0E14
+    dd 0x00212834, 0x00D6DEE8, 0x001A222E, 0x001E2938
+    dd 0x00EDF2F7, 0x00131820, 0x00161C25, 0x007A8699
+    dd 0x00141921, 0x00C6D0DC, 0x001D3849, 0x00F0F6FC
+    dd 0x0038BDF8, 0x00F43F5E, 0x000F131A, 0x00DCE4EE
+    dd 0x00181F29, 0x0011161D, 0x0026303F, 0x000EA5E9
+    dd 0x00F59E0B, 0x000A0E14, 0x00111926, 0x000F1622
+    dd 0x00090C12, 0x00192536
 
 ; ----------------------------------------------------------------------------
 ; gui_init
@@ -1116,12 +1054,16 @@ draw_window:
     xor edi, edi                        ; 2px raised 4-color Win95 bevel
     call gfx_bevel_95
 
-    ; Outer neon glow outline on active window in cyber themes
+    ; Outer accent outline on active window (subtle slate-blue in Neo-Cyber, neon in Cyber/Synth)
     cmp dword [cur_win_active], 1
     jne .dw_title
     cmp byte [theme_id], 1
     je .dw_title
     mov esi, [thm_accent]
+    cmp byte [theme_id], 3
+    jne .dw_act_ol
+    mov esi, 0x002D4B68
+.dw_act_ol:
     call gfx_rect_outline
 
 .dw_title:
@@ -1143,14 +1085,24 @@ draw_window:
 .tb_grad:
     call gfx_hgradient_rect
 
-    ; 1px neon accent underline on active titlebar in cyber themes
+    ; Active titlebar accent (top 2px edge in Neo-Cyber, bottom 1px in retro cyber)
     cmp dword [cur_win_active], 1
     jne .tb_icon
     cmp byte [theme_id], 1
     je .tb_icon
     push ebx
+    cmp byte [theme_id], 3
+    je .tb_neo_bar
     add ebx, WIN_TITLE_H - 1
     mov esi, [thm_accent]
+    call gfx_hline
+    pop ebx
+    jmp .tb_icon
+.tb_neo_bar:
+    sub ebx, WIN_FRAME
+    mov esi, [thm_accent]
+    call gfx_hline
+    inc ebx
     call gfx_hline
     pop ebx
 
@@ -1208,6 +1160,8 @@ draw_window:
     mov ecx, 18
     mov edx, 16
     mov esi, [thm_btn_bg]
+    cmp byte [theme_id], 3
+    je .cb_neo
     cmp byte [theme_id], 1
     je .cb_bg
     mov esi, 0x00481830
@@ -1215,6 +1169,11 @@ draw_window:
     call gfx_fill_rect
     xor edi, edi
     call gfx_bevel_95
+    mov esi, [thm_btn_fg]
+    jmp .cb_glyph
+.cb_neo:
+    mov esi, [thm_accent2]
+.cb_glyph:
     add eax, 5
     add ebx, 4
     push eax
@@ -1223,7 +1182,6 @@ draw_window:
     add ecx, 7
     mov edx, ebx
     add edx, 7
-    mov esi, [thm_btn_fg]
     call gfx_draw_line
     inc eax
     inc ecx
@@ -1251,10 +1209,13 @@ draw_window:
     add ebx, 3
     mov ecx, 18
     mov edx, 16
+    cmp byte [theme_id], 3
+    je .mb_neo
     mov esi, [thm_btn_bg]
     call gfx_fill_rect
     xor edi, edi
     call gfx_bevel_95
+.mb_neo:
     mov esi, [cur_win_ptr]
     cmp byte [esi + WF_MAXED], 1
     je .mb_rest
@@ -1293,10 +1254,13 @@ draw_window:
     add ebx, 3
     mov ecx, 18
     mov edx, 16
+    cmp byte [theme_id], 3
+    je .mn_neo
     mov esi, [thm_btn_bg]
     call gfx_fill_rect
     xor edi, edi
     call gfx_bevel_95
+.mn_neo:
     add eax, 4
     add ebx, 10
     mov ecx, 9
@@ -1902,7 +1866,7 @@ detect_cpu:
 ; ----------------------------------------------------------------------------
 gui_full_dirty:   db 1
 gui_cursor_dirty: db 0
-theme_id:         db 0                  ; 0=Cyber 95, 1=Classic 95, 2=Neon Synth
+theme_id:         db 3                  ; 0=Cyber 95, 1=Classic 95, 2=Neon Synth, 3=Neo-Cyber
 
 thm_desktop:      dd 0
 thm_grid_bg:      dd 0

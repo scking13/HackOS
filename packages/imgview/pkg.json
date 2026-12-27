@@ -1,0 +1,32 @@
+{
+  "name": "imgview",
+  "title": "Image Viewer (stb_image)",
+  "version": "2.30",
+  "type": "gui",
+  "lang": "c",
+  "format": "elf32",
+  "license": "MIT/PD",
+  "summary": "PNG/JPG/BMP/TGA/GIF viewer powered by upstream stb_image.h",
+  "opt": "-O2",
+  "def_w": 540,
+  "def_h": 410,
+  "min_w": 320,
+  "min_h": 240,
+  "cflags": [],
+  "sources": [
+    "imgview.c"
+  ],
+  "upstream": {
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/nothings/stb/21866938dc8288aec83f31bb02e655a0d3847cd7/stb_image.h",
+        "sha256": "dfc2aadda6295f67f677587773f25e5bf8c8ad427ed0db7c518525c91e72e020",
+        "dest": "stb_image.h"
+      }
+    ],
+    "sources": [],
+    "include_dirs": [
+      "."
+    ]
+  }
+}

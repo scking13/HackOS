@@ -1,0 +1,30 @@
+{
+  "name": "unzip",
+  "title": "miniz Archive Tool",
+  "version": "3.0.2",
+  "type": "cli",
+  "lang": "c",
+  "format": "elf32",
+  "crt": "cli",
+  "license": "MIT",
+  "summary": "ZIP extract/list/create via upstream miniz 3.0.2",
+  "opt": "-Os",
+  "cflags": [
+    "-DMINIZ_NO_STDIO",
+    "-DMINIZ_NO_TIME"
+  ],
+  "sources": [
+    "unzip_cli.c"
+  ],
+  "upstream": {
+    "url": "https://github.com/richgel999/miniz/releases/download/3.0.2/miniz-3.0.2.zip",
+    "sha256": "ada38db0b703a56d3dd6d57bf84a9c5d664921d870d8fea4db153979fb5332c5",
+    "strip_components": 0,
+    "sources": [
+      "miniz.c"
+    ],
+    "include_dirs": [
+      "."
+    ]
+  }
+}

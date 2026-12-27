@@ -8,6 +8,7 @@ on:
       - "sdk/**"
       - "tools/mkhpk.py"
       - "tools/build_repo.py"
+      - "tools/import_pkg.py"
       - ".github/workflows/publish-repo.yml"
   workflow_dispatch:
 
@@ -32,6 +33,13 @@ jobs:
 
       - name: Install NASM and 32-bit GCC
         run: sudo apt-get update && sudo apt-get install -y nasm gcc-multilib
+
+      - name: Cache upstream source archives
+        uses: actions/cache@v4
+        with:
+          path: build/upstream_cache
+          key: upstream-${{ hashFiles('packages/*/pkg.json') }}
+          restore-keys: upstream-
 
       - name: Build all HackOS packages & repo index
         run: python3 tools/build_repo.py --require-c

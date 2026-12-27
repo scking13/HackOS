@@ -1,0 +1,31 @@
+{
+  "name": "xxd",
+  "title": "xxd",
+  "version": "9.1",
+  "type": "cli",
+  "lang": "c",
+  "format": "elf32",
+  "crt": "cli",
+  "license": "Vim",
+  "summary": "Official Vim xxd hex dump utility (unmodified)",
+  "opt": "-Os",
+  "cflags": [
+    "-DUNIX"
+  ],
+  "sources": [],
+  "upstream": {
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/vim/vim/9d295590fa0677c5c3956c04d15c7033dd470079/src/xxd/xxd.c",
+        "sha256": "f4f9812f9b83651e30040c83bd722651cc4656eb95b86a852edd1cd60e9b2fcd",
+        "dest": "xxd.c"
+      }
+    ],
+    "sources": [
+      "xxd.c"
+    ],
+    "include_dirs": [
+      "."
+    ]
+  }
+}

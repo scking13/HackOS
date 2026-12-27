@@ -1,0 +1,13 @@
+{
+  "name": "abi_bench",
+  "title": "ABI Bench",
+  "version": "1.0.0",
+  "type": "cli",
+  "lang": "asm",
+  "format": "hxa1",
+  "entry_off": 0,
+  "bss": 0,
+  "license": "MIT",
+  "summary": "HackABI v1 self-test benchmark",
+  "sources": ["abi_bench.asm"]
+}

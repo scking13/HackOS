@@ -1,0 +1,39 @@
+{
+  "name": "nes",
+  "title": "NES (Agnes)",
+  "version": "1.0.0",
+  "type": "gui",
+  "lang": "c",
+  "format": "elf32",
+  "license": "MIT",
+  "summary": "Nintendo Entertainment System emulator powered by upstream kgabis/agnes",
+  "opt": "-O2",
+  "def_w": 524,
+  "def_h": 530,
+  "min_w": 280,
+  "min_h": 286,
+  "cflags": [],
+  "sources": [
+    "nes_hackos.c"
+  ],
+  "upstream": {
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/kgabis/agnes/0e4220b084c467e39c04805d955e78c463feadd0/agnes.c",
+        "sha256": "2a8ff8770cc4fd1dacaa17b4841e7344fc1e458aba66351ee46e8423e7af618f",
+        "dest": "agnes.c"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/kgabis/agnes/0e4220b084c467e39c04805d955e78c463feadd0/agnes.h",
+        "sha256": "a595b12240134ab46861562303a62f19e0e2796ae2ff0b71b5169d98425d45a1",
+        "dest": "agnes.h"
+      }
+    ],
+    "sources": [
+      "agnes.c"
+    ],
+    "include_dirs": [
+      "."
+    ]
+  }
+}

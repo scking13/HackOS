@@ -1,0 +1,38 @@
+{
+  "name": "tcc",
+  "title": "TinyCC 0.9.27",
+  "version": "0.9.27",
+  "type": "cli",
+  "lang": "c",
+  "format": "elf32",
+  "crt": "cli",
+  "license": "LGPL-2.1",
+  "summary": "Official TinyCC i386 C compiler (unmodified)",
+  "opt": "-Os",
+  "cflags": [
+    "-DONE_SOURCE=1",
+    "-DTCC_TARGET_I386",
+    "-DCONFIG_TCC_STATIC=1",
+    "-DCONFIG_TCCBOOT=1",
+    "-DCONFIG_TCCDIR=\"/\"",
+    "-DCONFIG_SYSROOT=\"\"",
+    "-DCONFIG_TCC_CRTPREFIX=\"/\"",
+    "-DCONFIG_TCC_LIBPATHS=\"/\"",
+    "-DCONFIG_TCC_SYSINCLUDEPATHS=\"/\""
+  ],
+  "generated_files": {
+    "config.h": "#define TCC_VERSION \"0.9.27\"\n#define CONFIG_TCCDIR \"/\"\n#define GCC_MAJOR 9\n#define GCC_MINOR 0\n"
+  },
+  "sources": [],
+  "upstream": {
+    "url": "https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2",
+    "sha256": "de23af78fca90ce32dff2dd45b3432b2334740bb9bb7b05bf60fdbfc396ceb9c",
+    "strip_components": 1,
+    "sources": [
+      "tcc.c"
+    ],
+    "include_dirs": [
+      "."
+    ]
+  }
+}

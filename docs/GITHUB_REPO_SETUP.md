@@ -65,5 +65,17 @@ hpkg install abi_bench
 
 ---
 
-## Adding New Packages Later
-Every time you add a new package to `packages/` and `tools/build_repo.py` and run `git push`, GitHub Actions automatically rebuilds and republishes your live package repo in ~25 seconds — no HackOS reflashing needed!
+## Adding New Packages Later (Declarative Ports Pipeline)
+HackOS uses an automated `packages/*/pkg.json` recipe engine (`tools/build_repo.py` + `tools/import_pkg.py`):
+
+1. **Scaffold a recipe** from an upstream archive or single file:
+   ```powershell
+   python tools/import_pkg.py <name> <upstream-url> --type cli --license MIT --summary "Short description"
+   ```
+   This downloads the upstream file into `build/upstream_cache/`, computes its SHA-256, and writes `packages/<name>/pkg.json`.
+2. **Test locally on Windows** (freestanding `-nostdinc -nostdlib` host DLL build & mock `HackABI v1` runtime check):
+   ```powershell
+   python tools/build_repo.py --host-test --update-sha --only <name>
+   python tools/test_packages_host.py
+   ```
+3. **Push to GitHub** (`git add` → `git commit` → `git push`). GitHub Actions automatically caches `build/upstream_cache`, builds all 17 `.hpk` packages (`abi_bench`, `bc`, `chess`, `diff`, `doom`, `grep`, `hackcalc`, `imgview`, `life95`, `lua`, `nes`, `peanutgb`, `snake`, `sqlite`, `tcc`, `unzip`, `xxd`), and republishes `https://scking13.github.io/HackOS/` with zero HackOS reflashing needed!

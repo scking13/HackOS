@@ -1135,7 +1135,7 @@ fs_load_all_state:
     cmp dword [fs_cfg_buf + 0], "UI95"
     jne .try_buttons
     mov al, [fs_cfg_buf + 4]
-    cmp al, 2
+    cmp al, 3
     ja .ui_wp
     mov [theme_id], al
 .ui_wp:

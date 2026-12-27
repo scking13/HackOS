@@ -1,0 +1,40 @@
+{
+  "name": "sqlite",
+  "title": "SQLite 3",
+  "version": "3.46.0",
+  "type": "cli",
+  "lang": "c",
+  "format": "elf32",
+  "crt": "cli",
+  "license": "Public Domain",
+  "summary": "Official SQLite 3.46.0 SQL engine + HackFS VFS",
+  "opt": "-Os",
+  "cflags": [
+    "-DSQLITE_OS_OTHER=1",
+    "-DSQLITE_THREADSAFE=0",
+    "-DSQLITE_OMIT_LOAD_EXTENSION=1",
+    "-DSQLITE_OMIT_WAL=1",
+    "-DSQLITE_OMIT_DEPRECATED=1",
+    "-DSQLITE_OMIT_PROGRESS_CALLBACK=1",
+    "-DSQLITE_OMIT_UTF16=1",
+    "-DSQLITE_OMIT_AUTOINIT=1",
+    "-DSQLITE_OMIT_COMPLETE=1",
+    "-DSQLITE_OMIT_TCL_VARIABLE=1",
+    "-DSQLITE_DISABLE_LFS=1",
+    "-DSQLITE_TEMP_STORE=3"
+  ],
+  "sources": [
+    "sqlite_cli.c"
+  ],
+  "upstream": {
+    "url": "https://sqlite.org/2024/sqlite-amalgamation-3460000.zip",
+    "sha256": "712a7d09d2a22652fb06a49af516e051979a3984adb067da86760e60ed51a7f5",
+    "strip_components": 1,
+    "sources": [
+      "sqlite3.c"
+    ],
+    "include_dirs": [
+      "."
+    ]
+  }
+}

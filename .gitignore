@@ -24,3 +24,8 @@ Thumbs.db
 .DS_Store
 *.swp
 *.tmp
+
+# Automated ports cache & host test DLLs
+build/upstream_cache/
+build/upstream_src/
+build/host_dlls/

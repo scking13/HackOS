@@ -1,0 +1,36 @@
+{
+  "name": "grep",
+  "title": "grep (tiny-regex-c)",
+  "version": "1.0.0",
+  "type": "cli",
+  "lang": "c",
+  "format": "elf32",
+  "crt": "cli",
+  "license": "Unlicense",
+  "summary": "Regex search CLI via upstream tiny-regex-c",
+  "opt": "-Os",
+  "cflags": [],
+  "sources": [
+    "grep_cli.c"
+  ],
+  "upstream": {
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/kokke/tiny-regex-c/f2632c6d9ed25272987471cdb8b70395c2460bdb/re.c",
+        "sha256": "846f87cd2527d7e1cdacddbcfed973cf953e50ba5d3ef50b69f592ed8622a34e",
+        "dest": "re.c"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/kokke/tiny-regex-c/f2632c6d9ed25272987471cdb8b70395c2460bdb/re.h",
+        "sha256": "8ba52081ac279e7e8cf9a60165e5ca9ff84f417f49c921dda7dd8635c2f720bd",
+        "dest": "re.h"
+      }
+    ],
+    "sources": [
+      "re.c"
+    ],
+    "include_dirs": [
+      "."
+    ]
+  }
+}

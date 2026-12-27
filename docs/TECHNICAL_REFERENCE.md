@@ -276,5 +276,31 @@ ch:06 au:09 as:0C eap:4 gtk:1 dh:3 ok:04 er:00
     - `abi_fs_read` (`src/kernel/abi.asm`): 512 B-aligned reads `>64 KB` now stream straight via `fs_read_large` up to `MEDIA_FILE_MAX` (16 MB), removing the 1 MB `PKG_DL_BODY` cap.
     - `sdk/hacklibc.c`: `vsnprintf` now supports `-`, `0`, minimum field width, and `l`/`h`/`z` length modifiers.
     - `build.ps1`: Upgraded `HackOSLz4.Compress` to an exact optimal-parsing forward-DP LZ4 encoder (`MAX_CHAIN=2048`, `maxL=4096`) with unchanged HLZ4 wire format and full round-trip verification (`kernel.lz4 = 311,123 / 311,296 B`, `kernel.bin = 474,200 / 524,288 B`).
+- **v0.18.3 SMB `.gb` Extension Fix, Neo-Cyber Modern Design Language & Backward-DP HLZ4:**
+  - **SMB `->HackFS` Extension Preservation (`src/kernel/app_files.asm`):** Added `fm_trunc_keep_ext` inside `files_smb_save_local`. Previously, copying a file >31 chars from SMB (e.g., `The Legend of Zelda - Link's Awakening.gb`, 41 chars) truncated off the `.gb` extension and caused `files_classify_ext` to classify it as `Text`. `fm_trunc_keep_ext` preserves any `2..8`-byte extension (`.gb`, `.gbc`, `.mp3`, `.mp4`, `.hpk`, etc.) within HackFS's 31-char limit.
+  - **Neo-Cyber (`theme_id = 3`, new default) Modern Design Language (`gui.asm`, `gfx.asm`, `ui_kit.asm`, `gui_shell.asm`, `fs.asm`):**
+    - Converted `gui_apply_theme` to a compact `rep movsd` 4-entry table (`thm_pal_tbl`), freeing ~460 B and preserving **`Cyber 95` (`0`)**, **`Classic 95` (`1`)**, and **`Neon Synth` (`2`)** verbatim.
+    - Matte obsidian-carbon surfaces (`#0D1117` desktop, `#161B22` window frame, `#0F131A` panels, `#38BDF8` sky-cyan & `#F43F5E` rose accents, calm off-white `#DCE4EE` text).
+    - Flat 1px hairline borders in `gfx_bevel_95`, dark matte input fields in `ui_line_draw` (no glaring `#FFFFFF` inputs), flat pill active/danger buttons in `ui_draw_btn`, 2px top-edge accent bars + borderless `_  □  ×` controls on windows/modals, **Atmospheric Carbon** micro-dot gradient wallpaper, modern dock taskbar with bottom centered active indicator + `NEO` tray badge, and 4-theme switcher in View menu & `Display Properties` (persisted via `ui.cfg`, `theme_id <= 3`).
+  - **Exact `O(N)` Backward-DP HLZ4 (`build.ps1`):** Upgraded `HackOSLz4.Compress` to exact backward-DP parsing (`MAX_CHAIN=4096`) with zero wire-format/`stage2.asm` changes and full byte-for-byte round-trip verification: `kernel.bin = 474,683 / 524,288 B`, **`kernel.lz4 = 308,868 / 311,296 B`** (**2,428 B free** on disk!).
+  - **QEMU Visual Verification:** Inspected `neo_desk`, `neo_fm`, `neo_ow`, and `neo_disp` in headless QEMU — confirmed calm matte carbon contrast, crisp `GB ROM` + `[With]` button, `Open With...` modal, and 4-theme `Display Properties`.
+- **v0.18.3 Declarative Ports Pipeline, Expanded Tier 2 C/POSIX SDK & 17 Authentic Packages:**
+  - **Declarative Ports Engine (`tools/build_repo.py`, `tools/import_pkg.py`, `tools/mkhpk.py`, `.github/workflows/publish-repo.yml`):**
+    - Auto-discovers every `packages/*/pkg.json` recipe (no hardcoded package list).
+    - Downloads & SHA-256-verifies upstream archives/raw files into `build/upstream_cache/` with 3× retry and `Content-Length` integrity validation so truncated downloads are never cached or hashed.
+    - Supports `generated_files` (e.g. `config.h`) without modifying upstream sources, `--require-c` (CI), `--only`, `--host-test` (freestanding `-nostdinc -nostdlib` DLL builds with `sdk/host_shim/`), and `--update-sha`.
+    - `tools/import_pkg.py` scaffolds a new `packages/<name>/pkg.json` recipe with computed SHA-256.
+    - `tools/mkhpk.py` enforces HackOS runtime limits (`CLI raw <= 917,504 B`, `GUI raw <= 1,572,864 B`, `.hpk <= 1,048,576 B`), reads `pkg.json` summaries/licenses, and generates a Neo-Cyber `index.html`.
+    - `.github/workflows/publish-repo.yml` caches `build/upstream_cache` via `actions/cache@v4`.
+  - **Expanded Tier 2 `sdk/` Standard C & POSIX Layer:**
+    - Headers added/upgraded: `sdk/include/{setjmp,limits,float,inttypes,signal,locale,fcntl,unistd,strings,stdio,stdlib,string,ctype,time,math,errno}.h`, `sdk/include/sys/{types,stat,time,mman}.h`.
+    - Host-only GCC-builtin shim `sdk/host_shim/{stddef,stdarg,stdbool,stdint}.h` (used exclusively by `--host-test -nostdinc`, never passed to `cc32`).
+    - Runtime components: `sdk/setjmp_i386.asm` (ELF32 `setjmp`/`longjmp`), `sdk/crt0_cli.c` (`app_main` → `main` trampoline), `sdk/hacklibc.{h,c}` (line-buffered stdio, `exit`/`atexit`, `reallocarray`, `strtold`, `vsnprintf`, `sscanf`, POSIX FD/stat/`gettimeofday`/`mprotect`/`execvp`), and `sdk/fb_host.h` (reusable Neo-Cyber framebuffer + HackFS browser + `<pkg>.rom` handoff header).
+  - **17 Repository Packages (5 migrated + 12 new unmodified upstream ports):**
+    - ASM (3): `abi_bench`, `hackcalc`, `snake`.
+    - Existing C GUI (2): `life95`, `peanutgb` (v2.0.0).
+    - New CLI (8): `lua` (5.4.7), `xxd` (Vim 9.1), `unzip` (miniz 3.0.2), `bc` (tinyexpr), `grep` (tiny-regex-c), `diff` (libdiff), `sqlite` (3.46.0), `tcc` (TinyCC 0.9.27).
+    - New GUI (4): `imgview` (`stb_image.h`), `nes` (`agnes`), `chess` (`mcu-max`), `doom` (`doomgeneric` 320×200 native + 2× scaler, bring-your-own `.WAD`).
+  - **Host Verification (`tools/test_packages_host.py`):** **14/14 C packages passed** freestanding `-nostdinc -nostdlib` DLL compilation and live `ctypes` execution against a mock `HackABI v1` (`lua`→`42`, `bc`→`14`, `grep`, `diff`, `xxd`, `unzip`, `sqlite`→`99`, `tcc -v` + `hi.c→hi.o`, `imgview` PNG decode/blit, `nes`, `chess` e2-e4 + AI reply, `doom` WAD picker, `life95`, `peanutgb`), plus all 3 ASM `.hpk` packages built cleanly via `tools/build_repo.py`.
 - **Single-threaded Polling Net:** Blocking loops use `hlt` with PIT tick deadlines (`10 ms` granularity).
 - **QEMU TCG Boot Time:** Boot-time 4096-iter `PBKDF2-HMAC-SHA1` self-test takes ~8–12 s in unaccelerated QEMU TCG (fast on real Pentium M silicon).

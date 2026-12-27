@@ -1,0 +1,49 @@
+{
+  "name": "doom",
+  "title": "DOOM (doomgeneric)",
+  "version": "1.0.0",
+  "type": "gui",
+  "lang": "c",
+  "format": "elf32",
+  "license": "GPL-2.0",
+  "summary": "Classic DOOM engine via unmodified upstream ozkl/doomgeneric (bring your own .WAD)",
+  "opt": "-O2",
+  "def_w": 644,
+  "def_h": 446,
+  "min_w": 324,
+  "min_h": 246,
+  "cflags": [
+    "-DNORMALUNIX",
+    "-DDOOMGENERIC_RESX=320",
+    "-DDOOMGENERIC_RESY=200"
+  ],
+  "sources": [
+    "doomgeneric_hackos.c"
+  ],
+  "upstream": {
+    "url": "https://github.com/ozkl/doomgeneric/archive/e257a09527062bfb986b6e5e0780839b6cbd5b71.zip",
+    "archive_name": "doomgeneric-e257a095.zip",
+    "sha256": "e10d8506e52462a015c4bbbefe2acb68414a548aef65361adf68f50c2d216c34",
+    "strip_components": 1,
+    "globs": [
+      "doomgeneric/*.c"
+    ],
+    "exclude": [
+      "doomgeneric/doomgeneric_allegro.c",
+      "doomgeneric/doomgeneric_emscripten.c",
+      "doomgeneric/doomgeneric_linuxvt.c",
+      "doomgeneric/doomgeneric_sdl.c",
+      "doomgeneric/doomgeneric_soso.c",
+      "doomgeneric/doomgeneric_sosox.c",
+      "doomgeneric/doomgeneric_win.c",
+      "doomgeneric/doomgeneric_xlib.c",
+      "doomgeneric/i_allegromusic.c",
+      "doomgeneric/i_allegrosound.c",
+      "doomgeneric/i_sdlmusic.c",
+      "doomgeneric/i_sdlsound.c"
+    ],
+    "include_dirs": [
+      "doomgeneric"
+    ]
+  }
+}
