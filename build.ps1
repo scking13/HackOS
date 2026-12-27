@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$Run,
     [switch]$Verify,
     [switch]$Cirrus
@@ -234,12 +234,69 @@ if ($KernelLz4Len -gt 311296) { throw "kernel.lz4 exceeds 311296 bytes (got $Ker
 if ($FwLen -gt 196608)        { throw "ipw2200-bss.fw exceeds 196608 bytes (got $FwLen)." }
 
 Write-Host "[3/4] Building bootable disk image ($ImagePath)..." -ForegroundColor Cyan
-$TotalSize = 1474560   # 2880 sectors (1.44 MB)
-$ImgBytes  = New-Object byte[] $TotalSize
-
 $MbrBytes    = [System.IO.File]::ReadAllBytes($MbrBin)
 $Stage2Bytes = [System.IO.File]::ReadAllBytes($Stage2Bin)
 $FwBytes     = [System.IO.File]::ReadAllBytes($FwPath)
+
+# Discover local Game Boy ROMs (*.gb in repo root or roms\) — never committed to git!
+$RomFiles = @()
+$RomFiles += Get-ChildItem -Path $RootDir -Filter "*.gb" -File -ErrorAction SilentlyContinue
+$RomsDir = Join-Path $RootDir "roms"
+if (Test-Path $RomsDir) {
+    $RomFiles += Get-ChildItem -Path $RomsDir -Filter "*.gb" -File -ErrorAction SilentlyContinue
+}
+$RomFiles = @($RomFiles | Sort-Object Name)
+
+$TotalSectors = 2880   # default 1.44 MB image
+$FsEntries = @()
+$FsNextFree = 1033
+
+if ($RomFiles.Count -gt 0) {
+    $SeedWelcome = "Welcome to HackOS v0.18 (HackFS v1)!`nYour files, Wi-Fi config, Wacom calibration,`nCalendar events, and Notes persist across reboots.`n"
+    $SeedIndex = "<html><head><title>HackFS Home</title></head><body><h1>HackOS Local Web</h1><hr><p>Loaded directly from <b>HackFS v1</b>!</p></body></html>"
+    $FsEntries += [PSCustomObject]@{ Name = "welcome.txt"; Bytes = [System.Text.Encoding]::ASCII.GetBytes($SeedWelcome); Flags = 1 }
+    $FsEntries += [PSCustomObject]@{ Name = "index.htm";   Bytes = [System.Text.Encoding]::ASCII.GetBytes($SeedIndex);   Flags = 1 }
+
+    $UsedNames = @{}
+    foreach ($rf in $RomFiles) {
+        $stem = [System.IO.Path]::GetFileNameWithoutExtension($rf.Name)
+        $stem = $stem.Replace("'", "")
+        $stem = [regex]::Replace($stem, "[^a-zA-Z0-9_-]", "_")
+        $stem = [regex]::Replace($stem, "_+", "_").Trim("_").ToLowerInvariant()
+        if ([string]::IsNullOrWhiteSpace($stem)) { $stem = "game" }
+        if ($stem.Length -gt 27) { $stem = $stem.Substring(0, 27).TrimEnd("_") }
+        $fsName = "$stem.gb"
+        $dup = 1
+        while ($UsedNames.ContainsKey($fsName)) {
+            $sfx = "_$dup"
+            $baseLen = [Math]::Min($stem.Length, 27 - $sfx.Length)
+            $fsName = $stem.Substring(0, $baseLen) + $sfx + ".gb"
+            $dup++
+        }
+        $UsedNames[$fsName] = $true
+        $FsEntries += [PSCustomObject]@{ Name = $fsName; Bytes = [System.IO.File]::ReadAllBytes($rf.FullName); Flags = 1; Src = $rf.Name }
+    }
+
+    # Compute 8-sector (4 KB) aligned allocations starting at LBA 1033
+    foreach ($ent in $FsEntries) {
+        $secs = [int][Math]::Ceiling($ent.Bytes.Length / 512.0)
+        if ($secs -lt 1) { $secs = 1 }
+        $alloc = ($secs + 7) -band (-bnot 7)
+        $ent | Add-Member -NotePropertyName StartLba -NotePropertyValue $FsNextFree
+        $ent | Add-Member -NotePropertyName AllocSects -NotePropertyValue $alloc
+        $FsNextFree += $alloc
+    }
+
+    # Guarantee at least 512 free sectors (256 KB) for .sav files & hpkg installs
+    $MinTotalSectors = $FsNextFree + 512
+    if ($MinTotalSectors -gt $TotalSectors) {
+        # Expand in 1 MB (2048-sector) increments
+        $TotalSectors = [int][Math]::Ceiling($MinTotalSectors / 2048.0) * 2048
+    }
+}
+
+$TotalSize = $TotalSectors * 512
+$ImgBytes  = New-Object byte[] $TotalSize
 
 # LBA 0: MBR (512B), LBA 1..16: Stage 2 (8KB), LBA 17..624: HLZ4 Kernel (304KB), LBA 625..1008: FW (192KB)
 [Array]::Copy($MbrBytes,       0, $ImgBytes, 0,             $MbrBytes.Length)
@@ -247,8 +304,41 @@ $FwBytes     = [System.IO.File]::ReadAllBytes($FwPath)
 [Array]::Copy($KernelLz4Bytes, 0, $ImgBytes, 17 * 512,      $KernelLz4Bytes.Length)
 [Array]::Copy($FwBytes,        0, $ImgBytes, 625 * 512,     $FwBytes.Length)
 
+if ($FsEntries.Count -gt 0) {
+    $SbOff = 1024 * 512
+    [Array]::Copy([System.Text.Encoding]::ASCII.GetBytes("HACKFS01"), 0, $ImgBytes, $SbOff + 0, 8)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]1),               0, $ImgBytes, $SbOff + 8, 4)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]$TotalSectors),   0, $ImgBytes, $SbOff + 12, 4)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]$FsNextFree),     0, $ImgBytes, $SbOff + 16, 4)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]$FsEntries.Count),0, $ImgBytes, $SbOff + 20, 4)
+
+    $Now = Get-Date
+    $PackedDate = ([uint32]$Now.Year -shl 16) -bor ([uint32]$Now.Month -shl 8) -bor [uint32]$Now.Day
+    $DirOff = 1025 * 512
+    for ($i = 0; $i -lt $FsEntries.Count; $i++) {
+        $ent = $FsEntries[$i]
+        $eOff = $DirOff + ($i * 64)
+        $nameBytes = [System.Text.Encoding]::ASCII.GetBytes($ent.Name)
+        [Array]::Copy($nameBytes, 0, $ImgBytes, $eOff + 0, [Math]::Min($nameBytes.Length, 31))
+        $ImgBytes[$eOff + 32] = [byte]$ent.Flags
+        [Array]::Copy([BitConverter]::GetBytes([uint32]$ent.Bytes.Length), 0, $ImgBytes, $eOff + 36, 4)
+        [Array]::Copy([BitConverter]::GetBytes([uint32]$ent.StartLba),     0, $ImgBytes, $eOff + 40, 4)
+        [Array]::Copy([BitConverter]::GetBytes([uint32]$ent.AllocSects),   0, $ImgBytes, $eOff + 44, 4)
+        [Array]::Copy([BitConverter]::GetBytes($PackedDate),               0, $ImgBytes, $eOff + 48, 4)
+        [Array]::Copy($ent.Bytes, 0, $ImgBytes, $ent.StartLba * 512, $ent.Bytes.Length)
+    }
+
+    $FreeKb = [int](($TotalSectors - $FsNextFree) / 2)
+    Write-Host "  HackFS v1 pre-populated with $($RomFiles.Count) local .gb ROM(s) ($FreeKb KB free):" -ForegroundColor Yellow
+    foreach ($ent in $FsEntries) {
+        if ($ent.Name.EndsWith(".gb")) {
+            Write-Host ("    - {0,-31} {1,7} B  @ LBA {2}" -f $ent.Name, $ent.Bytes.Length, $ent.StartLba) -ForegroundColor Yellow
+        }
+    }
+}
+
 [System.IO.File]::WriteAllBytes($ImagePath, $ImgBytes)
-Write-Host "[4/4] Build complete! hackos.img = $TotalSize bytes." -ForegroundColor Green
+Write-Host "[4/4] Build complete! hackos.img = $TotalSize bytes ($TotalSectors sectors)." -ForegroundColor Green
 
 function Convert-PpmToPng($PpmPath, $PngPath) {
     if (-not ("HackOSImgUtil" -as [type])) {

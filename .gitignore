@@ -14,6 +14,11 @@ src/kernel/gcal_seed.inc
 # Local milestone archives (kept on disk, outside git history)
 archives/
 
+# Local Game Boy ROMs (never commit copyrighted ROMs to public repo!)
+*.gb
+*.gbc
+roms/
+
 # OS / editor metadata
 Thumbs.db
 .DS_Store

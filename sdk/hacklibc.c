@@ -191,19 +191,40 @@ static void _emit(char *buf, size_t size, size_t *pos, char ch) {
     (*pos)++;
 }
 
-static void _emit_uint(char *buf, size_t size, size_t *pos, uint32_t v, uint32_t base, int upper) {
-    char tmp[16];
-    const char *digs = upper ? "0123456789ABCDEF" : "0123456789abcdef";
-    int n = 0;
-    if (v == 0) {
-        tmp[n++] = '0';
-    } else {
-        while (v > 0 && n < 15) {
-            tmp[n++] = digs[v % base];
-            v /= base;
-        }
+static void _emit_padded(char *buf, size_t size, size_t *pos,
+                         const char *sign, const char *body, size_t body_len,
+                         int width, int zero_pad, int left_align) {
+    size_t sign_len = sign ? strlen(sign) : 0;
+    size_t total = sign_len + body_len;
+    int pad = (width > (int)total) ? (width - (int)total) : 0;
+
+    if (!left_align && !zero_pad) {
+        while (pad-- > 0) _emit(buf, size, pos, ' ');
     }
-    while (n > 0) _emit(buf, size, pos, tmp[--n]);
+    for (size_t i = 0; i < sign_len; i++) _emit(buf, size, pos, sign[i]);
+    if (!left_align && zero_pad) {
+        while (pad-- > 0) _emit(buf, size, pos, '0');
+    }
+    for (size_t i = 0; i < body_len; i++) _emit(buf, size, pos, body[i]);
+    if (left_align) {
+        while (pad-- > 0) _emit(buf, size, pos, ' ');
+    }
+}
+
+static size_t _fmt_uint_buf(char *tmp, uint32_t v, uint32_t base, int upper) {
+    const char *digs = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    char rev[32];
+    size_t n = 0;
+    if (v == 0) {
+        tmp[0] = '0';
+        return 1;
+    }
+    while (v > 0 && n < 31) {
+        rev[n++] = digs[v % base];
+        v /= base;
+    }
+    for (size_t i = 0; i < n; i++) tmp[i] = rev[n - 1 - i];
+    return n;
 }
 
 int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
@@ -214,33 +235,70 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
             continue;
         }
         fmt++;
-        /* Skip optional simple length modifier 'l' */
-        if (*fmt == 'l') fmt++;
+        /* Optional flags: '-', '0' */
+        int left_align = 0;
+        int zero_pad = 0;
+        while (*fmt == '-' || *fmt == '0') {
+            if (*fmt == '-') left_align = 1;
+            else if (*fmt == '0') zero_pad = 1;
+            fmt++;
+        }
+        if (left_align) zero_pad = 0;
+        /* Optional decimal minimum width */
+        int width = 0;
+        while (*fmt >= '0' && *fmt <= '9') {
+            if (width < 1024) width = width * 10 + (*fmt - '0');
+            fmt++;
+        }
+        /* Skip optional simple length modifier 'l' / 'h' / 'z' */
+        while (*fmt == 'l' || *fmt == 'h' || *fmt == 'z') fmt++;
+
+        char tmp[32];
         switch (*fmt) {
-        case '%': _emit(buf, size, &pos, '%'); break;
-        case 'c': _emit(buf, size, &pos, (char)va_arg(ap, int)); break;
+        case '%':
+            _emit(buf, size, &pos, '%');
+            break;
+        case 'c': {
+            tmp[0] = (char)va_arg(ap, int);
+            _emit_padded(buf, size, &pos, NULL, tmp, 1, width, 0, left_align);
+            break;
+        }
         case 's': {
             const char *s = va_arg(ap, const char *);
             if (!s) s = "(null)";
-            while (*s) _emit(buf, size, &pos, *s++);
+            _emit_padded(buf, size, &pos, NULL, s, strlen(s), width, 0, left_align);
             break;
         }
         case 'd':
         case 'i': {
             int32_t v = va_arg(ap, int32_t);
+            const char *sign = NULL;
             uint32_t u = (uint32_t)v;
-            if (v < 0) { _emit(buf, size, &pos, '-'); u = (uint32_t)(-v); }
-            _emit_uint(buf, size, &pos, u, 10, 0);
+            if (v < 0) { sign = "-"; u = (uint32_t)(-u); }
+            size_t n = _fmt_uint_buf(tmp, u, 10, 0);
+            _emit_padded(buf, size, &pos, sign, tmp, n, width, zero_pad, left_align);
             break;
         }
-        case 'u': _emit_uint(buf, size, &pos, va_arg(ap, uint32_t), 10, 0); break;
-        case 'x': _emit_uint(buf, size, &pos, va_arg(ap, uint32_t), 16, 0); break;
-        case 'X': _emit_uint(buf, size, &pos, va_arg(ap, uint32_t), 16, 1); break;
-        case 'p':
-            _emit(buf, size, &pos, '0');
-            _emit(buf, size, &pos, 'x');
-            _emit_uint(buf, size, &pos, (uint32_t)(uintptr_t)va_arg(ap, void *), 16, 0);
+        case 'u': {
+            size_t n = _fmt_uint_buf(tmp, va_arg(ap, uint32_t), 10, 0);
+            _emit_padded(buf, size, &pos, NULL, tmp, n, width, zero_pad, left_align);
             break;
+        }
+        case 'x': {
+            size_t n = _fmt_uint_buf(tmp, va_arg(ap, uint32_t), 16, 0);
+            _emit_padded(buf, size, &pos, NULL, tmp, n, width, zero_pad, left_align);
+            break;
+        }
+        case 'X': {
+            size_t n = _fmt_uint_buf(tmp, va_arg(ap, uint32_t), 16, 1);
+            _emit_padded(buf, size, &pos, NULL, tmp, n, width, zero_pad, left_align);
+            break;
+        }
+        case 'p': {
+            size_t n = _fmt_uint_buf(tmp, (uint32_t)(uintptr_t)va_arg(ap, void *), 16, 0);
+            _emit_padded(buf, size, &pos, "0x", tmp, n, width, zero_pad, left_align);
+            break;
+        }
         default:
             _emit(buf, size, &pos, '%');
             if (*fmt) _emit(buf, size, &pos, *fmt);

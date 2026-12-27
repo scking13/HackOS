@@ -882,6 +882,13 @@ abi_fs_read:
     jmp .done
 
 .large:
+    ; 512B-aligned buffers read straight from ATA up to MEDIA_FILE_MAX (16 MB)
+    test ecx, 511
+    jnz .stage
+    call fs_read_large
+    jnc .err
+    jmp .done
+.stage:
     ; Stage into PKG_DL_BODY (capped at PKG_DL_BODY_MAX) to avoid 512B sector overrun
     push ecx
     push edi

@@ -2001,6 +2001,7 @@ files_ext_tbl:
     db 6, "zip", 0, 6, "iso", 0, 6, "bin", 0, 6, "exe", 0, 6, "pdf", 0
     db 6, "tar", 0, 6, "gz", 0, 6, "7z", 0, 6, "rar", 0, 6, "img", 0
     db 10, "hpk", 0
+    db 11, "gb", 0, 11, "gbc", 0
     db 0xFF
 
 files_open_web_html:
@@ -2088,7 +2089,28 @@ files_open_ordinal:
     je .open_bin
     cmp al, 10
     je .open_hpk
+    cmp al, 11
+    je .open_gb
     jmp .open_note
+.open_gb:
+    push esi
+    call str_len
+    pop edx
+    mov ecx, eax
+    mov esi, str_fn_pgb_rom
+    mov bl, 3
+    call fs_write_file
+    mov esi, str_pkg_pgb
+    call pkg_find_db
+    jnc .gb_need
+    call pkg_launch_by_db_idx
+    mov dword [files_status_ptr], str_fm_opened_gb
+    popad
+    ret
+.gb_need:
+    mov dword [files_status_ptr], str_fm_need_pgb
+    popad
+    ret
 .open_hpk:
     call pkg_install_and_launch_fs
     jnc .open_hpk_err
@@ -2498,6 +2520,8 @@ fm_draw_item_icon:
     cmp cl, 9
     je .share
     cmp cl, 10
+    je .pkg
+    cmp cl, 11
     je .pkg
     cmp cl, 1
     je .audio
@@ -3845,9 +3869,15 @@ fm_type_label:
     ret
 .t6:
     cmp cl, 6
-    jne .t0
+    jne .t11
     mov esi, str_fe_t_bin
     mov edi, 0x00FFB800
+    ret
+.t11:
+    cmp cl, 11
+    jne .t0
+    mov esi, str_fe_t_gb
+    mov edi, 0x0050FF80
     ret
 .t0:
     mov esi, str_fe_t_txt
@@ -3932,6 +3962,11 @@ str_fe_t_img:       db "Image", 0
 str_fe_t_htm:       db "HTML", 0
 str_fe_t_txt:       db "Text", 0
 str_fe_t_bin:       db "Binary", 0
+str_fe_t_gb:        db "GB ROM", 0
+str_fn_pgb_rom:     db "peanutgb.rom", 0
+str_pkg_pgb:        db "peanutgb", 0
+str_fm_opened_gb:   db "Launched Peanut-GB.", 0
+str_fm_need_pgb:    db "Run: hpkg install peanutgb", 0
 
 str_fe_bc_c:        db "This PC > HackFS (C:)", 0
 str_fe_bc_net:      db "Network", 0

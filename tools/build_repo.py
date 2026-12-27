@@ -135,8 +135,8 @@ def main():
         run(cc32 + cflags + ["-Wno-unused-parameter", "-c",
                              os.path.join(ROOT, "packages", "peanutgb", "peanutgb.c"), "-o", gb_o])
         run([py, MKHPK, "--elf-obj", gb_o, libc_o, "--entry", "app_init",
-             "--name", "peanutgb", "--title", "Peanut-GB", "--version", "1.0.0", "--type", "gui",
-             "--def-w", "468", "--def-h", "376", "--min-w", "456", "--min-h", "368",
+             "--name", "peanutgb", "--title", "Peanut-GB", "--version", "2.0.0", "--type", "gui",
+             "--def-w", "540", "--def-h", "412", "--min-w", "480", "--min-h", "376",
              "-o", os.path.join(REPO, "peanutgb.hpk")])
     elif args.require_c:
         sys.exit("ERROR: --require-c set, but no 32-bit C compiler found!")
