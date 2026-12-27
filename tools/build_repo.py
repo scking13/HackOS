@@ -8,6 +8,7 @@ Builds:
   - snake.hpk      (ELF32 ET_DYN PIE GUI, ASM)
   - hackcalc.hpk   (ELF32 ET_DYN PIE GUI, ASM)
   - life95.hpk     (ELF32 ET_DYN PIE GUI, 100% C + hacklibc — when 32-bit CC available)
+  - peanutgb.hpk   (ELF32 ET_DYN PIE GUI, upstream Peanut-GB Game Boy emulator)
 Generates:
   - build/repo/repo.txt
   - build/repo/index.html
@@ -113,19 +114,30 @@ def main():
         cflags = [
             "-ffreestanding", "-fno-pic", "-fno-pie", "-fno-stack-protector",
             "-fno-asynchronous-unwind-tables", "-fno-exceptions", "-O2",
-            "-Wall", "-Wextra", f"-I{os.path.join(ROOT, 'sdk')}",
+            "-Wall", "-Wextra",
+            f"-I{os.path.join(ROOT, 'sdk', 'include')}",
+            f"-I{os.path.join(ROOT, 'sdk')}",
         ]
         # Avoid GCC emitting __stack_chk or SSE/MMX traps on older CPUs
         if "gcc" in os.path.basename(cc32[0]).lower():
             cflags += ["-mno-sse", "-mno-mmx", "-fno-builtin"]
         libc_o = os.path.join(OBJ, "hacklibc.o")
         life_o = os.path.join(OBJ, "life95.o")
+        gb_o   = os.path.join(OBJ, "peanutgb.o")
         run(cc32 + cflags + ["-c", os.path.join(ROOT, "sdk", "hacklibc.c"), "-o", libc_o])
         run(cc32 + cflags + ["-c", os.path.join(ROOT, "packages", "life95", "life95.c"), "-o", life_o])
         run([py, MKHPK, "--elf-obj", life_o, libc_o, "--entry", "app_init",
              "--name", "life95", "--title", "Conway's Life 95", "--version", "1.0.0", "--type", "gui",
              "--def-w", "360", "--def-h", "336", "--min-w", "350", "--min-h", "320",
              "-o", os.path.join(REPO, "life95.hpk")])
+
+        print(f"[5/5] Building Peanut-GB (upstream MIT Game Boy emulator via {' '.join(cc32)})...")
+        run(cc32 + cflags + ["-Wno-unused-parameter", "-c",
+                             os.path.join(ROOT, "packages", "peanutgb", "peanutgb.c"), "-o", gb_o])
+        run([py, MKHPK, "--elf-obj", gb_o, libc_o, "--entry", "app_init",
+             "--name", "peanutgb", "--title", "Peanut-GB", "--version", "1.0.0", "--type", "gui",
+             "--def-w", "468", "--def-h", "376", "--min-w", "456", "--min-h", "368",
+             "-o", os.path.join(REPO, "peanutgb.hpk")])
     elif args.require_c:
         sys.exit("ERROR: --require-c set, but no 32-bit C compiler found!")
     else:
