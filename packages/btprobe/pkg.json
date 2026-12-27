@@ -1,7 +1,7 @@
 {
   "name": "btprobe",
   "title": "BT Probe 95",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "type": "gui",
   "lang": "c",
   "format": "elf32",
@@ -11,11 +11,44 @@
   "def_h": 460,
   "min_w": 540,
   "min_h": 380,
-  "license": "MIT",
-  "summary": "UHCI USB & Bluetooth Classic HCI Probe / Speaker Scanner",
+  "license": "MIT / Apache-2.0",
+  "summary": "UHCI USB, Bluetooth Classic Pairing & A2DP SBC Audio Test",
   "sources": [
     "uhci.c",
     "hci.c",
+    "a2dp.c",
     "btprobe.c"
-  ]
+  ],
+  "upstream": {
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/google/libsbc/6e505650145c9973d08a0bdd5e5f5e1914305e40/include/sbc.h",
+        "sha256": "12ead46db002be85ba056d350741957e44d14a2013860cb81d3d40468e366aa6",
+        "dest": "include/sbc.h"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/google/libsbc/6e505650145c9973d08a0bdd5e5f5e1914305e40/src/bits.h",
+        "sha256": "8786c84e45c8eb61ec2ee8982fb3b3c4b73f6337ff95e5e3690c6bdadb7815ce",
+        "dest": "src/bits.h"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/google/libsbc/6e505650145c9973d08a0bdd5e5f5e1914305e40/src/bits.c",
+        "sha256": "ae160429162aa0db88700380da030b943da48259b3ee31057abf9840fbc12b24",
+        "dest": "src/bits.c"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/google/libsbc/6e505650145c9973d08a0bdd5e5f5e1914305e40/src/sbc.c",
+        "sha256": "1e105f5d9366256a93225342a013b64bfc886067902ccf7ff852ec9bb42433ae",
+        "dest": "src/sbc.c"
+      }
+    ],
+    "sources": [
+      "src/bits.c",
+      "src/sbc.c"
+    ],
+    "include_dirs": [
+      "include",
+      "src"
+    ]
+  }
 }

@@ -1,11 +1,12 @@
 /*
  * HackOS 95 - BT Probe 95: Intel ICH6-M / PIIX3 UHCI USB Host Driver Header
  *
- * v0.2.0:
+ * v0.3.0:
  *   - EHCI BIOS handoff + explicit PORT_OWNER|PORT_POWER routing & telemetry
  *   - Up to 4 simultaneous UHCI controllers inside one 64 KB aligned DMA slab
- *   - Hardened port reset/retry, fallback BT HCI endpoints, exact TD errors
+ *   - Hardened <3ms post-reset PED timing, fallback BT HCI endpoints
  *   - Live USB port & hotplug watcher (uhci_watch_snapshot / uhci_poll_hotplug)
+ *   - USB Bulk IN/OUT ACL transport for Bluetooth A2DP streaming
  */
 #ifndef BTPROBE_UHCI_H
 #define BTPROBE_UHCI_H
@@ -94,8 +95,12 @@ typedef struct {
 
     uint8_t        intr_toggle;
     uint8_t        intr_armed;
+    uint8_t        bulk_in_toggle;
+    uint8_t        bulk_out_toggle;
+    uint8_t        bulk_in_armed;
     uint8_t        sim_mode;         /* 1 when running host-test simulator */
     uint8_t        watching;         /* 1 after uhci_watch_snapshot() */
+    uint8_t        pad_b;
 
     UhciLogFn      log_fn;
     void          *log_user;
@@ -106,13 +111,25 @@ typedef struct {
     uint8_t        sim_q_short[64];
     int            sim_q_head;
     int            sim_q_tail;
+
+    uint8_t        sim_acl_q[32][128];
+    uint16_t       sim_acl_len[32];
+    int            sim_acl_head;
+    int            sim_acl_tail;
+
     uint8_t        sim_inq_pending;
     uint32_t       sim_inq_due_ms;
     uint8_t        sim_rnr_pending;
     uint8_t        sim_rnr_addr[6];
     uint32_t       sim_rnr_due_ms;
     uint8_t        sim_hotplug_armed;
-    uint8_t        sim_pad[3];
+    uint8_t        sim_peer_bd[6];
+    uint8_t        sim_sig_id;
+    uint16_t       sim_sig_scid;
+    uint16_t       sim_media_scid;
+    uint32_t       sim_media_pkts;
+    uint8_t        sim_last_sbc[128];
+    uint16_t       sim_last_sbc_len;
 } UhciState;
 
 int  uhci_probe_and_attach(UhciState *st, UhciLogFn log_fn, void *log_user);
@@ -120,6 +137,8 @@ void uhci_watch_snapshot(UhciState *st);
 int  uhci_poll_hotplug(UhciState *st); /* 0=none, 1=usb changed, 2=new BT attached */
 int  uhci_hci_send_cmd(UhciState *st, const uint8_t *cmd, uint16_t len);
 int  uhci_hci_poll_intr(UhciState *st, uint8_t *out_pkt, uint16_t max_len, int *out_short_pkt);
+int  uhci_hci_send_acl(UhciState *st, const uint8_t *acl, uint16_t len);
+int  uhci_hci_poll_acl(UhciState *st, uint8_t *out_pkt, uint16_t max_len);
 void uhci_shutdown(UhciState *st);
 
 #endif /* BTPROBE_UHCI_H */

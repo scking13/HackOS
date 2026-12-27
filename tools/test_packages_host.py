@@ -537,43 +537,83 @@ def main():
 
     def t_btprobe():
         m = MockOS()
-        def scan_and_save(vt):
-            # Verify initial hardware card rendered 0A12:0001 and BT 4.0 / SSP:Y / EDR:Y
-            joined = "\n".join(m.strings)
-            assert "0A12:0001" in joined, f"missing USB ID in draw: {m.strings}"
-            assert "BT 4.0" in joined and "SSP:Y" in joined and "EDR:Y" in joined, f"missing HCI info: {m.strings}"
+        lib = ctypes.CDLL(os.path.join(DLL_DIR, "btprobe.dll"))
+        fn = lib.app_init
+        fn.argtypes = [ctypes.POINTER(HackABI), ctypes.POINTER(HackAppVTable), ctypes.c_uint32]
+        fn.restype = ctypes.c_int
+        vt = HackAppVTable()
+        rc = fn(ctypes.byref(m.abi), ctypes.byref(vt), 0)
+        assert rc == 0, f"app_init returned {rc}"
+        vt.on_draw(0, 0, 0, 620, 460)
 
-            # Press 'w' (Watch New) -> switches to USB Watch & detects hotplugged BT dongle on P1
-            vt.on_key(0, ord("w"), 0)
-            m.ticks += 300
+        # 1) Verify initial hardware card rendered 0A12:0001 and BT 4.0 / SSP:Y / EDR:Y
+        joined = "\n".join(m.strings)
+        assert "0A12:0001" in joined, f"missing USB ID in draw: {m.strings}"
+        assert "BT 4.0" in joined and "SSP:Y" in joined and "EDR:Y" in joined, f"missing HCI info: {m.strings}"
+
+        # 2) Press 'w' (Watch) -> detects hotplugged BT dongle on P1
+        vt.on_key(0, ord("w"), 0)
+        m.ticks += 300
+        vt.on_poll(0, m.ticks)
+        m.strings.clear()
+        vt.on_draw(0, 0, 0, 620, 460)
+        joined = "\n".join(m.strings)
+        assert "EHCI 8086:265C" in joined and "U0 8086:2658" in joined, f"missing EHCI/UHCI rows: {m.strings}"
+        assert "*NEW*" in joined and "fr=" in joined, f"missing hotplug *NEW*/fr=: {m.strings}"
+
+        # 3) Start BT scan via Space key, pump on_poll for Inquiry + EIR + RNR
+        vt.on_key(0, ord(" "), 0)
+        for _ in range(14):
             vt.on_poll(0, m.ticks)
-            m.strings.clear()
-            vt.on_draw(0, 0, 0, 620, 460)
-            joined = "\n".join(m.strings)
-            assert "EHCI 8086:265C" in joined and "U0 8086:2658" in joined, f"missing EHCI/UHCI rows: {m.strings}"
-            assert "*NEW*" in joined and "fr=" in joined, f"missing hotplug *NEW*/fr=: {m.strings}"
+            m.ticks += 20
+        m.strings.clear()
+        vt.on_draw(0, 0, 0, 620, 460)
+        joined = "\n".join(m.strings)
+        assert "JBL Flip 6" in joined and "[A2DP]" in joined and "-54" in joined, f"missing EIR speaker: {m.strings}"
+        assert "Sony WH-1000XM5" in joined and "-67" in joined, f"missing RNR device: {m.strings}"
 
-            # Start BT scan via Space key, pump on_poll for Inquiry + EIR + RNR
-            vt.on_key(0, ord(" "), 0)
-            for _ in range(12):
-                vt.on_poll(0, m.ticks)
-                m.ticks += 20
-            m.strings.clear()
-            vt.on_draw(0, 0, 0, 620, 460)
-            joined = "\n".join(m.strings)
-            assert "JBL Flip 6" in joined and "[A2DP]" in joined and "-54" in joined, f"missing EIR speaker: {m.strings}"
-            assert "Sony WH-1000XM5" in joined and "-67" in joined, f"missing RNR device: {m.strings}"
+        # 4) Connect selected speaker (JBL Flip 6) via Enter -> SSP + L2CAP + AVDTP LIVE + bt_keys.cfg
+        vt.on_key(0, 0x0A, 0)
+        for _ in range(24):
+            vt.on_poll(0, m.ticks)
+            m.ticks += 20
+        m.strings.clear()
+        vt.on_draw(0, 0, 0, 620, 460)
+        joined = "\n".join(m.strings)
+        assert "A2DP LIVE" in joined and "44.1kHz" in joined, f"A2DP did not reach LIVE: {m.strings}"
+        assert "bt_keys.cfg" in m.vfs, "bt_keys.cfg bonding key not saved"
 
-            # Save btprobe.log via 's' key
-            vt.on_key(0, ord("s"), 0)
-            assert "btprobe.log" in m.vfs, "btprobe.log not written to VFS"
-            log_txt = bytes(m.vfs["btprobe.log"]).decode("latin1", "replace")
-            for needle in ("EHCI 8086:265C", "U0 8086:2658", "0A12:0001", "LMP=6", "00:1A:7D:DA:71:13", "JBL Flip 6", "Sony WH-1000XM5"):
-                assert needle in log_txt, f"missing {needle!r} in btprobe.log"
+        # 5) Toggle TestTone via 't', pump ~200 ms, verify RTP media packets + Google libsbc decode!
+        vt.on_key(0, ord("t"), 0)
+        for _ in range(12):
+            m.ticks += 20
+            vt.on_poll(0, m.ticks)
+        m.strings.clear()
+        vt.on_draw(0, 0, 0, 620, 460)
+        joined = "\n".join(m.strings)
+        assert "[TONE]" in joined and "pkts=" in joined, f"missing [TONE]/pkts=: {m.strings}"
 
-        run_gui("btprobe.dll", m, 620, 460, after_init=scan_and_save)
+        dec_fn = lib.btprobe_test_decode_last_sbc
+        dec_fn.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint32)]
+        dec_fn.restype = ctypes.c_int
+        freq = ctypes.c_int(0)
+        peak = ctypes.c_int(0)
+        pkts = ctypes.c_uint32(0)
+        drc = dec_fn(ctypes.byref(freq), ctypes.byref(peak), ctypes.byref(pkts))
+        assert drc == 0, f"SBC decode failed: rc={drc} pkts={pkts.value}"
+        assert freq.value == 44100 and peak.value > 500 and pkts.value > 0, \
+            f"bad SBC output: freq={freq.value} peak={peak.value} pkts={pkts.value}"
+
+        # 6) Save btprobe.log via 's' key
+        vt.on_key(0, ord("s"), 0)
+        assert "btprobe.log" in m.vfs, "btprobe.log not written to VFS"
+        log_txt = bytes(m.vfs["btprobe.log"]).decode("latin1", "replace")
+        for needle in ("EHCI 8086:265C", "U0 8086:2658", "0A12:0001", "A2DP: LIVE", "44100Hz", "JBL Flip 6"):
+            assert needle in log_txt, f"missing {needle!r} in btprobe.log"
+
+        vt.on_close(0)
         assert len(m.allocs) == 0, f"leaked {len(m.allocs)} alloc(s)"
-        return f"probe + hotplug watch + scan + EIR/RNR + log OK ({len(m.vfs['btprobe.log'])} B, leaked=0)"
+        return f"SSP+A2DP+SBC OK ({freq.value}Hz peak={peak.value} pkts={pkts.value} leaked=0)"
 
     print(f"Testing HackOS host DLLs in {DLL_DIR}...")
     for name, fn in [

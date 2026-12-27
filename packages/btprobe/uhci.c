@@ -66,15 +66,23 @@ _Static_assert(sizeof(UhciQH) == 16, "UhciQH must be 16 bytes");
 #define DMA_OFF_FRAMELIST   0x0000u   /* 1024 * 4 = 4096 B */
 #define DMA_OFF_QH_ASYNC    0x1000u   /* 16 B */
 #define DMA_OFF_QH_INTR     0x1010u   /* 16 B */
+#define DMA_OFF_QH_BULK_IN  0x1020u   /* 16 B */
+#define DMA_OFF_QH_BULK_OUT 0x1030u   /* 16 B */
 #define DMA_OFF_TD_CTRL     0x1100u   /* 32 B */
 #define DMA_OFF_TD_INTR     0x1140u   /* 32 B */
-#define DMA_OFF_CTRL_SETUP  0x1200u   /* 8 B */
+#define DMA_OFF_TD_BULK_IN  0x1180u   /* 32 B */
+#define DMA_OFF_CTRL_SETUP  0x1200u   /* 16 B */
 #define DMA_OFF_CTRL_BUF    0x1300u   /* 1024 B */
-#define DMA_OFF_INTR_BUF    0x1800u   /* 64 B */
+#define DMA_OFF_INTR_BUF    0x1700u   /* 64 B */
+#define DMA_OFF_BULK_IN_BUF 0x1740u   /* 64 B */
+#define DMA_OFF_TD_BULK_OUT 0x1800u   /* 16 x 32 B = 512 B */
+#define DMA_OFF_BULK_OUT_BUF 0x1A00u  /* 1024 B */
+#define BULK_OUT_MAX_TDS    16
 
 /* UHCI Link Pointer flags */
 #define UHCI_LP_TERM        0x00000001u
 #define UHCI_LP_QH          0x00000002u
+#define UHCI_LP_DEPTH       0x00000004u
 
 /* UHCI TD ctrl bits */
 #define UHCI_TD_ACTLEN_MASK 0x000007FFu
@@ -276,13 +284,19 @@ static void ehci_handoff_one(UhciState *st, UhciController *c) {
 
 static void uhci_reset_links(UhciState *st, int slot) {
     uint32_t *fl = (uint32_t *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_FRAMELIST);
-    UhciQH *qh_async = (UhciQH *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_QH_ASYNC);
-    UhciQH *qh_intr  = (UhciQH *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_QH_INTR);
+    UhciQH *qh_async    = (UhciQH *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_QH_ASYNC);
+    UhciQH *qh_intr     = (UhciQH *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_QH_INTR);
+    UhciQH *qh_bulk_in  = (UhciQH *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_QH_BULK_IN);
+    UhciQH *qh_bulk_out = (UhciQH *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_QH_BULK_OUT);
 
-    qh_async->head_link = slot_ptr(st, slot, DMA_OFF_QH_INTR) | UHCI_LP_QH;
-    qh_async->elem_link = UHCI_LP_TERM;
-    qh_intr->head_link  = UHCI_LP_TERM;
-    qh_intr->elem_link  = UHCI_LP_TERM;
+    qh_async->head_link    = slot_ptr(st, slot, DMA_OFF_QH_INTR) | UHCI_LP_QH;
+    qh_async->elem_link    = UHCI_LP_TERM;
+    qh_intr->head_link     = slot_ptr(st, slot, DMA_OFF_QH_BULK_IN) | UHCI_LP_QH;
+    qh_intr->elem_link     = UHCI_LP_TERM;
+    qh_bulk_in->head_link  = slot_ptr(st, slot, DMA_OFF_QH_BULK_OUT) | UHCI_LP_QH;
+    qh_bulk_in->elem_link  = UHCI_LP_TERM;
+    qh_bulk_out->head_link = UHCI_LP_TERM;
+    qh_bulk_out->elem_link = UHCI_LP_TERM;
 
     uint32_t head = slot_ptr(st, slot, DMA_OFF_QH_ASYNC) | UHCI_LP_QH;
     for (int i = 0; i < 1024; i++) {
@@ -350,10 +364,14 @@ static void uhci_stop_ctrl(UhciState *st, UhciController *c) {
     if (!c || c->is_ehci || c->io_base == 0u) return;
     int slot = (int)c->uhci_slot;
     if (slot >= 0 && slot < UHCI_MAX_SLOTS && st->dma_base != 0u) {
-        UhciQH *qh_async = (UhciQH *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_QH_ASYNC);
-        UhciQH *qh_intr  = (UhciQH *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_QH_INTR);
-        qh_async->elem_link = UHCI_LP_TERM;
-        qh_intr->elem_link  = UHCI_LP_TERM;
+        UhciQH *qh_async    = (UhciQH *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_QH_ASYNC);
+        UhciQH *qh_intr     = (UhciQH *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_QH_INTR);
+        UhciQH *qh_bulk_in  = (UhciQH *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_QH_BULK_IN);
+        UhciQH *qh_bulk_out = (UhciQH *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_QH_BULK_OUT);
+        qh_async->elem_link    = UHCI_LP_TERM;
+        qh_intr->elem_link     = UHCI_LP_TERM;
+        qh_bulk_in->elem_link  = UHCI_LP_TERM;
+        qh_bulk_out->elem_link = UHCI_LP_TERM;
     }
     g_os->sleep_ms(20);
     outw((uint16_t)(c->io_base + UHCI_USBCMD), 0x0000u);
@@ -583,6 +601,29 @@ static void uhci_arm_intr(UhciState *st) {
     st->intr_armed = 1u;
 }
 
+static void uhci_arm_bulk_in(UhciState *st) {
+    if (st->bt_dev_idx < 0 || st->bt_dev_idx >= st->dev_count) return;
+    const UhciUsbDev *dev = &st->devs[st->bt_dev_idx];
+    if (dev->ep_bulk_in == 0u) return;
+    int slot = (int)st->ctrls[dev->ctrl_idx].uhci_slot;
+    if (slot < 0 || slot >= UHCI_MAX_SLOTS) return;
+
+    uint8_t ep = (uint8_t)(dev->ep_bulk_in & 0x0Fu);
+    uint16_t mps = dev->ep_bulk_in_mps ? dev->ep_bulk_in_mps : 64u;
+
+    UhciQH *qh_bi = (UhciQH *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_QH_BULK_IN);
+    UhciTD *td = (UhciTD *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_TD_BULK_IN);
+
+    td->link = UHCI_LP_TERM;
+    td->ctrl = UHCI_TD_ACTIVE | UHCI_TD_CERR3 | UHCI_TD_SPD | (dev->low_speed ? UHCI_TD_LS : 0u);
+    td->token = td_token(UHCI_PID_IN, dev->addr, ep, st->bulk_in_toggle, mps);
+    td->buffer = slot_ptr(st, slot, DMA_OFF_BULK_IN_BUF);
+
+    __asm__ volatile("" ::: "memory");
+    qh_bi->elem_link = slot_ptr(st, slot, DMA_OFF_TD_BULK_IN);
+    st->bulk_in_armed = 1u;
+}
+
 static int uhci_attach_bt_dev(UhciState *st, int dev_idx) {
     if (dev_idx < 0 || dev_idx >= st->dev_count) return -1;
     UhciUsbDev *bt = &st->devs[dev_idx];
@@ -606,10 +647,13 @@ static int uhci_attach_bt_dev(UhciState *st, int dev_idx) {
     st->active_ctrl_idx = bt->ctrl_idx;
     st->active_io = owner->io_base;
     st->intr_toggle = 0u;
+    st->bulk_in_toggle = 0u;
+    st->bulk_out_toggle = 0u;
     uhci_arm_intr(st);
+    uhci_arm_bulk_in(st);
 
-    ulog(st, "Attached BT HCI %04X:%04X (U%d P%d cfg=%u intr=0x%02X/%u)",
-         bt->vid, bt->pid, slot, bt->port, cfg_val, bt->ep_intr, bt->ep_intr_mps);
+    ulog(st, "Attached BT HCI %04X:%04X (U%d P%d intr=%02X bo=%02X bi=%02X)",
+         bt->vid, bt->pid, slot, bt->port, bt->ep_intr, bt->ep_bulk_out, bt->ep_bulk_in);
     return 0;
 }
 
@@ -972,6 +1016,122 @@ int uhci_hci_poll_intr(UhciState *st, uint8_t *out_pkt, uint16_t max_len, int *o
     return (int)cp;
 }
 
+int uhci_hci_send_acl(UhciState *st, const uint8_t *acl, uint16_t len) {
+    if (!st || !acl || len == 0u || len > 1024u) return -1;
+    if (st->bt_dev_idx < 0 || st->active_ctrl_idx < 0) return -1;
+
+    const UhciUsbDev *bt = &st->devs[st->bt_dev_idx];
+    if (bt->ep_bulk_out == 0u) return -1;
+    int slot = (int)st->ctrls[bt->ctrl_idx].uhci_slot;
+    if (slot < 0 || slot >= UHCI_MAX_SLOTS) return -1;
+
+    uint8_t ep = (uint8_t)(bt->ep_bulk_out & 0x0Fu);
+    uint16_t mps = bt->ep_bulk_out_mps ? bt->ep_bulk_out_mps : 64u;
+
+    uint8_t *buf = (uint8_t *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_BULK_OUT_BUF);
+    memcpy(buf, acl, len);
+
+    UhciQH *qh_bo = (UhciQH *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_QH_BULK_OUT);
+    UhciTD *tds = (UhciTD *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_TD_BULK_OUT);
+
+    int n = 0;
+    uint16_t off = 0u;
+    uint8_t tok_tog = st->bulk_out_toggle;
+    while (off < len && n < BULK_OUT_MAX_TDS) {
+        uint16_t chunk = (uint16_t)(len - off);
+        if (chunk > mps) chunk = mps;
+        int is_last = ((uint16_t)(off + chunk) >= len) || (n + 1 >= BULK_OUT_MAX_TDS);
+        uint32_t next_phys = slot_ptr(st, slot, DMA_OFF_TD_BULK_OUT + (uint32_t)(n + 1) * 32u);
+        tds[n].link = is_last ? UHCI_LP_TERM : (next_phys | UHCI_LP_DEPTH);
+        tds[n].ctrl = UHCI_TD_ACTIVE | UHCI_TD_CERR3 | (bt->low_speed ? UHCI_TD_LS : 0u);
+        tds[n].token = td_token(UHCI_PID_OUT, bt->addr, ep, tok_tog, chunk);
+        tds[n].buffer = slot_ptr(st, slot, DMA_OFF_BULK_OUT_BUF + off);
+        tok_tog ^= 1u;
+        off = (uint16_t)(off + chunk);
+        n++;
+    }
+    if (n == 0) return -1;
+
+    __asm__ volatile("" ::: "memory");
+    qh_bo->elem_link = slot_ptr(st, slot, DMA_OFF_TD_BULK_OUT);
+
+    uint32_t t0 = g_os->ticks_ms();
+    uint32_t spins = 0u;
+    int err = 0;
+    while (1) {
+        int all_done = 1;
+        for (int i = 0; i < n; i++) {
+            uint32_t c = tds[i].ctrl;
+            if (c & UHCI_TD_ERR_MASK) {
+                st->last_td_ctrl = c;
+                st->last_td_token = tds[i].token;
+                err = -1;
+                all_done = 1;
+                break;
+            }
+            if (c & UHCI_TD_ACTIVE) {
+                all_done = 0;
+                break;
+            }
+        }
+        if (all_done) break;
+        if ((g_os->ticks_ms() - t0) >= 200u) {
+            err = -2;
+            break;
+        }
+        io_delay();
+        spins++;
+        if (spins > 2000u) {
+            g_os->sleep_ms(10);
+        }
+    }
+
+    qh_bo->elem_link = UHCI_LP_TERM;
+    if (err == -2) {
+        for (int u = 0; u < 1500; u++) io_delay();
+    }
+
+    /* Advance bulk_out_toggle only by cleanly completed TDs */
+    for (int i = 0; i < n; i++) {
+        uint32_t c = tds[i].ctrl;
+        if ((c & (UHCI_TD_ACTIVE | UHCI_TD_ERR_MASK)) == 0u) {
+            st->bulk_out_toggle ^= 1u;
+        } else {
+            break;
+        }
+    }
+
+    return err ? err : (int)off;
+}
+
+int uhci_hci_poll_acl(UhciState *st, uint8_t *out_pkt, uint16_t max_len) {
+    if (!st || !st->bulk_in_armed || st->bt_dev_idx < 0 || st->active_ctrl_idx < 0) return 0;
+    const UhciUsbDev *bt = &st->devs[st->bt_dev_idx];
+    int slot = (int)st->ctrls[bt->ctrl_idx].uhci_slot;
+    if (slot < 0 || slot >= UHCI_MAX_SLOTS) return 0;
+
+    UhciTD *td = (UhciTD *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_TD_BULK_IN);
+    uint32_t ctrl = td->ctrl;
+    if (ctrl & UHCI_TD_ACTIVE) return 0;
+
+    if (ctrl & UHCI_TD_ERR_MASK) {
+        st->last_td_ctrl = ctrl;
+        st->last_td_token = td->token;
+        st->bulk_in_toggle ^= 1u;
+        uhci_arm_bulk_in(st);
+        return -1;
+    }
+
+    uint32_t act = td_actlen(ctrl);
+    uint16_t cp = (uint16_t)((act < max_len) ? act : max_len);
+    if (cp > 0u) {
+        memcpy(out_pkt, (const void *)(uintptr_t)slot_ptr(st, slot, DMA_OFF_BULK_IN_BUF), cp);
+    }
+    st->bulk_in_toggle ^= 1u;
+    uhci_arm_bulk_in(st);
+    return (int)cp;
+}
+
 void uhci_shutdown(UhciState *st) {
     if (!st) return;
     for (int i = 0; i < st->ctrl_count; i++) {
@@ -983,6 +1143,7 @@ void uhci_shutdown(UhciState *st) {
     st->active_io = 0u;
     st->bt_dev_idx = -1;
     st->intr_armed = 0u;
+    st->bulk_in_armed = 0u;
     if (st->dma_raw) {
         free(st->dma_raw);
         st->dma_raw = NULL;
@@ -1210,10 +1371,115 @@ int uhci_hci_send_cmd(UhciState *st, const uint8_t *cmd, uint16_t len) {
             break;
         }
         case 0x0C01u:
+        case 0x0C13u: /* Write_Local_Name */
+        case 0x0C24u: /* Write_Class_Of_Device */
         case 0x0C45u:
         case 0x0C56u: {
             uint8_t p[1] = { 0x00u };
             sim_push_cmd_complete(st, opcode, p, 1u);
+            break;
+        }
+        case 0x0405u: { /* Create_Connection */
+            if (len >= 9u) memcpy(st->sim_peer_bd, cmd + 3, 6);
+            sim_push_cmd_status(st, opcode, 0x00u);
+            uint8_t cc[13] = {
+                0x03u, 11u, 0x00u,
+                0x0Cu, 0x00u, /* handle 0x000C */
+                st->sim_peer_bd[0], st->sim_peer_bd[1], st->sim_peer_bd[2],
+                st->sim_peer_bd[3], st->sim_peer_bd[4], st->sim_peer_bd[5],
+                0x01u, 0x00u /* ACL, enc=0 */
+            };
+            sim_push_evt(st, cc, 13u);
+            break;
+        }
+        case 0x0411u: { /* Authentication_Requested */
+            sim_push_cmd_status(st, opcode, 0x00u);
+            uint8_t lkr[8] = {
+                0x17u, 6u,
+                st->sim_peer_bd[0], st->sim_peer_bd[1], st->sim_peer_bd[2],
+                st->sim_peer_bd[3], st->sim_peer_bd[4], st->sim_peer_bd[5]
+            };
+            sim_push_evt(st, lkr, 8u);
+            break;
+        }
+        case 0x040Bu: { /* Link_Key_Request_Reply */
+            uint8_t p[7] = {
+                0x00u,
+                st->sim_peer_bd[0], st->sim_peer_bd[1], st->sim_peer_bd[2],
+                st->sim_peer_bd[3], st->sim_peer_bd[4], st->sim_peer_bd[5]
+            };
+            sim_push_cmd_complete(st, opcode, p, 7u);
+            uint8_t ac[5] = { 0x06u, 3u, 0x00u, 0x0Cu, 0x00u };
+            sim_push_evt(st, ac, 5u);
+            break;
+        }
+        case 0x040Cu: { /* Link_Key_Request_Negative_Reply -> SSP IO Cap Req */
+            uint8_t p[7] = {
+                0x00u,
+                st->sim_peer_bd[0], st->sim_peer_bd[1], st->sim_peer_bd[2],
+                st->sim_peer_bd[3], st->sim_peer_bd[4], st->sim_peer_bd[5]
+            };
+            sim_push_cmd_complete(st, opcode, p, 7u);
+            uint8_t iocr[8] = {
+                0x31u, 6u,
+                st->sim_peer_bd[0], st->sim_peer_bd[1], st->sim_peer_bd[2],
+                st->sim_peer_bd[3], st->sim_peer_bd[4], st->sim_peer_bd[5]
+            };
+            sim_push_evt(st, iocr, 8u);
+            break;
+        }
+        case 0x042Bu: { /* IO_Capability_Request_Reply -> User Confirmation Req */
+            uint8_t p[7] = {
+                0x00u,
+                st->sim_peer_bd[0], st->sim_peer_bd[1], st->sim_peer_bd[2],
+                st->sim_peer_bd[3], st->sim_peer_bd[4], st->sim_peer_bd[5]
+            };
+            sim_push_cmd_complete(st, opcode, p, 7u);
+            uint8_t ucr[12] = {
+                0x33u, 10u,
+                st->sim_peer_bd[0], st->sim_peer_bd[1], st->sim_peer_bd[2],
+                st->sim_peer_bd[3], st->sim_peer_bd[4], st->sim_peer_bd[5],
+                0x39u, 0x30u, 0x00u, 0x00u
+            };
+            sim_push_evt(st, ucr, 12u);
+            break;
+        }
+        case 0x042Cu: { /* User_Confirmation_Request_Reply -> SSP + Link Key + Auth OK */
+            uint8_t p[7] = {
+                0x00u,
+                st->sim_peer_bd[0], st->sim_peer_bd[1], st->sim_peer_bd[2],
+                st->sim_peer_bd[3], st->sim_peer_bd[4], st->sim_peer_bd[5]
+            };
+            sim_push_cmd_complete(st, opcode, p, 7u);
+            uint8_t sspc[9] = {
+                0x36u, 7u, 0x00u,
+                st->sim_peer_bd[0], st->sim_peer_bd[1], st->sim_peer_bd[2],
+                st->sim_peer_bd[3], st->sim_peer_bd[4], st->sim_peer_bd[5]
+            };
+            sim_push_evt(st, sspc, 9u);
+            uint8_t lkn[25] = {
+                0x18u, 23u,
+                st->sim_peer_bd[0], st->sim_peer_bd[1], st->sim_peer_bd[2],
+                st->sim_peer_bd[3], st->sim_peer_bd[4], st->sim_peer_bd[5],
+                0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+                0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01,
+                0x04u /* Unauthenticated Combination Key */
+            };
+            sim_push_evt(st, lkn, 25u);
+            uint8_t ac[5] = { 0x06u, 3u, 0x00u, 0x0Cu, 0x00u };
+            sim_push_evt(st, ac, 5u);
+            break;
+        }
+        case 0x0413u: { /* Set_Connection_Encryption */
+            sim_push_cmd_status(st, opcode, 0x00u);
+            uint8_t ec[6] = { 0x08u, 4u, 0x00u, 0x0Cu, 0x00u, 0x01u };
+            sim_push_evt(st, ec, 6u);
+            break;
+        }
+        case 0x0406u: { /* Disconnect */
+            sim_push_cmd_status(st, opcode, 0x00u);
+            uint8_t dc[6] = { 0x05u, 4u, 0x00u, 0x0Cu, 0x00u, 0x16u };
+            sim_push_evt(st, dc, 6u);
             break;
         }
         case 0x0401u: {
@@ -1272,6 +1538,124 @@ int uhci_hci_poll_intr(UhciState *st, uint8_t *out_pkt, uint16_t max_len, int *o
     if (cp > 0u) memcpy(out_pkt, st->sim_q[st->sim_q_head], cp);
     if (out_short_pkt) *out_short_pkt = st->sim_q_short[st->sim_q_head];
     st->sim_q_head = (st->sim_q_head + 1) & 63;
+    return (int)cp;
+}
+
+static void sim_push_acl(UhciState *st, uint16_t cid, const uint8_t *payload, uint16_t plen) {
+    int next = (st->sim_acl_tail + 1) & 31;
+    if (next == st->sim_acl_head) return;
+    if (plen > 116u) plen = 116u;
+    uint8_t *b = st->sim_acl_q[st->sim_acl_tail];
+    uint16_t l2_total = (uint16_t)(4u + plen);
+    b[0] = 0x0Cu; b[1] = 0x20u; /* handle 0x000C, PB=2 (start) */
+    b[2] = (uint8_t)(l2_total & 0xFFu); b[3] = (uint8_t)(l2_total >> 8);
+    b[4] = (uint8_t)(plen & 0xFFu);     b[5] = (uint8_t)(plen >> 8);
+    b[6] = (uint8_t)(cid & 0xFFu);      b[7] = (uint8_t)(cid >> 8);
+    if (plen > 0u && payload) memcpy(b + 8, payload, plen);
+    st->sim_acl_len[st->sim_acl_tail] = (uint16_t)(8u + plen);
+    st->sim_acl_tail = next;
+}
+
+int uhci_hci_send_acl(UhciState *st, const uint8_t *acl, uint16_t len) {
+    if (!st || !acl || len < 8u) return -1;
+
+    /* Always replenish 1 ACL packet credit */
+    uint8_t nocp[7] = { 0x13u, 5u, 1u, 0x0Cu, 0x00u, 1u, 0x00u };
+    sim_push_evt(st, nocp, 7u);
+
+    uint16_t l2_len = (uint16_t)(acl[4] | ((uint16_t)acl[5] << 8));
+    uint16_t cid    = (uint16_t)(acl[6] | ((uint16_t)acl[7] << 8));
+    const uint8_t *p = acl + 8;
+    if (8u + l2_len > len) l2_len = (uint16_t)(len - 8u);
+
+    if (cid == 0x0001u && l2_len >= 4u) {
+        /* L2CAP Signaling */
+        uint8_t code = p[0];
+        uint8_t id   = p[1];
+        if (code == 0x02u && l2_len >= 8u) { /* ConnReq */
+            uint16_t psm  = (uint16_t)(p[4] | ((uint16_t)p[5] << 8));
+            uint16_t scid = (uint16_t)(p[6] | ((uint16_t)p[7] << 8));
+            if (psm == 0x0019u) {
+                uint16_t dcid = (scid == 0x0040u) ? 0x0050u : 0x0051u;
+                if (dcid == 0x0050u) st->sim_sig_scid = scid;
+                else st->sim_media_scid = scid;
+
+                /* Pending (0x0001) then Success (0x0000) to test real speaker behavior */
+                uint8_t rsp1[12] = {
+                    0x03u, id, 8u, 0u,
+                    (uint8_t)dcid, (uint8_t)(dcid >> 8),
+                    (uint8_t)scid, (uint8_t)(scid >> 8),
+                    0x01u, 0x00u, 0x00u, 0x00u
+                };
+                sim_push_acl(st, 0x0001u, rsp1, 12u);
+                uint8_t rsp2[12] = {
+                    0x03u, id, 8u, 0u,
+                    (uint8_t)dcid, (uint8_t)(dcid >> 8),
+                    (uint8_t)scid, (uint8_t)(scid >> 8),
+                    0x00u, 0x00u, 0x00u, 0x00u
+                };
+                sim_push_acl(st, 0x0001u, rsp2, 12u);
+                /* Also send speaker-initiated ConfigReq (MTU=672) */
+                uint8_t creq[12] = {
+                    0x04u, ++st->sim_sig_id, 8u, 0u,
+                    (uint8_t)scid, (uint8_t)(scid >> 8),
+                    0x00u, 0x00u,
+                    0x01u, 0x02u, 0xA0u, 0x02u
+                };
+                sim_push_acl(st, 0x0001u, creq, 12u);
+            }
+        } else if (code == 0x04u && l2_len >= 8u) { /* ConfigReq */
+            uint16_t dcid = (uint16_t)(p[4] | ((uint16_t)p[5] << 8));
+            uint16_t scid = (dcid == 0x0050u) ? st->sim_sig_scid : st->sim_media_scid;
+            uint8_t crsp[10] = {
+                0x05u, id, 6u, 0u,
+                (uint8_t)scid, (uint8_t)(scid >> 8),
+                0x00u, 0x00u, 0x00u, 0x00u
+            };
+            sim_push_acl(st, 0x0001u, crsp, 10u);
+        } else if (code == 0x06u && l2_len >= 8u) { /* DisconnReq */
+            uint8_t drsp[8] = { 0x07u, id, 4u, 0u, p[4], p[5], p[6], p[7] };
+            sim_push_acl(st, 0x0001u, drsp, 8u);
+        }
+    } else if (cid == 0x0050u && l2_len >= 2u) {
+        /* AVDTP Signaling */
+        uint8_t label = (uint8_t)(p[0] & 0xF0u);
+        uint8_t sig   = (uint8_t)(p[1] & 0x3Fu);
+        if (sig == 0x01u) { /* DISCOVER */
+            uint8_t r[4] = { (uint8_t)(label | 0x02u), 0x01u, (uint8_t)(1u << 2), 0x08u };
+            sim_push_acl(st, st->sim_sig_scid, r, 4u);
+        } else if (sig == 0x02u) { /* GET_CAPABILITIES */
+            uint8_t r[12] = {
+                (uint8_t)(label | 0x02u), 0x02u,
+                0x01u, 0x00u,                         /* Media Transport */
+                0x07u, 0x06u, 0x00u, 0x00u,           /* Media Codec: Audio, SBC */
+                0x3Fu, 0xFFu, 2u, 53u                 /* 44.1/48k, Stereo/JS, 16blk, 8sb, bp 2..53 */
+            };
+            sim_push_acl(st, st->sim_sig_scid, r, 12u);
+        } else if (sig == 0x03u || sig == 0x06u || sig == 0x07u || sig == 0x08u || sig == 0x09u) {
+            uint8_t r[2] = { (uint8_t)(label | 0x02u), sig };
+            sim_push_acl(st, st->sim_sig_scid, r, 2u);
+        }
+    } else if (cid == 0x0051u && l2_len > 14u) {
+        /* AVDTP Media (12-byte RTP + 1-byte SBC header + SBC frames) */
+        st->sim_media_pkts++;
+        const uint8_t *sbc = p + 13;
+        uint16_t sbc_len = (uint16_t)(l2_len - 13u);
+        if (st->sim_last_sbc_len == 0u && sbc_len >= 4u && sbc[0] == 0x9Cu) {
+            if (sbc_len > sizeof(st->sim_last_sbc)) sbc_len = (uint16_t)sizeof(st->sim_last_sbc);
+            memcpy(st->sim_last_sbc, sbc, sbc_len);
+            st->sim_last_sbc_len = sbc_len;
+        }
+    }
+    return (int)len;
+}
+
+int uhci_hci_poll_acl(UhciState *st, uint8_t *out_pkt, uint16_t max_len) {
+    if (!st || st->sim_acl_head == st->sim_acl_tail) return 0;
+    uint16_t len = st->sim_acl_len[st->sim_acl_head];
+    uint16_t cp = (len < max_len) ? len : max_len;
+    if (cp > 0u) memcpy(out_pkt, st->sim_acl_q[st->sim_acl_head], cp);
+    st->sim_acl_head = (st->sim_acl_head + 1) & 31;
     return (int)cp;
 }
 
