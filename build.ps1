@@ -84,40 +84,34 @@ using System.IO;
 using System.Collections.Generic;
 
 public static class HackOSLz4 {
+    static int MatCost(int m) { int r = m - 4; return (r < 15) ? 0 : 1 + (r - 15) / 255; }
+
     public static byte[] Compress(byte[] src) {
         int n = src.Length;
-        var outBuf = new List<byte>(n);
         int[] head = new int[65536];
         int[] chain = new int[65536];
         for (int k = 0; k < 65536; k++) { head[k] = -1; chain[k] = -1; }
-        const int MAX_CHAIN = 64;
+        int[] bestLen = new int[n];
+        int[] bestOff = new int[n];
+        const int MAX_CHAIN = 2048;
 
-        Action<int> Insert = (int pos) => {
-            if (pos + 4 > n) return;
-            uint v = (uint)(src[pos] | (src[pos+1] << 8) | (src[pos+2] << 16) | (src[pos+3] << 24));
-            int h = (int)((v * 2654435761u) >> 16) & 0xFFFF;
-            chain[pos & 0xFFFF] = head[h];
-            head[h] = pos;
-        };
-
-        Func<int, int[]> FindBest = (int pos) => {
-            int bestLen = 0, bestOff = 0;
-            if (pos + 4 > n) return new int[] { 0, 0 };
+        for (int pos = 0; pos < n - 5; pos++) {
             uint v = (uint)(src[pos] | (src[pos+1] << 8) | (src[pos+2] << 16) | (src[pos+3] << 24));
             int h = (int)((v * 2654435761u) >> 16) & 0xFFFF;
             int prev = head[h];
             int steps = 0;
-            int maxLen = n - 5 - pos;
-            if (maxLen > 256) maxLen = 256;
+            int maxL = n - 5 - pos;
+            if (maxL > 4096) maxL = 4096;
+            int bl = 0, bo = 0;
             while (prev >= 0 && (pos - prev) <= 65535 && (pos - prev) > 0 && steps < MAX_CHAIN) {
                 if (src[prev] == src[pos] && src[prev+1] == src[pos+1] &&
                     src[prev+2] == src[pos+2] && src[prev+3] == src[pos+3]) {
                     int ml = 4;
-                    while (ml < maxLen && src[prev + ml] == src[pos + ml]) ml++;
-                    if (ml > bestLen) {
-                        bestLen = ml;
-                        bestOff = pos - prev;
-                        if (bestLen >= 256) break;
+                    while (ml < maxL && src[prev + ml] == src[pos + ml]) ml++;
+                    if (ml > bl) {
+                        bl = ml;
+                        bo = pos - prev;
+                        if (bl >= maxL) break;
                     }
                 }
                 int next = chain[prev & 0xFFFF];
@@ -125,45 +119,84 @@ public static class HackOSLz4 {
                 prev = next;
                 steps++;
             }
-            return new int[] { bestLen, bestOff };
-        };
+            bestLen[pos] = bl;
+            bestOff[pos] = bo;
+            chain[pos & 0xFFFF] = head[h];
+            head[h] = pos;
+        }
 
-        int anchor = 0, i = 0;
-        while (i < n - 12) {
-            int[] m = FindBest(i);
-            int ml = m[0], off = m[1];
-            Insert(i);
-            if (ml >= 4) {
-                if (i + 1 < n - 12) {
-                    int[] m2 = FindBest(i + 1);
-                    if (m2[0] > ml + 1) {
-                        i++;
-                        continue;
+        int[] price = new int[n + 1];
+        int[] litRun = new int[n + 1];
+        int[] backLen = new int[n + 1];
+        int[] backOff = new int[n + 1];
+        for (int i = 1; i <= n; i++) price[i] = 1 << 28;
+        price[0] = 0;
+        litRun[0] = 0;
+
+        for (int i = 0; i < n; i++) {
+            int p = price[i];
+            int lr = litRun[i];
+            int nlr = lr + 1;
+            int litDelta = 1;
+            if (nlr == 15 || (nlr > 15 && ((nlr - 15) % 255) == 0)) litDelta++;
+            if (lr == 0) litDelta++;
+            int np = p + litDelta;
+            if (np < price[i + 1]) {
+                price[i + 1] = np;
+                litRun[i + 1] = nlr;
+                backLen[i + 1] = 0;
+                backOff[i + 1] = 0;
+            }
+            int bl = bestLen[i];
+            if (bl >= 4 && i <= n - 5) {
+                int off = bestOff[i];
+                int maxM = Math.Min(bl, n - 5 - i);
+                int baseCost = p + (lr == 0 ? 3 : 2);
+                for (int ml = 4; ml <= maxM; ml++) {
+                    int c = baseCost + MatCost(ml);
+                    if (c < price[i + ml]) {
+                        price[i + ml] = c;
+                        litRun[i + ml] = 0;
+                        backLen[i + ml] = ml;
+                        backOff[i + ml] = off;
                     }
                 }
-                int litLen = i - anchor;
-                byte tok = (byte)((Math.Min(litLen, 15) << 4) | Math.Min(ml - 4, 15));
-                outBuf.Add(tok);
-                if (litLen >= 15) {
-                    int rem = litLen - 15;
-                    while (rem >= 255) { outBuf.Add(255); rem -= 255; }
-                    outBuf.Add((byte)rem);
-                }
-                for (int j = anchor; j < i; j++) outBuf.Add(src[j]);
-                outBuf.Add((byte)(off & 0xFF));
-                outBuf.Add((byte)((off >> 8) & 0xFF));
-                if (ml - 4 >= 15) {
-                    int rem = ml - 4 - 15;
-                    while (rem >= 255) { outBuf.Add(255); rem -= 255; }
-                    outBuf.Add((byte)rem);
-                }
-                int endMatch = i + ml;
-                for (int k = i + 1; k < endMatch && k < n - 12; k++) Insert(k);
-                i = endMatch;
-                anchor = i;
-                continue;
             }
-            i++;
+        }
+
+        var matches = new List<int[]>();
+        int cur = n;
+        while (cur > 0) {
+            int ml = backLen[cur];
+            if (ml > 0) {
+                matches.Add(new int[] { cur - ml, ml, backOff[cur] });
+                cur -= ml;
+            } else {
+                cur--;
+            }
+        }
+        matches.Reverse();
+
+        var outBuf = new List<byte>(n);
+        int anchor = 0;
+        foreach (var m in matches) {
+            int pos = m[0], ml = m[1], off = m[2];
+            int litLen = pos - anchor;
+            outBuf.Add((byte)((Math.Min(litLen, 15) << 4) | Math.Min(ml - 4, 15)));
+            if (litLen >= 15) {
+                int rem = litLen - 15;
+                while (rem >= 255) { outBuf.Add(255); rem -= 255; }
+                outBuf.Add((byte)rem);
+            }
+            for (int j = anchor; j < pos; j++) outBuf.Add(src[j]);
+            outBuf.Add((byte)(off & 0xFF));
+            outBuf.Add((byte)((off >> 8) & 0xFF));
+            if (ml - 4 >= 15) {
+                int rem = ml - 4 - 15;
+                while (rem >= 255) { outBuf.Add(255); rem -= 255; }
+                outBuf.Add((byte)rem);
+            }
+            anchor = pos + ml;
         }
         int lastLit = n - anchor;
         outBuf.Add((byte)(Math.Min(lastLit, 15) << 4));

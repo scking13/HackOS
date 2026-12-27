@@ -430,6 +430,13 @@ hkav_cur_path:      resb 256
 hkav_req_buf:       resb 512
 kbd_down:           resb 128
 kbd_e0_down:        resb 128
+assoc_tbl:          resb (16 * 32)
+assoc_io_buf:       resb 512
+assoc_ho_name:      resb 32
+ow_file_buf:        resb 32
+ow_ext:             resb 8
+ow_names:           resd 12
+ow_labels:          resd 12
 bss_end:
 
 %if (text_end - kernel_entry) > 524288

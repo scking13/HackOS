@@ -35,6 +35,7 @@ DLG_DISPLAY     equ 1
 DLG_RUN         equ 2
 DLG_ABOUT       equ 3
 DLG_SHUTDOWN    equ 4
+DLG_OPEN_WITH   equ 5
 
 ; Shell geometry constants
 TASKBAR_H       equ 30
@@ -2409,6 +2410,8 @@ gui_draw_modal:
     je gui_dlg_about
     cmp al, DLG_SHUTDOWN
     je gui_dlg_shut
+    cmp al, DLG_OPEN_WITH
+    je gui_dlg_open_with
 .gdm_exit:
     popad
     ret
@@ -2915,6 +2918,268 @@ gui_dlg_about:
     popad
     ret
 
+gui_open_with_dialog:
+    pushad
+    call gui_close_menus
+    mov edi, ow_file_buf
+    mov ecx, 31
+    call sys_copy_bounded
+    mov esi, ow_file_buf
+    call assoc_extract_ext
+
+    ; Build handler list: 5 built-ins + installed GUI hpkg packages
+    mov dword [ow_hdl_cnt], 0
+    mov edi, ow_names
+    mov dword [edi + 0],  str_ow_h_notepad
+    mov dword [edi + 4],  str_ow_h_browser
+    mov dword [edi + 8],  str_ow_h_paint
+    mov dword [edi + 12], str_ow_h_media
+    mov dword [edi + 16], str_ow_h_hpkg
+    mov edi, ow_labels
+    mov dword [edi + 0],  str_ow_l0
+    mov dword [edi + 4],  str_ow_l1
+    mov dword [edi + 8],  str_ow_l2
+    mov dword [edi + 12], str_ow_l3
+    mov dword [edi + 16], str_ow_l4
+    mov dword [ow_hdl_cnt], 5
+
+    xor ecx, ecx
+.pk_l:
+    cmp ecx, PKG_DB_MAX
+    jae .pk_done
+    cmp dword [ow_hdl_cnt], 12
+    jae .pk_done
+    imul esi, ecx, PKG_DB_SZ
+    add esi, PKG_DB_BUF
+    cmp byte [esi + PDB_USED], 1
+    jne .pk_nx
+    test byte [esi + PDB_FLAGS], HPK_F_GUI
+    jz .pk_nx
+    mov edx, [ow_hdl_cnt]
+    lea eax, [esi + PDB_NAME]
+    mov [ow_names + edx*4], eax
+    lea eax, [esi + PDB_TITLE]
+    mov [ow_labels + edx*4], eax
+    inc dword [ow_hdl_cnt]
+.pk_nx:
+    inc ecx
+    jmp .pk_l
+.pk_done:
+    ; Pre-select current default association if any
+    mov dword [ow_sel_idx], 0
+    mov esi, ow_ext
+    call assoc_lookup
+    jnc .ow_open
+    xor ecx, ecx
+.ow_sel_l:
+    cmp ecx, [ow_hdl_cnt]
+    jae .ow_open
+    mov esi, [ow_names + ecx*4]
+    call str_icmp_exact
+    jnc .ow_sel_nx
+    mov [ow_sel_idx], ecx
+    jmp .ow_open
+.ow_sel_nx:
+    inc ecx
+    jmp .ow_sel_l
+.ow_open:
+    mov byte [active_modal], DLG_OPEN_WITH
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+
+ow_exec_once:
+    pushad
+    mov byte [active_modal], DLG_NONE
+    mov eax, [ow_sel_idx]
+    cmp eax, [ow_hdl_cnt]
+    jae .done
+    mov esi, ow_file_buf
+    mov edi, [ow_names + eax*4]
+    call files_open_with_handler
+.done:
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+
+ow_exec_set:
+    pushad
+    mov byte [active_modal], DLG_NONE
+    mov eax, [ow_sel_idx]
+    cmp eax, [ow_hdl_cnt]
+    jae .done
+    mov esi, ow_ext
+    mov edi, [ow_names + eax*4]
+    call assoc_set
+    mov dword [files_status_ptr], str_ow_assoc_saved
+    mov esi, ow_file_buf
+    mov edi, [ow_names + eax*4]
+    call files_open_with_handler
+.done:
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+
+gui_dlg_open_with:
+    mov ecx, 380
+    mov edx, 316
+    mov esi, str_ow_title
+    call dlg_draw_frame
+
+    ; File header
+    mov eax, [dlg_x]
+    add eax, 16
+    mov ebx, [dlg_y]
+    add ebx, 36
+    mov esi, str_ow_hdr
+    mov edi, [thm_btn_fg]
+    call gfx_draw_string
+    add eax, 48
+    mov esi, ow_file_buf
+    mov edi, [thm_accent]
+    mov ecx, 36
+    call gfx_draw_string_trunc
+
+    ; List box background
+    mov eax, [dlg_x]
+    add eax, 16
+    mov ebx, [dlg_y]
+    add ebx, 58
+    mov ecx, 348
+    mov edx, 206
+    mov esi, [thm_panel_bg]
+    call gfx_fill_rect
+    mov esi, [thm_bevel_lo]
+    call gfx_rect_outline
+
+    xor ecx, ecx
+.ow_rl:
+    cmp ecx, [ow_hdl_cnt]
+    jae .ow_btns
+    mov eax, [dlg_x]
+    add eax, 18
+    mov ebx, ecx
+    imul ebx, 17
+    add ebx, [dlg_y]
+    add ebx, 60
+    cmp ecx, [ow_sel_idx]
+    jne .ow_nhl
+    push ecx
+    mov ecx, 344
+    mov edx, 16
+    mov esi, [thm_menu_hl_bg]
+    call gfx_fill_rect
+    pop ecx
+.ow_nhl:
+    push ecx
+    mov esi, [ow_labels + ecx*4]
+    mov edi, [thm_panel_fg]
+    cmp ecx, [ow_sel_idx]
+    jne .ow_tc
+    mov edi, [thm_menu_hl_fg]
+.ow_tc:
+    add eax, 6
+    mov ecx, 32
+    call gfx_draw_string_trunc
+    pop ecx
+    inc ecx
+    jmp .ow_rl
+
+.ow_btns:
+    mov eax, 16
+    mov ebx, 276
+    mov ecx, 74
+    mov esi, str_ow_b_once
+    xor edi, edi
+    call dlg_draw_btn
+    mov eax, 96
+    mov ecx, 98
+    mov esi, str_ow_b_def
+    mov edi, 1
+    call dlg_draw_btn
+    mov eax, 200
+    mov ecx, 74
+    mov esi, str_ow_b_clr
+    xor edi, edi
+    call dlg_draw_btn
+    mov eax, 280
+    mov ecx, 84
+    mov esi, str_btn_cancel
+    xor edi, edi
+    call dlg_draw_btn
+    popad
+    ret
+
+mc_open_with:
+    cmp ebx, 58
+    jl .mc_done
+    cmp ebx, 264
+    jge .mc_ow_btn
+    sub ebx, 60
+    jl .mc_done
+    push eax
+    mov eax, ebx
+    xor edx, edx
+    mov ecx, 17
+    div ecx
+    mov ecx, eax
+    pop eax
+    cmp ecx, [ow_hdl_cnt]
+    jae .mc_done
+    mov [ow_sel_idx], ecx
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+.mc_ow_btn:
+    cmp ebx, 276
+    jl .mc_done
+    cmp ebx, 300
+    jge .mc_done
+    cmp eax, 16
+    jl .mc_done
+    cmp eax, 364
+    jge .mc_done
+    cmp eax, 90
+    jge .mo1
+    call ow_exec_once
+    popad
+    ret
+.mo1:
+    cmp eax, 194
+    jge .mo2
+    call ow_exec_set
+    popad
+    ret
+.mo2:
+    cmp eax, 274
+    jge .mo3
+    mov esi, ow_ext
+    call assoc_clear
+    mov dword [files_status_ptr], str_ow_assoc_clr
+    mov byte [active_modal], DLG_NONE
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+.mo3:
+    mov byte [active_modal], DLG_NONE
+    mov byte [gui_full_dirty], 1
+.mc_done:
+    popad
+    ret
+
+ow_hdl_cnt:     dd 0
+ow_sel_idx:     dd 0
+str_ow_title:   db "Open With...", 0
+str_ow_hdr:     db "File:", 0
+str_ow_l0:      db "Notepad", 0
+str_ow_l1:      db "Browser", 0
+str_ow_l2:      db "Paintbrush", 0
+str_ow_l3:      db "Media 95", 0
+str_ow_l4:      db "Pkg Install", 0
+str_ow_b_once:  db "Once", 0
+str_ow_b_def:   db "Default", 0
+str_ow_b_clr:   db "Clear", 0
+
 ; --- Modal 4: Shut Down HackOS ---
 gui_dlg_shut:
     mov ecx, 392
@@ -3032,12 +3297,40 @@ gui_modal_key:
     ret
 .mk_e_shut:
     cmp byte [active_modal], DLG_SHUTDOWN
-    jne .mk_close
+    jne .mk_e_ow
     call dlg_shutdown_exec
+    popad
+    ret
+.mk_e_ow:
+    cmp byte [active_modal], DLG_OPEN_WITH
+    jne .mk_close
+    call ow_exec_set
     popad
     ret
 
 .mk_run_type:
+    cmp byte [active_modal], DLG_OPEN_WITH
+    jne .mk_chk_run
+    cmp al, 0x83                        ; Up
+    jne .mk_ow_dn
+    cmp dword [ow_sel_idx], 0
+    je .mk_done
+    dec dword [ow_sel_idx]
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+.mk_ow_dn:
+    cmp al, 0x84                        ; Down
+    jne .mk_done
+    mov eax, [ow_sel_idx]
+    inc eax
+    cmp eax, [ow_hdl_cnt]
+    jae .mk_done
+    mov [ow_sel_idx], eax
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+.mk_chk_run:
     cmp byte [active_modal], DLG_RUN
     jne .mk_done
     mov edi, run_in_buf
@@ -3092,6 +3385,8 @@ gui_modal_click:
     je .mc_about
     cmp dl, DLG_SHUTDOWN
     je .mc_shut
+    cmp dl, DLG_OPEN_WITH
+    je mc_open_with
 .mc_done:
     popad
     ret

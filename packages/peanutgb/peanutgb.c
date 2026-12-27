@@ -908,13 +908,13 @@ static void compute_layout(int cw, int ch, Layout *L) {
     L->left_x = 8;
     L->left_y = 36;
     L->left_w = L->sb_x - L->left_x - 8;
-    L->left_h = ch - L->left_y - STATUS_H - 6;
+    L->left_h = ch - L->left_y - STATUS_H - 4;
     if (L->left_w < 170) L->left_w = 170;
     if (L->left_h < 160) L->left_h = 160;
 
     /* Integer LCD scaling inside left bezel */
-    int avail_w = L->left_w - 16;
-    int avail_h = L->left_h - 30;
+    int avail_w = L->left_w - 14;
+    int avail_h = L->left_h - 24;
     int sc = 1;
     for (int k = 4; k >= 1; k--) {
         if (LCD_WIDTH * k <= avail_w && LCD_HEIGHT * k <= avail_h) {
@@ -926,11 +926,11 @@ static void compute_layout(int cw, int ch, Layout *L) {
     L->lcd_dw = LCD_WIDTH * sc;
     L->lcd_dh = LCD_HEIGHT * sc;
     L->bz_w = L->lcd_dw + 14;
-    L->bz_h = L->lcd_dh + 28;
+    L->bz_h = L->lcd_dh + 24;
     L->bz_x = L->left_x + (L->left_w - L->bz_w) / 2;
     L->bz_y = L->left_y + (L->left_h - L->bz_h) / 2;
     L->lcd_dx = L->bz_x + 7;
-    L->lcd_dy = L->bz_y + 21;
+    L->lcd_dy = L->bz_y + 19;
 
     /* Sidebar X41 Stylus Gamepad (compact vertical fit even at ch=328) */
     int sx = L->sb_x;
@@ -1093,11 +1093,11 @@ static void emu_draw(uint32_t ctx, int cx, int cy, int cw, int ch) {
         if ((int32_t)(s->save_flash_until - now) > 0) led_col = 0x0040F0FFu;
         else if (s->paused) led_col = 0x00FFB830u;
         else if (s->err_msg[0]) led_col = 0x00FF4050u;
-        g_os->gfx_fill_rect(cx + L.bz_x + 8, cy + L.bz_y + 7, 7, 7, led_col);
+        g_os->gfx_fill_rect(cx + L.bz_x + 8, cy + L.bz_y + 6, 7, 7, led_col);
 
         char hdr[40];
         snprintf(hdr, sizeof(hdr), "PEANUT-GB 2.0  %dx", L.lcd_scale);
-        g_os->gfx_draw_string_trunc(cx + L.bz_x + 22, cy + L.bz_y + 3, hdr, 0x0080A8C0u, (L.bz_w - 28) / 8);
+        g_os->gfx_draw_string_trunc(cx + L.bz_x + 22, cy + L.bz_y + 2, hdr, 0x0080A8C0u, (L.bz_w - 28) / 8);
 
         /* LCD Framebuffer */
         g_os->gfx_blit_argb_scaled(s->fb, LCD_WIDTH, LCD_HEIGHT,
@@ -1272,7 +1272,7 @@ static void emu_click(uint32_t ctx, int rx, int ry, uint32_t buttons) {
     if (!s) return;
 
     Layout L;
-    compute_layout(s->last_cw > 0 ? s->last_cw : 532, s->last_ch > 0 ? s->last_ch : 364, &L);
+    compute_layout(s->last_cw > 0 ? s->last_cw : 536, s->last_ch > 0 ? s->last_ch : 384, &L);
 
     /* Top Toolbar */
     if (pt_in(&L.tb_roms, rx, ry)) {
@@ -1491,8 +1491,8 @@ int app_init(const HackABI *os, HackAppVTable *vt, uint32_t slot_id) {
     g_emu->spd_mode = SPD_FS;  /* Auto-frameskip default (smooth in TCG & X41) */
     g_emu->last_click_row = -1;
     g_emu->gb.direct.joypad = 0xFF;
-    g_emu->last_cw = 532;
-    g_emu->last_ch = 364;
+    g_emu->last_cw = 536;
+    g_emu->last_ch = 384;
     if (os->win_get_client) {
         int wx = 0, wy = 0, wcw = 0, wch = 0;
         if (os->win_get_client(slot_id, &wx, &wy, &wcw, &wch) == 0 && wcw > 100 && wch > 100) {

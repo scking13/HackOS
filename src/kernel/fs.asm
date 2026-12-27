@@ -1155,6 +1155,7 @@ fs_load_all_state:
 .try_buttons:
     call fs_load_buttons
     call fs_load_smb
+    call assoc_load
 
 .done:
     popad

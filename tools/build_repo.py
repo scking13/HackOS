@@ -136,7 +136,7 @@ def main():
                              os.path.join(ROOT, "packages", "peanutgb", "peanutgb.c"), "-o", gb_o])
         run([py, MKHPK, "--elf-obj", gb_o, libc_o, "--entry", "app_init",
              "--name", "peanutgb", "--title", "Peanut-GB", "--version", "2.0.0", "--type", "gui",
-             "--def-w", "540", "--def-h", "412", "--min-w", "480", "--min-h", "376",
+             "--def-w", "544", "--def-h", "432", "--min-w", "512", "--min-h", "422",
              "-o", os.path.join(REPO, "peanutgb.hpk")])
     elif args.require_c:
         sys.exit("ERROR: --require-c set, but no 32-bit C compiler found!")

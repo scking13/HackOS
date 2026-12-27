@@ -998,6 +998,15 @@ files_handle_key:
     je .k_open
     cmp al, 8                           ; Backspace -> Up dir
     je .k_parent
+    cmp al, 'w'                         ; W -> Open With...
+    je .k_with
+    cmp al, 'W'
+    je .k_with
+    jmp .done
+.k_with:
+    cmp byte [files_mode], 0
+    jne .done
+    call fm_open_with_selected
     jmp .done
 
 .k_up:
@@ -1361,12 +1370,17 @@ files_handle_click:
     jmp .done
 .rl_inst:
     cmp eax, 412
-    jg .done
+    jge .rl_with
     cmp byte [files_inst_arm], 1
     je .do_inst
     mov byte [files_inst_arm], 1
     mov dword [files_status_ptr], str_fm_inst_arm
     mov byte [gui_full_dirty], 1
+    jmp .done
+.rl_with:
+    cmp eax, 464
+    jg .done
+    call fm_open_with_selected
     jmp .done
 .do_inst:
     mov byte [files_inst_arm], 0
@@ -2072,46 +2086,43 @@ files_open_web_image:
 files_open_ordinal:
     pushad
     call files_get_nth_entry
-    jnc .err
+    jnc fow_open_err
     mov esi, edi
+    ; Check user-configured default program (assoc.cfg) first!
+    push esi
+    call assoc_extract_ext
+    mov esi, ow_ext
+    call assoc_lookup
+    pop esi
+    jnc .builtin_route
+    call files_open_with_handler
+    popad
+    ret
+.builtin_route:
     call files_classify_ext
     cmp al, 1
-    je .open_audio
+    je fow_open_audio
     cmp al, 2
-    je .open_html
+    je fow_open_html
     cmp al, 3
-    je .open_bmp
+    je fow_open_bmp
     cmp al, 4
-    je .open_webimg
+    je fow_open_webimg
     cmp al, 5
-    je .open_vid
+    je fow_open_vid
     cmp al, 6
-    je .open_bin
+    je fow_open_bin
     cmp al, 10
-    je .open_hpk
+    je fow_open_hpk
     cmp al, 11
     je .open_gb
-    jmp .open_note
+    jmp fow_open_note
 .open_gb:
-    push esi
-    call str_len
-    pop edx
-    mov ecx, eax
-    mov esi, str_fn_pgb_rom
-    mov bl, 3
-    call fs_write_file
-    mov esi, str_pkg_pgb
-    call pkg_find_db
-    jnc .gb_need
-    call pkg_launch_by_db_idx
-    mov dword [files_status_ptr], str_fm_opened_gb
+    mov edi, str_pkg_pgb
+    call files_open_with_handler
     popad
     ret
-.gb_need:
-    mov dword [files_status_ptr], str_fm_need_pgb
-    popad
-    ret
-.open_hpk:
+fow_open_hpk:
     call pkg_install_and_launch_fs
     jnc .open_hpk_err
     mov dword [files_status_ptr], str_fm_opened_pkg
@@ -2122,13 +2133,13 @@ files_open_ordinal:
     mov [files_status_ptr], eax
     popad
     ret
-.open_audio:
+fow_open_audio:
     push esi
     mov edi, MEDIA_FILE_BUF
     mov ecx, MEDIA_FILE_MAX
     call fs_read_large
     pop edx
-    jnc .err
+    jnc fow_open_err
     mov esi, MEDIA_FILE_BUF
     mov ecx, eax
     call media_open_and_play_mem
@@ -2143,43 +2154,43 @@ files_open_ordinal:
     mov [files_status_ptr], eax
     popad
     ret
-.open_html:
+fow_open_html:
     push esi
     mov edi, HTML_BODY_BUF
     mov ecx, 260000
     call fs_read_large
     pop esi
-    jnc .err
+    jnc fow_open_err
     call files_open_web_html
     mov dword [files_status_ptr], str_fm_opened_w
     popad
     ret
-.open_bmp:
+fow_open_bmp:
     call paint_load_named
     mov edi, WIN_PAINT
     call win_restore_and_focus
     mov dword [files_status_ptr], str_fm_opened_p
     popad
     ret
-.open_webimg:
+fow_open_webimg:
     push esi
     mov edi, IMG_BODY_BUF
     mov ecx, 260000
     call fs_read_large
     pop esi
-    jnc .err
+    jnc fow_open_err
     call files_open_web_image
-    jnc .err
+    jnc fow_open_err
     mov dword [files_status_ptr], str_fm_opened_i
     popad
     ret
-.open_vid:
+fow_open_vid:
     push esi
     mov edi, MEDIA_FILE_BUF
     mov ecx, MEDIA_FILE_MAX
     call fs_read_large
     pop edx
-    jnc .err
+    jnc fow_open_err
     mov esi, MEDIA_FILE_BUF
     mov ecx, eax
     call media_open_and_play_video
@@ -2194,19 +2205,20 @@ files_open_ordinal:
     mov [files_status_ptr], eax
     popad
     ret
-.open_bin:
+fow_open_bin:
     mov dword [files_status_ptr], str_smb_st_bin
     popad
     ret
-.open_note:
+fow_open_note:
     call note_open_file
-    jnc .err
+    jnc fow_open_err
     mov edi, WIN_NOTEPAD
     call win_restore_and_focus
     mov dword [files_status_ptr], str_fm_opened_n
     popad
     ret
 .err:
+fow_open_err:
     mov dword [files_status_ptr], str_fm_err
     popad
     ret
@@ -2284,6 +2296,8 @@ files_smb_open_sel:
     je .open_vid
     cmp al, 6
     je .open_bin
+    cmp al, 11
+    je .open_gb_smb
     mov dword [smb_status_ptr], str_smb_st_ld
     call term_live_flush
     mov esi, SMB_WORK_BUF + SMBW_PATH_REL
@@ -2468,6 +2482,9 @@ files_smb_open_sel:
     jmp .done
 .open_bin:
     mov dword [smb_status_ptr], str_smb_st_bin
+    jmp .done
+.open_gb_smb:
+    mov dword [smb_status_ptr], str_fm_gb_smb
     jmp .done
 .rd_err:
     mov dword [smb_status_ptr], str_smb_st_rerr
@@ -2812,6 +2829,11 @@ draw_client_files:
     mov esi, str_fm_b_icnf
     mov edi, 2
 .rin: call ui_draw_btn
+    mov eax, 412
+    mov ecx, 48
+    mov esi, str_fm_b_with
+    xor edi, edi
+    call ui_draw_btn
     jmp .rb_view_tog
 
 .rb_smb:
@@ -3963,10 +3985,368 @@ str_fe_t_htm:       db "HTML", 0
 str_fe_t_txt:       db "Text", 0
 str_fe_t_bin:       db "Binary", 0
 str_fe_t_gb:        db "GB ROM", 0
-str_fn_pgb_rom:     db "peanutgb.rom", 0
 str_pkg_pgb:        db "peanutgb", 0
+str_fm_b_with:      db "With", 0
 str_fm_opened_gb:   db "Launched Peanut-GB.", 0
+str_fm_opened_pkg_h: db "Launched package.", 0
 str_fm_need_pgb:    db "Run: hpkg install peanutgb", 0
+str_fm_gb_smb:      db "Click ->HackFS to play .gb", 0
+str_fn_assoc:       db "assoc.cfg", 0
+str_ow_h_notepad:   db "notepad", 0
+str_ow_h_browser:   db "browser", 0
+str_ow_h_paint:     db "paint", 0
+str_ow_h_media:     db "media", 0
+str_ow_h_hpkg:      db "hpkg", 0
+str_ow_assoc_saved: db "Default program saved.", 0
+str_ow_assoc_clr:   db "Default program cleared.", 0
+str_ow_handoff_ext: db ".rom", 0
+
+; ----------------------------------------------------------------------------
+; File Association Store (assoc.cfg) & Open With Handler Dispatcher
+; ----------------------------------------------------------------------------
+ASSOC_MAX       equ 16
+ASSOC_ENT_SZ    equ 32                  ; [0..7]=ext, [8..31]=handler
+
+; Extract lowercase extension (no dot) from ESI into ow_ext
+assoc_extract_ext:
+    pushad
+    xor ebx, ebx
+.f:
+    lodsb
+    test al, al
+    jz .got
+    cmp al, '.'
+    jne .f
+    mov ebx, esi
+    jmp .f
+.got:
+    mov edi, ow_ext
+    test ebx, ebx
+    jz .nul
+    mov esi, ebx
+    mov ecx, 7
+.lc:
+    lodsb
+    test al, al
+    jz .nul
+    cmp al, 'A'
+    jb .st
+    cmp al, 'Z'
+    ja .st
+    add al, 32
+.st:
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .lc
+.nul:
+    mov byte [edi], 0
+    popad
+    ret
+
+; Load assoc.cfg from HackFS into assoc_tbl
+assoc_load:
+    pushad
+    mov edi, assoc_tbl
+    xor eax, eax
+    mov ecx, (ASSOC_MAX * ASSOC_ENT_SZ) / 4
+    rep stosd
+    cmp byte [fs_mounted], 1
+    jne .done
+    mov esi, str_fn_assoc
+    mov edi, assoc_io_buf
+    mov ecx, 511
+    call fs_read_file
+    jnc .done
+    mov byte [assoc_io_buf + eax], 0
+    mov esi, assoc_io_buf
+    xor ebx, ebx                        ; slot index
+.line:
+    cmp ebx, ASSOC_MAX
+    jae .done
+    cmp byte [esi], 0
+    je .done
+    cmp byte [esi], 10
+    je .sk_ch
+    cmp byte [esi], 13
+    je .sk_ch
+    cmp byte [esi], ' '
+    je .sk_ch
+    imul edi, ebx, ASSOC_ENT_SZ
+    add edi, assoc_tbl
+    push edi
+    mov ecx, 7
+.rd_e:
+    lodsb
+    test al, al
+    jz .eof_pop
+    cmp al, 10
+    je .eol_pop
+    cmp al, '='
+    je .got_eq
+    cmp al, 'A'
+    jb .re_st
+    cmp al, 'Z'
+    ja .re_st
+    add al, 32
+.re_st:
+    test ecx, ecx
+    jz .rd_e
+    mov [edi], al
+    inc edi
+    dec ecx
+    jmp .rd_e
+.got_eq:
+    mov byte [edi], 0
+    pop edi
+    add edi, 8
+    mov ecx, 23
+.rd_h:
+    lodsb
+    test al, al
+    jz .hd
+    cmp al, 10
+    je .hd
+    cmp al, 13
+    je .rd_h
+    test ecx, ecx
+    jz .rd_h
+    mov [edi], al
+    inc edi
+    dec ecx
+    jmp .rd_h
+.hd:
+    mov byte [edi], 0
+    inc ebx
+    jmp .line
+.eol_pop:
+    pop edi
+    mov byte [edi], 0
+    jmp .line
+.eof_pop:
+    pop edi
+    mov byte [edi], 0
+    jmp .done
+.sk_ch:
+    inc esi
+    jmp .line
+.done:
+    popad
+    ret
+
+; Save assoc_tbl back to assoc.cfg on HackFS
+assoc_save:
+    pushad
+    cmp byte [fs_mounted], 1
+    jne .done
+    mov edi, assoc_io_buf
+    xor ebx, ebx
+.l:
+    cmp ebx, ASSOC_MAX
+    jae .wr
+    imul esi, ebx, ASSOC_ENT_SZ
+    add esi, assoc_tbl
+    cmp byte [esi], 0
+    je .nx
+    call copy_z_adv
+    mov byte [edi], '='
+    inc edi
+    imul esi, ebx, ASSOC_ENT_SZ
+    add esi, assoc_tbl + 8
+    call copy_z_adv
+    mov byte [edi], 10
+    inc edi
+.nx:
+    inc ebx
+    jmp .l
+.wr:
+    mov byte [edi], 0
+    sub edi, assoc_io_buf
+    mov ecx, edi
+    mov esi, str_fn_assoc
+    mov edx, assoc_io_buf
+    mov bl, 3
+    call fs_write_file
+.done:
+    popad
+    ret
+
+; Lookup extension ESI -> CF=1, EDI=&handler[0], EAX=slot
+assoc_lookup:
+    push ebx
+    push ecx
+    push esi
+    cmp byte [esi], 0
+    je .nf
+    xor ecx, ecx
+.l:
+    cmp ecx, ASSOC_MAX
+    jae .nf
+    imul edi, ecx, ASSOC_ENT_SZ
+    add edi, assoc_tbl
+    cmp byte [edi], 0
+    je .nx
+    call str_icmp_exact
+    jc .found
+.nx:
+    inc ecx
+    jmp .l
+.found:
+    mov eax, ecx
+    add edi, 8
+    pop esi
+    pop ecx
+    pop ebx
+    stc
+    ret
+.nf:
+    pop esi
+    pop ecx
+    pop ebx
+    clc
+    ret
+
+; Set ext=ESI, handler=EDI -> saves assoc.cfg
+assoc_set:
+    pushad
+    cmp byte [esi], 0
+    je .done
+    push edi
+    call assoc_lookup
+    pop edx                             ; edx = handler
+    jc .update
+    ; Find free slot
+    xor ecx, ecx
+.fs:
+    cmp ecx, ASSOC_MAX
+    jae .done
+    imul edi, ecx, ASSOC_ENT_SZ
+    add edi, assoc_tbl
+    cmp byte [edi], 0
+    je .store
+    inc ecx
+    jmp .fs
+.update:
+    imul edi, eax, ASSOC_ENT_SZ
+    add edi, assoc_tbl
+.store:
+    push edi
+    mov ecx, 7
+    call sys_copy_bounded
+    pop edi
+    add edi, 8
+    mov esi, edx
+    mov ecx, 23
+    call sys_copy_bounded
+    call assoc_save
+.done:
+    popad
+    ret
+
+; Clear association for ext=ESI -> saves assoc.cfg
+assoc_clear:
+    pushad
+    call assoc_lookup
+    jnc .done
+    imul edi, eax, ASSOC_ENT_SZ
+    add edi, assoc_tbl
+    mov byte [edi], 0
+    mov byte [edi + 8], 0
+    call assoc_save
+.done:
+    popad
+    ret
+
+; Trigger Open With dialog for selected local HackFS item
+fm_open_with_selected:
+    pushad
+    call fm_rebuild_list
+    mov eax, [files_sel_idx]
+    cmp eax, [fm_disp_cnt]
+    jae .done
+    mov eax, [fm_disp_idx + eax*4]
+    call files_get_nth_entry
+    jnc .done
+    mov esi, edi
+    call gui_open_with_dialog
+.done:
+    popad
+    ret
+
+; Route file ESI directly using handler name EDI (shares fow_open_* with files_open_ordinal)
+files_open_with_handler:
+    pushad
+    mov [fow_file], esi
+    mov [fow_hdl], edi
+
+    mov esi, edi
+    mov edi, str_ow_h_notepad
+    call str_icmp_exact
+    mov esi, [fow_file]
+    jc fow_open_note
+    mov esi, [fow_hdl]
+    mov edi, str_ow_h_browser
+    call str_icmp_exact
+    jnc .chk_paint
+    mov esi, [fow_file]
+    call files_classify_ext
+    cmp al, 4
+    je fow_open_webimg
+    jmp fow_open_html
+.chk_paint:
+    mov esi, [fow_hdl]
+    mov edi, str_ow_h_paint
+    call str_icmp_exact
+    mov esi, [fow_file]
+    jc fow_open_bmp
+    mov esi, [fow_hdl]
+    mov edi, str_ow_h_media
+    call str_icmp_exact
+    jnc .chk_hpkg
+    mov esi, [fow_file]
+    call files_classify_ext
+    cmp al, 5
+    je fow_open_vid
+    jmp fow_open_audio
+.chk_hpkg:
+    mov esi, [fow_hdl]
+    mov edi, str_ow_h_hpkg
+    call str_icmp_exact
+    mov esi, [fow_file]
+    jc fow_open_hpk
+
+    ; Check package exists BEFORE writing <pkg>.rom handoff (avoid orphan .rom!)
+    mov esi, [fow_hdl]
+    call pkg_find_db
+    jnc .pkg_missing
+    push eax                            ; save db_idx
+    mov esi, [fow_hdl]
+    mov edi, assoc_ho_name
+    call copy_z_adv
+    mov esi, str_ow_handoff_ext
+    call copy_z_adv
+    mov byte [edi], 0
+
+    mov esi, [fow_file]
+    call str_len
+    mov ecx, eax
+    mov edx, [fow_file]
+    mov esi, assoc_ho_name
+    mov bl, 3
+    call fs_write_file
+
+    pop eax
+    call pkg_launch_by_db_idx
+    mov dword [files_status_ptr], str_fm_opened_pkg_h
+    popad
+    ret
+.pkg_missing:
+    mov dword [files_status_ptr], str_fm_need_pgb
+    popad
+    ret
+
+fow_file:           dd 0
+fow_hdl:            dd 0
 
 str_fe_bc_c:        db "This PC > HackFS (C:)", 0
 str_fe_bc_net:      db "Network", 0
