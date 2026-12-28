@@ -701,6 +701,67 @@ ps2_pop_wheel:
     xchg eax, [mouse_wheel_acc]
     ret
 
+; ps2_inject_key: AL = ASCII/special key, AH = mods (KMOD_SHIFT|KMOD_CTRL|KMOD_ALT)
+; Used by USB HID keyboards and gamepads.
+ps2_inject_key:
+    pushad
+    pushfd
+    cli
+    movzx esi, byte [kbd_head]
+    mov edx, esi
+    inc edx
+    and edx, KBD_BUF_SIZE - 1
+    cmp dl, [kbd_tail]
+    je .ik_done
+    mov [kbd_buf + esi], al
+    mov [kbd_mod_buf + esi], ah
+    mov [kbd_head], dl
+.ik_done:
+    popfd
+    popad
+    ret
+
+; ps2_inject_mouse: AL = buttons (bit0=L, bit1=R, bit2=M),
+;                   EBX = signed dx, ECX = signed dy, EDX = signed wheel
+ps2_inject_mouse:
+    pushad
+    pushfd
+    cli
+    mov [mouse_buttons], al
+    add ebx, [mouse_x]
+    cmp ebx, 0
+    jge .im_x1
+    xor ebx, ebx
+.im_x1:
+    mov esi, [screen_w]
+    dec esi
+    cmp ebx, esi
+    jle .im_x2
+    mov ebx, esi
+.im_x2:
+    mov [mouse_x], ebx
+    add ecx, [mouse_y]
+    cmp ecx, 0
+    jge .im_y1
+    xor ecx, ecx
+.im_y1:
+    mov esi, [screen_h]
+    dec esi
+    cmp ecx, esi
+    jle .im_y2
+    mov ecx, esi
+.im_y2:
+    mov [mouse_y], ecx
+    test edx, edx
+    jz .im_nw
+    add [mouse_wheel_acc], edx
+    add [mouse_wheel_total], edx
+.im_nw:
+    mov byte [gui_cursor_dirty], 1
+    popfd
+    popad
+    ret
+
 ; State
 mouse_x:          dd 512
 mouse_y:          dd 384

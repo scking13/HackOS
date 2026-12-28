@@ -921,6 +921,45 @@ draw_taskbar:
     mov eax, [screen_w]
     sub eax, TRAY_W + 4
     mov [tb_tray_x], eax
+
+    ; Background Async Downloads Pill (shown when async_net_active_cnt > 0)
+    mov ecx, [async_net_active_cnt]
+    test ecx, ecx
+    jz .tb_no_dl
+    push eax
+    sub eax, 50
+    mov ebx, [tb_y]
+    add ebx, 5
+    push eax
+    push ebx
+    mov ecx, 46
+    mov edx, 20
+    mov esi, [thm_panel_bg]
+    call gfx_fill_rect
+    mov esi, [thm_accent]
+    call gfx_rect_outline
+    pop ebx
+    pop eax
+    add eax, 5
+    add ebx, 2
+    mov esi, str_tb_dl
+    mov edi, [thm_accent]
+    call gfx_draw_string
+    add eax, 24
+    push eax
+    mov eax, [async_net_active_cnt]
+    cmp eax, 9
+    jbe .dl_d1
+    mov eax, 9
+.dl_d1:
+    add al, '0'
+    mov [tb_dl_cnt], al
+    pop eax
+    mov esi, tb_dl_cnt
+    mov edi, [thm_panel_fg]
+    call gfx_draw_string
+    pop eax
+.tb_no_dl:
     mov ebx, [tb_y]
     add ebx, 3
     mov ecx, TRAY_W
@@ -4140,6 +4179,8 @@ str_tr_neo:         db "NEO", 0
 str_tr_cyb:         db "CYB", 0
 str_tr_95:          db "95 ", 0
 str_tr_syn:         db "SYN", 0
+str_tb_dl:          db "DL:", 0
+tb_dl_cnt:          db "0", 0
 str_side_hackos:    db "HACKOS", 0
 str_side_95:        db "95", 0
 str_sep:            db "-", 0

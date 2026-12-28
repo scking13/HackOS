@@ -2995,13 +2995,50 @@ cmd_diskinfo:
     ret
 
 cmd_mount:
+    ; Accept "usb0".."usb3" or "us0".."us3" or numeric slot "0".."7"
+    cmp dword [esi], 'usb0'
+    je .m_usb
+    cmp byte [esi], 'u'
+    jne .m_num
+    cmp byte [esi + 1], 's'
+    jne .m_num
+    mov al, [esi + 2]
+    cmp al, 'b'
+    jne .m_us_n
+    mov al, [esi + 3]
+.m_us_n:
+    sub al, '0'
+    cmp al, 3
+    ja .m_usage
+    mov bl, al
+    xor ecx, ecx
+.m_uf:
+    movzx edx, byte [ata_drive_count]
+    cmp ecx, edx
+    jae .m_usage
+    imul edi, ecx, ATA_DRV_SZ
+    add edi, ata_drive_table
+    cmp byte [edi + AD_TYPE], ATA_TYPE_USB_MSC
+    jne .m_unx
+    cmp [edi + AD_ROLE], bl
+    jne .m_unx
+    mov eax, ecx
+    jmp .m_go
+.m_unx:
+    inc ecx
+    jmp .m_uf
+.m_usb:
+    mov al, '0'
+    jmp .m_us_n
+.m_num:
     mov al, [esi]
     cmp al, '0'
     jb .m_usage
-    cmp al, '3'
+    cmp al, '7'
     ja .m_usage
     sub al, '0'
     movzx eax, al
+.m_go:
     call disk_mgr_mount_drive
     pushfd
     mov esi, dm_status_buf
@@ -3017,6 +3054,182 @@ cmd_mount:
     mov al, 3
     call term_print
     ret
+
+cmd_lsusb:
+    pushad
+    mov esi, str_lsusb_hdr
+    mov al, 3
+    call term_print
+    movzx ecx, byte [usb_ctrl_cnt]
+    test ecx, ecx
+    jz .lu_none
+    xor ebx, ebx
+.lu_cl:
+    cmp bl, [usb_ctrl_cnt]
+    jae .lu_devs
+    mov eax, ebx
+    shl eax, 5
+    lea ebp, [USB_CTRLS_ADDR + eax]
+    mov edi, term_tmp_line
+    mov esi, str_lu_uhci
+    cmp byte [ebp + UC_IS_EHCI], 1
+    jne .lu_ct
+    mov esi, str_lu_ehci
+.lu_ct:
+    call copy_z_adv
+    movzx eax, word [ebp + UC_VID]
+    call lu_hex16_adv
+    mov byte [edi], ':'
+    inc edi
+    movzx eax, word [ebp + UC_PID]
+    call lu_hex16_adv
+    mov word [edi], ' @'
+    add edi, 2
+    mov byte [edi], ' '
+    inc edi
+    movzx eax, byte [ebp + UC_BUS]
+    call lu_dec_adv
+    mov byte [edi], ':'
+    inc edi
+    movzx eax, byte [ebp + UC_SLOT]
+    call lu_dec_adv
+    mov byte [edi], '.'
+    inc edi
+    movzx eax, byte [ebp + UC_FUNC]
+    call lu_dec_adv
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    mov al, 1
+    call term_print
+    inc ebx
+    jmp .lu_cl
+
+.lu_devs:
+    movzx ecx, byte [usb_dev_cnt]
+    test ecx, ecx
+    jz .lu_nodev
+    xor ebx, ebx
+.lu_dl:
+    cmp ebx, USB_MAX_DEVS
+    jae .lu_done
+    mov eax, ebx
+    call usb_get_dev
+    jnc .lu_dnx
+    mov ebp, esi
+    mov edi, term_tmp_line
+    mov esi, str_lu_dev
+    call copy_z_adv
+    mov eax, ebx
+    call lu_dec_adv
+    mov word [edi], ': '
+    add edi, 2
+    movzx eax, word [ebp + UD_VID]
+    call lu_hex16_adv
+    mov byte [edi], ':'
+    inc edi
+    movzx eax, word [ebp + UD_PID]
+    call lu_hex16_adv
+    mov byte [edi], ' '
+    inc edi
+    mov esi, str_lu_fs
+    cmp byte [ebp + UD_LOW_SPEED], 1
+    jne .lu_sp
+    mov esi, str_lu_ls
+.lu_sp:
+    call copy_z_adv
+    movzx eax, byte [ebp + UD_KIND]
+    mov esi, str_lu_unk
+    cmp al, USB_KIND_MSC
+    jne .k2
+    mov esi, str_lu_msc
+    jmp .kp
+.k2:
+    cmp al, USB_KIND_HID_KBD
+    jne .k3
+    mov esi, str_lu_kbd
+    jmp .kp
+.k3:
+    cmp al, USB_KIND_HID_MOUSE
+    jne .k4
+    mov esi, str_lu_mou
+    jmp .kp
+.k4:
+    cmp al, USB_KIND_HID_PAD
+    jne .k5
+    mov esi, str_lu_pad
+    jmp .kp
+.k5:
+    cmp al, USB_KIND_BT_HCI
+    jne .kp
+    mov esi, str_lu_bt
+.kp:
+    call copy_z_adv
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    mov al, 2
+    call term_print
+.lu_dnx:
+    inc ebx
+    jmp .lu_dl
+
+.lu_nodev:
+    mov esi, str_lu_nodev
+    mov al, 1
+    call term_print
+    jmp .lu_done
+.lu_none:
+    mov esi, str_lu_none
+    mov al, 4
+    call term_print
+.lu_done:
+    popad
+    ret
+
+lu_hex16_adv:
+    push eax
+    push ebx
+    push ecx
+    mov ecx, 4
+.lh_l:
+    rol ax, 4
+    movzx ebx, ax
+    and ebx, 0x0F
+    mov bl, [hex_chars + ebx]
+    mov [edi], bl
+    inc edi
+    dec ecx
+    jnz .lh_l
+    pop ecx
+    pop ebx
+    pop eax
+    ret
+
+lu_dec_adv:
+    call fmt_dec
+.ld_a:
+    cmp byte [edi], 0
+    je .ld_d
+    inc edi
+    jmp .ld_a
+.ld_d:
+    ret
+
+str_c_lsusb:    db "lsusb", 0
+str_h_lsusb:    db "List USB controllers & devices", 0
+str_lsusb_hdr:  db "USB Bus (UHCI/EHCI):", 0
+str_lu_uhci:    db "  UHCI ", 0
+str_lu_ehci:    db "  EHCI ", 0
+str_lu_dev:     db "  Dev ", 0
+str_lu_fs:      db "FS ", 0
+str_lu_ls:      db "LS ", 0
+str_lu_unk:     db "Unknown", 0
+str_lu_msc:     db "Mass Storage (BOT/SCSI)", 0
+str_lu_kbd:     db "HID Keyboard", 0
+str_lu_mou:     db "HID Mouse", 0
+str_lu_pad:     db "HID Gamepad", 0
+str_lu_bt:      db "Bluetooth HCI", 0
+str_lu_nodev:   db "  (no USB devices attached)", 0
+str_lu_none:    db "  (no USB host controllers found)", 0
 
 cmd_ota:
     call ota_cmd_term
@@ -4873,6 +5086,7 @@ term_cmd_table:
     dd str_c_edit,    cmd_edit,      str_h_edit
     dd str_c_disk,    cmd_diskinfo,  str_h_disk
     dd str_c_lsblk,   cmd_diskinfo,  str_h_lsblk
+    dd str_c_lsusb,   cmd_lsusb,     str_h_lsusb
     dd str_c_mount,   cmd_mount,     str_h_mount
     dd str_c_ota,     cmd_ota,       str_h_ota
     dd str_c_fmt,     cmd_format,    str_h_fmt

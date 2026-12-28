@@ -688,6 +688,7 @@ vmm_kalloc:
     push edx
     push esi
     push edi
+    call sched_lock
     cmp byte [vmm_enabled], 1
     jne .ka_fail
     test eax, eax
@@ -773,6 +774,7 @@ vmm_kalloc:
     shl ecx, 12
     call vmm_kfree
 .ka_fail:
+    call sched_unlock
     pop edi
     pop esi
     pop edx
@@ -783,6 +785,7 @@ vmm_kalloc:
     ret
 
 .ka_ok:
+    call sched_unlock
     mov eax, [ka_start]
     shl eax, 12
     add eax, KVMM_BASE
@@ -797,6 +800,7 @@ vmm_kalloc:
 ; vmm_kfree: EAX = KVMM virtual address, ECX = size in bytes
 vmm_kfree:
     pushad
+    call sched_lock
     cmp byte [vmm_enabled], 1
     jne .kf_d
     cmp eax, KVMM_BASE
@@ -850,6 +854,7 @@ vmm_kfree:
     dec ecx
     jmp .kf_l
 .kf_d:
+    call sched_unlock
     popad
     ret
 

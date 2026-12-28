@@ -42,6 +42,8 @@
 ;   0x007D8000 - 0x007FFFFF           TLS 1.3 staging/transcript/record buffers
 ;   0x00880000 - 0x0089FFFF  (128 KB) Gemini AI chat transcript & JSON buffer
 ;   0x008A0000 - 0x008CFFFF  (192 KB) Notepad text/clip/undo buffers
+;   0x00900000 - 0x0090FFFF  (64 KB)  Kernel USB UHCI DMA slab + MSC bounce
+;   0x00910000 - 0x00913FFF  (16 KB)  Kernel USB controller/device/HID/MSC state
 ;   0x00980000 - 0x00A3FFFF  (768 KB) Inline image download/decode workspace
 ;   0x00A80000 - 0x00B7FFFF  (1 MB)   Pristine /BOOT/KERNEL.LZ4 copy (HDD inst)
 ;   0x00B80000 - 0x00B87FFF  (32 KB)  PMM page-frame bitmap (covers up to 1 GB)
@@ -50,6 +52,8 @@
 ;   0x00C30000 - 0x00C30FFF  (4 KB)   Ring-3 read-only HackABI/syscall page
 ;   0x00C31000 - 0x00C31FFF  (4 KB)   32-bit TSS + relocated 6-entry GDT
 ;   0x00C32000 - 0x00C3FFFF  (56 KB)  Per-process Ring-3 ProcCtx table
+;   0x00C52000 - 0x00C53FFF  (8 KB)   Multi-socket TCP TCB table
+;   0x00C54000 - 0x00C57FFF  (16 KB)  Async HTTP/TLS worker job queue table
 ;   0x00CC0000 - 0x00CFFFF0  (256 KB) 32-bit Kernel Stack (ESP=0x00CFFFF0)
 ;   0x00D00000 - 0x00E8FFFF           Greenhouse, Calendar v2, SSH-2 buffers
 ;   0x01000000 - 0x010AFFFF           Paintbrush undo/fill/BMP buffers
@@ -65,7 +69,7 @@
 ;   0x07000000 - RAM_END              PMM allocatable physical pages (Ring 3)
 ; ============================================================================
 
-%define HACKOS_VERSION "v0.20.1"
+%define HACKOS_VERSION "v0.21.0"
 
 FONT_ADDR          equ 0x00005000
 VBE_INFO_ADDR      equ 0x00006000
@@ -128,6 +132,8 @@ NOTE_MAX           equ 65536
 KERNEL_CLEAN_COPY  equ 0x00A80000    ; 1 MB pristine /BOOT/KERNEL.LZ4 copy
 
 IMG_RAW_BUF        equ 0x00980000
+USB_DMA_BASE       equ 0x00900000    ; 64 KB aligned: 4x8 KB UHCI + 32 KB MSC bounce
+USB_STATE_BASE     equ 0x00910000    ; 16 KB USB ctrl/dev/HID/MSC state tables
 IMG_BODY_BUF       equ 0x009C0000
 IMG_WORK_BUF       equ 0x00A00000
 IMG_CACHE_PIXELS   equ 0x04A00000    ; 4 MB (16 slots x 256 KB)
@@ -143,6 +149,7 @@ VMM_KVPT_BASE      equ 0x00C40000    ; 64 KB (16 PTs mapping KVMM_BASE 64 MB)
 KVMM_BITMAP_ADDR   equ 0x00C50000    ; 4 KB dynamic KVMM page bitmap
 SCHED_TCB_BASE     equ 0x00C51000    ; 4 KB preemptive thread control blocks
 TCP_SOCK_TABLE     equ 0x00C52000    ; 4 KB multi-socket TCP TCB table
+ASYNC_NET_BASE     equ 0x00C54000    ; 16 KB async HTTP/TLS worker job table
 KVMM_BASE          equ 0x20000000    ; 64 MB dynamic kernel virtual arena
 KVMM_PAGES         equ 16384         ; 64 MB / 4 KB
 

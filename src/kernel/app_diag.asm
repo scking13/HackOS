@@ -812,6 +812,52 @@ draw_diag_overview:
 .os_mc_ok:
     call gfx_draw_string_trunc
 
+    ; v0.21 telemetry below OTA box (USB devs/ctrls, Dirty/Full blits, Async jobs)
+    mov edi, dm_line_buf
+    mov esi, str_do_usb
+    call copy_z_adv
+    movzx eax, byte [usb_dev_cnt]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov byte [edi], '/'
+    inc edi
+    movzx eax, byte [usb_ctrl_cnt]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov esi, str_do_blit
+    call copy_z_adv
+    mov eax, [gfx_dirty_blits]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov byte [edi], '/'
+    inc edi
+    mov eax, [gfx_full_blits]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov esi, str_do_async
+    call copy_z_adv
+    mov eax, [async_net_total_done]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov byte [edi], 0
+    mov eax, [cli_x]
+    add eax, 16
+    mov ebx, [cli_y]
+    add ebx, 422
+    mov esi, dm_line_buf
+    mov edi, [thm_panel_fg]
+    call gfx_draw_string
+
     popad
     ret
 
@@ -1711,6 +1757,9 @@ str_dt_pci:     db "PCI Bus", 0
 str_dt_btn:     db "Buttons", 0
 str_dt_dsk:     db "Disks", 0
 str_do_disk:    db "Disks:", 0
+str_do_usb:     db "USB: ", 0
+str_do_blit:    db "  Blit(D/F): ", 0
+str_do_async:   db "  Async: ", 0
 str_do_d_cnt:   db " connected  |  ", 0
 str_do_d_mnt:   db "Mounted ", 0
 str_do_d_op:    db " (", 0

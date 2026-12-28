@@ -250,7 +250,41 @@ typedef struct {
     void     (*sched_yield)(void);                                           /* 57 */
     void     (*ui_set_cursor)(uint32_t cursor_id);                           /* 58 */
     int      (*key_is_down)(uint32_t scancode);                              /* 59 */
+
+    /* --- HackABI v3 (entries 60..63, appended) --- */
+    int      (*http_async_start)(const HackHttpReq *req);                    /* 60 */
+    int      (*http_async_poll)(int job_id, HackHttpResp *resp);             /* 61 */
+    int      (*http_async_cancel)(int job_id);                               /* 62 */
+    int      (*usb_ctl)(uint32_t op, void *arg);                             /* 63 */
 } HackABI;
+
+/* Shared kernel USB ABI ops (HackABI v3 entry 63) */
+#define USB_CTL_COUNTS      0u
+#define USB_CTL_GET_DEV     1u
+#define USB_CTL_CTRL_XFER   2u
+#define USB_CTL_BULK_XFER   3u
+#define USB_CTL_RESCAN      4u
+
+typedef struct {
+    uint8_t  present;
+    uint8_t  ctrl_idx;
+    uint8_t  port;
+    uint8_t  addr;
+    uint8_t  low_speed;
+    uint8_t  kind;       /* 0=unknown, 1=MSC, 2=HID Kbd, 3=HID Mouse, 4=HID Pad, 5=BT HCI */
+    uint8_t  mps0;
+    uint8_t  cfg_val;
+    uint16_t vid;
+    uint16_t pid;
+    uint8_t  ep_in;
+    uint8_t  ep_in_mps;
+    uint8_t  ep_out;
+    uint8_t  ep_out_mps;
+    uint8_t  ep_intr;
+    uint8_t  ep_intr_mps;
+    uint8_t  dev_class;
+    uint8_t  dev_subclass;
+} HackUsbDevInfo;
 
 /* Package entry points */
 /* CLI: int app_main(const HackABI *os, int argc, char **argv); */

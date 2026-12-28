@@ -1752,6 +1752,12 @@ gfx_present_dirty:
     jle .pd_rst
     cmp edx, 0
     jle .pd_rst
+    inc dword [gfx_dirty_blits]
+    push eax
+    mov eax, ecx
+    imul eax, edx
+    add [gfx_dirty_pixels], eax
+    pop eax
     mov esi, ebx
     imul esi, [bb_pitch]
     lea esi, [esi + eax*4 + BACKBUF_ADDR]
@@ -1760,6 +1766,10 @@ gfx_present_dirty:
     cmp byte [boot_splash_done], 1
     jne .pd_rst
     call gfx_cursor_draw_fb
+    mov eax, [mouse_x]
+    mov [prev_cur_x], eax
+    mov eax, [mouse_y]
+    mov [prev_cur_y], eax
 .pd_rst:
     call gfx_reset_dirty
 .pd_done:
@@ -1771,6 +1781,10 @@ gfx_present_dirty:
 ; ----------------------------------------------------------------------------
 gfx_present_full:
     pushad
+    inc dword [gfx_full_blits]
+    mov eax, [screen_w]
+    imul eax, [screen_h]
+    add [gfx_full_pixels], eax
     xor eax, eax
     xor ebx, ebx
     mov ecx, [screen_w]
@@ -2394,5 +2408,9 @@ gfx_dirty_x1:     dd 0
 gfx_dirty_y1:     dd 0
 gfx_dirty_x2:     dd 0
 gfx_dirty_y2:     dd 0
+gfx_dirty_blits:  dd 0
+gfx_full_blits:   dd 0
+gfx_dirty_pixels: dd 0
+gfx_full_pixels:  dd 0
 ui_cursor_shape:  db 0
 boot_splash_done: db 0

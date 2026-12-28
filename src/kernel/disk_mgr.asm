@@ -111,7 +111,13 @@ dm_fmt_drive_tag:
     add esi, ata_drive_table
     cmp byte [esi + AD_TYPE], ATA_TYPE_ATAPI
     je .cd
+    cmp byte [esi + AD_TYPE], ATA_TYPE_USB_MSC
+    je .usb
     mov word [edi], 'hd'
+    jmp .num
+.usb:
+    mov word [edi], 'us'
+    mov al, [esi + AD_ROLE]
     jmp .num
 .cd:
     mov word [edi], 'cd'
@@ -608,7 +614,10 @@ disk_mgr_mount_drive:
     imul esi, eax, ATA_DRV_SZ
     add esi, ata_drive_table
     cmp byte [esi + AD_TYPE], ATA_TYPE_HDD
+    je .dm_mnt_ok
+    cmp byte [esi + AD_TYPE], ATA_TYPE_USB_MSC
     jne .bad_atapi
+.dm_mnt_ok:
 
     mov [dm_act_idx], eax
     mov al, [fs_mounted]

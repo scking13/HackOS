@@ -27,12 +27,13 @@ ATA_SR_DF           equ 0x20
 ATA_SR_DRDY         equ 0x40
 ATA_SR_BSY          equ 0x80
 
-ATA_MAX_DRIVES      equ 4
+ATA_MAX_DRIVES      equ 8
 ATA_DRV_SZ          equ 128
 
 ATA_TYPE_NONE       equ 0
 ATA_TYPE_HDD        equ 1
 ATA_TYPE_ATAPI      equ 2
+ATA_TYPE_USB_MSC    equ 3
 
 ATA_FLG_LBA48       equ 0x01
 ATA_FLG_DMA_CAP     equ 0x02
@@ -403,7 +404,29 @@ ata_select_drive:
     imul esi, eax, ATA_DRV_SZ
     add esi, ata_drive_table
     cmp byte [esi + AD_TYPE], ATA_TYPE_HDD
+    je .sel_ok
+    cmp byte [esi + AD_TYPE], ATA_TYPE_USB_MSC
     jne .fail
+    mov [ata_cur_drive], al
+    mov [ata_cur_ptr], esi
+    mov eax, [esi + AD_SECTORS]
+    mov [ata_sectors], eax
+    mov eax, [esi + AD_SIZE_MB]
+    mov [ata_size_mb], eax
+    mov byte [ata_dma_active], 0
+    mov byte [ata_dma_cap], 0
+    mov byte [ata_lba48_active], 0
+    push esi
+    add esi, AD_MODEL
+    mov edi, ata_model_str
+    mov ecx, 40
+    rep movsb
+    pop esi
+    mov byte [ata_present], 1
+    popad
+    stc
+    ret
+.sel_ok:
     mov [ata_cur_drive], al
     mov [ata_cur_ptr], esi
     mov ax, [esi + AD_BASE]
@@ -1062,6 +1085,23 @@ ata_read_sectors:
     jz .ok_zero
     mov [ata_io_req_cnt], ecx
 
+    ; Dispatch USB Mass Storage drives transparently
+    mov esi, [ata_cur_ptr]
+    test esi, esi
+    jz .no_usb_r
+    cmp byte [esi + AD_TYPE], ATA_TYPE_USB_MSC
+    jne .no_usb_r
+    mov dl, [esi + AD_BASE]             ; usb_dev_idx
+    call usb_msc_read_sectors
+    jnc .fail
+    mov eax, [ata_io_req_cnt]
+    add [esi + AD_RD_SECS], eax
+    inc dword [esi + AD_IO_OPS]
+    popad
+    stc
+    ret
+.no_usb_r:
+
     ; Try fast Bus Master DMA path first (in <=128-sector chunks)
     cmp byte [ata_dma_active], 1
     jne .sec_loop
@@ -1187,6 +1227,23 @@ ata_write_sectors:
     test ecx, ecx
     jz .ok_zero
     mov [ata_io_req_cnt], ecx
+
+    ; Dispatch USB Mass Storage drives transparently
+    mov ebx, [ata_cur_ptr]
+    test ebx, ebx
+    jz .no_usb_w
+    cmp byte [ebx + AD_TYPE], ATA_TYPE_USB_MSC
+    jne .no_usb_w
+    mov dl, [ebx + AD_BASE]             ; usb_dev_idx
+    call usb_msc_write_sectors
+    jnc .fail
+    mov eax, [ata_io_req_cnt]
+    add [ebx + AD_WR_SECS], eax
+    inc dword [ebx + AD_IO_OPS]
+    popad
+    stc
+    ret
+.no_usb_w:
 
     ; Try fast Bus Master DMA write path first (in <=128-sector chunks)
     cmp byte [ata_dma_active], 1
@@ -1320,6 +1377,15 @@ ata_flush_cache:
     pushad
     cmp byte [ata_present], 1
     jne .fail
+    mov esi, [ata_cur_ptr]
+    test esi, esi
+    jz .no_usb_f
+    cmp byte [esi + AD_TYPE], ATA_TYPE_USB_MSC
+    jne .no_usb_f
+    popad
+    stc
+    ret
+.no_usb_f:
     call ata_wait_bsy
     jnc .fail
     mov dx, [ata_base]
@@ -1496,6 +1562,118 @@ ata_smart_query:
     cmp al, 0xFF
     je .done
     call ata_select_drive
+.done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
+; ata_register_usb_msc: EAX = total_sectors, EDX = usb_dev_idx, ESI = model
+;   Returns: CF=1, EAX = assigned ata_drive_table index (0..7)
+; ----------------------------------------------------------------------------
+ata_register_usb_msc:
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+
+    movzx ecx, byte [ata_drive_count]
+    cmp ecx, ATA_MAX_DRIVES
+    jae .fail
+    push ecx                            ; save drive slot
+    push eax                            ; save sectors
+    push edx                            ; save usb_dev_idx
+    push esi                            ; save model
+
+    imul edi, ecx, ATA_DRV_SZ
+    add edi, ata_drive_table
+    push edi
+    xor eax, eax
+    mov ecx, ATA_DRV_SZ / 4
+    rep stosd
+    pop edi
+
+    pop esi                             ; model
+    pop edx                             ; usb_dev_idx
+    pop eax                             ; sectors
+    pop ecx                             ; drive slot
+
+    mov [edi + AD_BASE], dx             ; store usb_dev_idx
+    mov byte [edi + AD_TYPE], ATA_TYPE_USB_MSC
+    mov byte [edi + AD_DRV_FLAGS], ATA_FLG_REMOVABLE
+    mov byte [edi + AD_CHANNEL], 2      ; USB bus tag
+    ; Assign USB unit number (0..3) by counting existing USB MSC drives
+    xor bl, bl
+    push ecx
+    xor ebx, ebx
+    push eax
+    xor eax, eax
+.cu:
+    cmp eax, ecx
+    jae .cu_d
+    push eax
+    imul eax, ATA_DRV_SZ
+    add eax, ata_drive_table
+    cmp byte [eax + AD_TYPE], ATA_TYPE_USB_MSC
+    jne .cu_n
+    inc bl
+.cu_n:
+    pop eax
+    inc eax
+    jmp .cu
+.cu_d:
+    pop eax
+    mov [edi + AD_ROLE], bl
+    pop ecx
+
+    mov [edi + AD_SECTORS], eax
+    shr eax, 11                         ; / 2048 -> MB
+    mov [edi + AD_SIZE_MB], eax
+    mov word [edi + AD_SEC_SIZE], 512
+
+    push edi
+    push ecx
+    add edi, AD_MODEL
+    mov ecx, 39
+    call sys_copy_bounded
+    pop ecx
+    pop edi
+
+    inc byte [ata_drive_count]
+    mov eax, ecx
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    stc
+    ret
+.fail:
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    clc
+    ret
+
+; ata_unregister_usb_msc: EAX = drive_slot (0..7)
+ata_unregister_usb_msc:
+    pushad
+    movzx ecx, byte [ata_drive_count]
+    cmp eax, ecx
+    jae .done
+    ; If FAT32 is currently mounted on this detached drive, fall back to hd0
+    cmp [fs_mounted_drive], al
+    jne .clr
+    mov byte [fs_mounted], 0
+    mov byte [fs_mounted_drive], 0xFF
+.clr:
+    imul edi, eax, ATA_DRV_SZ
+    add edi, ata_drive_table
+    xor eax, eax
+    mov ecx, ATA_DRV_SZ / 4
+    rep stosd
 .done:
     popad
     ret

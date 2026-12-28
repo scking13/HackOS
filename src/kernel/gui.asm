@@ -655,6 +655,8 @@ gui_handle_mouse:
     je .chk_drag_win
     imul esi, edx, WIN_STRUCT_SZ
     add esi, win_table
+    push dword [esi + WF_W]             ; save old_w
+    push dword [esi + WF_H]             ; save old_h
     test byte [resize_mode], 1
     jz .rz_h
     mov eax, [mouse_x]
@@ -694,7 +696,29 @@ gui_handle_mouse:
 .rz_hset:
     mov [esi + WF_H], eax
 .rz_done:
-    mov byte [gui_full_dirty], 1
+    pop edx                             ; old_h
+    pop ecx                             ; old_w
+    cmp ecx, [esi + WF_W]
+    jne .rz_dirty
+    cmp edx, [esi + WF_H]
+    je .done
+.rz_dirty:
+    mov eax, [esi + WF_X]
+    mov ebx, [esi + WF_Y]
+    sub eax, 2
+    sub ebx, 2
+    add ecx, 4
+    add edx, 4
+    call gui_mark_dirty_rect            ; old rect
+    mov eax, [esi + WF_X]
+    mov ebx, [esi + WF_Y]
+    mov ecx, [esi + WF_W]
+    mov edx, [esi + WF_H]
+    sub eax, 2
+    sub ebx, 2
+    add ecx, 4
+    add edx, 4
+    call gui_mark_dirty_rect            ; new rect
     jmp .done
 
 .chk_drag_win:
@@ -716,8 +740,6 @@ gui_handle_mouse:
     jle .dx_set
     mov eax, ecx
 .dx_set:
-    mov [esi + WF_X], eax
-
     mov ebx, [mouse_y]
     sub ebx, [drag_off_y]
     cmp ebx, 0
@@ -730,8 +752,33 @@ gui_handle_mouse:
     jle .dy_set
     mov ebx, ecx
 .dy_set:
+    cmp eax, [esi + WF_X]
+    jne .drag_moved
+    cmp ebx, [esi + WF_Y]
+    je .done
+.drag_moved:
+    push eax                            ; save new_x
+    push ebx                            ; save new_y
+    mov eax, [esi + WF_X]
+    mov ebx, [esi + WF_Y]
+    mov ecx, [esi + WF_W]
+    mov edx, [esi + WF_H]
+    sub eax, 2
+    sub ebx, 2
+    add ecx, 4
+    add edx, 4
+    call gui_mark_dirty_rect            ; old window rect
+    pop ebx
+    pop eax
+    mov [esi + WF_X], eax
     mov [esi + WF_Y], ebx
-    mov byte [gui_full_dirty], 1
+    mov ecx, [esi + WF_W]
+    mov edx, [esi + WF_H]
+    sub eax, 2
+    sub ebx, 2
+    add ecx, 4
+    add edx, 4
+    call gui_mark_dirty_rect            ; new window rect
     jmp .done
 
 .chk_paint_drag:
@@ -964,16 +1011,103 @@ win_toggle_maximize:
 ; ----------------------------------------------------------------------------
 ; gui_render_scene: Wallpaper -> Icons -> Windows -> Taskbar -> Menus -> Modal
 ; ----------------------------------------------------------------------------
+; Dirty-rectangle helper routines for partial GUI compositing (v0.21)
+gui_mark_dirty_rect:
+    pushfd
+    call gfx_mark_dirty
+    mov byte [gui_dirty_flag], 1
+    popfd
+    ret
+
+; EAX = win_id
+gui_mark_win_dirty:
+    pushad
+    cmp eax, WIN_COUNT
+    jae .mwd_done
+    imul esi, eax, WIN_STRUCT_SZ
+    add esi, win_table
+    cmp byte [esi + WF_STATE], 1
+    jne .mwd_done
+    mov eax, [esi + WF_X]
+    mov ebx, [esi + WF_Y]
+    mov ecx, [esi + WF_W]
+    mov edx, [esi + WF_H]
+    sub eax, 2
+    sub ebx, 2
+    add ecx, 4
+    add edx, 4
+    call gui_mark_dirty_rect
+.mwd_done:
+    popad
+    ret
+
+gui_mark_taskbar_dirty:
+    pushad
+    xor eax, eax
+    mov ebx, [screen_h]
+    sub ebx, TASKBAR_H
+    mov ecx, [screen_w]
+    mov edx, TASKBAR_H
+    call gui_mark_dirty_rect
+    popad
+    ret
+
 gui_render_scene:
     pushad
 
+    ; Determine if this is a partial dirty-rect pass
+    xor ebp, ebp                        ; EBP = 1 for partial dirty-rect pass
+    cmp byte [gui_full_dirty], 0
+    jne .rs_bg
+    cmp byte [gui_dirty_flag], 1
+    jne .rs_bg
+    cmp byte [gfx_dirty_valid], 1
+    jne .rs_bg
+    cmp byte [active_menu], MENU_NONE
+    jne .rs_bg
+    cmp byte [active_modal], DLG_NONE
+    jne .rs_bg
+    cmp byte [pen_cal_mode], 0
+    jne .rs_bg
+    mov ebp, 1
+
+    ; Skip wallpaper + desktop icons if dirty rect is inside taskbar only
+    mov eax, [screen_h]
+    sub eax, TASKBAR_H
+    cmp [gfx_dirty_y1], eax
+    jge .rs_wins
+
+    ; Skip wallpaper + desktop icons if topmost open window covers dirty rect
+    movzx edx, byte [z_order + WIN_COUNT - 1]
+    imul esi, edx, WIN_STRUCT_SZ
+    add esi, win_table
+    cmp byte [esi + WF_STATE], 1
+    jne .rs_bg
+    mov eax, [esi + WF_X]
+    cmp eax, [gfx_dirty_x1]
+    jg .rs_bg
+    mov eax, [esi + WF_Y]
+    cmp eax, [gfx_dirty_y1]
+    jg .rs_bg
+    mov eax, [esi + WF_X]
+    add eax, [esi + WF_W]
+    cmp eax, [gfx_dirty_x2]
+    jl .rs_bg
+    mov eax, [esi + WF_Y]
+    add eax, [esi + WF_H]
+    cmp eax, [gfx_dirty_y2]
+    jl .rs_bg
+    jmp .rs_wins
+
+.rs_bg:
     ; 1. Desktop Wallpaper + HUD watermark
     call gui_draw_wallpaper
 
     ; 2. Desktop Icons
     call gui_draw_desktop_icons
 
-    ; 3. Open Windows back-to-front
+.rs_wins:
+    ; 3. Open Windows back-to-front (cull non-intersecting windows on partial pass)
     xor ecx, ecx
 .wloop:
     movzx edx, byte [z_order + ecx]
@@ -981,6 +1115,22 @@ gui_render_scene:
     add esi, win_table
     cmp byte [esi + WF_STATE], 1
     jne .wnext
+    test ebp, ebp
+    jz .chk_act
+    ; Bounding-box intersection test vs [gfx_dirty_x1..x2, gfx_dirty_y1..y2]
+    mov eax, [esi + WF_X]
+    cmp eax, [gfx_dirty_x2]
+    jge .wnext
+    add eax, [esi + WF_W]
+    cmp eax, [gfx_dirty_x1]
+    jle .wnext
+    mov eax, [esi + WF_Y]
+    cmp eax, [gfx_dirty_y2]
+    jge .wnext
+    add eax, [esi + WF_H]
+    cmp eax, [gfx_dirty_y1]
+    jle .wnext
+.chk_act:
     xor edi, edi
     cmp ecx, WIN_COUNT - 1
     jne .draw_w
@@ -992,9 +1142,17 @@ gui_render_scene:
     cmp ecx, WIN_COUNT
     jb .wloop
 
-    ; 4. Bottom Windows 95 Taskbar
+    ; 4. Bottom Windows 95 Taskbar (skip if dirty rect strictly above taskbar)
+    test ebp, ebp
+    jz .rs_tb
+    mov eax, [screen_h]
+    sub eax, TASKBAR_H
+    cmp [gfx_dirty_y2], eax
+    jle .rs_menus
+.rs_tb:
     call draw_taskbar
 
+.rs_menus:
     ; 5. Open Start / Dropdown / Context Menus
     call gui_draw_menus
 
@@ -1923,6 +2081,7 @@ detect_cpu:
 ; State & Window Table
 ; ----------------------------------------------------------------------------
 gui_full_dirty:   db 1
+gui_dirty_flag:   db 0
 gui_cursor_dirty: db 0
 theme_id:         db 3                  ; 0=Cyber 95, 1=Classic 95, 2=Neon Synth, 3=Neo-Cyber
 

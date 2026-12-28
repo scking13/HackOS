@@ -713,6 +713,7 @@ net_arp_resolve:
     mov ecx, 42
     call net_tx_frame
 .arp_hlt:
+    call sched_yield
     hlt
     jmp .wait
 .fail:
@@ -1131,6 +1132,7 @@ tcp_connect:
     inc dword [tcp_seq]
 .sa_h:
     call ac97_poll
+    call sched_yield
     hlt
     jmp .wait_sa
 .fail:
@@ -1338,6 +1340,7 @@ tcp_recv_exact:
     cmp [pit_ticks], ebp
     jae .fail
     call ac97_poll
+    call sched_yield
     hlt
     jmp .rl
 .drain:
@@ -1397,6 +1400,7 @@ tcp_recv_some:
     cmp [pit_ticks], ebp
     jae .zero
     call ac97_poll
+    call sched_yield
     hlt
     jmp .rl
 .have:
@@ -3152,6 +3156,7 @@ net_dns_resolve:
     clc
     ret
 .dt_hlt:
+    call sched_yield
     hlt
     jmp .wait_dns
 

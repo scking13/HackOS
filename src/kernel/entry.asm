@@ -96,6 +96,7 @@ kernel_entry:
     call pkg_init
     call sched_init
     call sched_selftest
+    call async_net_init
     call ssh_load_hosts
     call gem_init
     call gh_init
@@ -112,6 +113,13 @@ kernel_entry:
     mov byte [gui_cursor_dirty], 0
 
     sti
+
+    ; Initialize USB host controllers & enumerate devices with PIT IRQs live
+    call usb_init
+    cmp byte [usb_dev_cnt], 0
+    je .after_usb_init
+    mov byte [gui_full_dirty], 1
+.after_usb_init:
 
     ; Auto-DHCP if wired e1000 present (QEMU), else probe Intel 2915ABG Wi-Fi
     cmp byte [nic_present], 1
@@ -145,6 +153,7 @@ kernel_entry:
 
 main_loop:
     call wacom_poll
+    call usb_poll
     call ac97_poll
     call h264_poll
     call hkav_poll
@@ -157,6 +166,8 @@ main_loop:
     jmp .after_net
 .chk_hkav_net:
     cmp byte [hkav_active], 1
+    je .after_net
+    cmp byte [async_net_busy], 1
     je .after_net
     call net_poll_idle
 .after_net:
@@ -219,17 +230,34 @@ main_loop:
     call gh_tick_1hz
     call perf_tick_1hz
     call iwi_tick_1hz
-    mov byte [gui_full_dirty], 1
+    call gui_mark_taskbar_dirty
+    mov eax, WIN_PERFMON
+    call gui_mark_win_dirty
+    mov eax, WIN_GREENHOUSE
+    call gui_mark_win_dirty
 
 .mouse_step:
     call gui_handle_mouse
 
     cmp byte [gui_full_dirty], 0
-    je .chk_cursor
+    jne .do_full_render
+    cmp byte [gui_dirty_flag], 0
+    jne .do_dirty_render
+    jmp .chk_cursor
+
+.do_full_render:
     mov byte [gui_full_dirty], 0
+    mov byte [gui_dirty_flag], 0
     mov byte [gui_cursor_dirty], 0
     call gui_render_scene
     call gfx_present_full
+    jmp .idle
+
+.do_dirty_render:
+    mov byte [gui_cursor_dirty], 0
+    call gui_render_scene
+    mov byte [gui_dirty_flag], 0
+    call gfx_present_dirty
     jmp .idle
 
 .chk_cursor:
@@ -278,6 +306,9 @@ main_loop:
 %include "src/kernel/img.asm"
 %include "src/kernel/app_web.asm"
 %include "src/kernel/ata.asm"
+%include "src/kernel/usb.asm"
+%include "src/kernel/usb_msc.asm"
+%include "src/kernel/usb_hid.asm"
 %include "src/kernel/fs.asm"
 %include "src/kernel/app_files.asm"
 %include "src/kernel/app_note.asm"
@@ -290,6 +321,7 @@ main_loop:
 %include "src/kernel/vmm.asm"
 %include "src/kernel/ring3.asm"
 %include "src/kernel/sched.asm"
+%include "src/kernel/async_net.asm"
 %include "src/kernel/pkg.asm"
 %include "src/kernel/ota.asm"
 %include "src/kernel/ui_kit.asm"

@@ -135,6 +135,11 @@ F_UI_PROG = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_int, ctypes.c_int, cty
 F_YIELD = ctypes.CFUNCTYPE(None)
 F_CURSOR = ctypes.CFUNCTYPE(None, ctypes.c_uint32)
 F_KEY_DOWN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint32)
+# HackABI v3 function pointer types
+F_HTTP_ASYNC_START = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+F_HTTP_ASYNC_POLL = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p)
+F_HTTP_ASYNC_CANCEL = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)
+F_USB_CTL = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p)
 
 
 class HackHttpReq(ctypes.Structure):
@@ -235,6 +240,11 @@ class HackABI(ctypes.Structure):
         ("sched_yield", F_YIELD),
         ("ui_set_cursor", F_CURSOR),
         ("key_is_down", F_KEY_DOWN),
+        # HackABI v3 (60..63)
+        ("http_async_start", F_HTTP_ASYNC_START),
+        ("http_async_poll", F_HTTP_ASYNC_POLL),
+        ("http_async_cancel", F_HTTP_ASYNC_CANCEL),
+        ("usb_ctl", F_USB_CTL),
     ]
 
 
@@ -269,8 +279,10 @@ class MockOS:
         self.stream_reqs = []
         self.abi = HackABI()
         self.abi.magic = 0x49424148
-        self.abi.version = 2
-        self.abi.count = 60
+        self.abi.version = 3
+        self.abi.count = 64
+        self.async_jobs = {}
+        self.async_next_id = 0
         self.cwd = "/"
         self.cursor_id = 0
         self.progress_events = []
@@ -344,6 +356,34 @@ class MockOS:
         a.sched_yield = self._k(F_YIELD(lambda: None))
         a.ui_set_cursor = self._k(F_CURSOR(lambda cid: setattr(self, "cursor_id", int(cid))))
         a.key_is_down = self._k(F_KEY_DOWN(lambda sc: 0))
+        a.http_async_start = self._k(F_HTTP_ASYNC_START(self._http_async_start))
+        a.http_async_poll = self._k(F_HTTP_ASYNC_POLL(self._http_async_poll))
+        a.http_async_cancel = self._k(F_HTTP_ASYNC_CANCEL(self._http_async_cancel))
+        a.usb_ctl = self._k(F_USB_CTL(lambda op, arg: 0 if op == 0 else -1))
+
+    def _http_async_start(self, req_ptr):
+        req = ctypes.cast(req_ptr, ctypes.POINTER(HackHttpReq)).contents
+        url = req.url if req.url else b""
+        jid = self.async_next_id
+        self.async_next_id += 1
+        self.async_jobs[jid] = {"url": url, "polls": 0}
+        return jid
+
+    def _http_async_poll(self, jid, resp_ptr):
+        job = self.async_jobs.get(jid)
+        if not job:
+            return -1
+        job["polls"] += 1
+        if job["polls"] < 2:
+            return 0  # simulate async in-flight poll!
+        del self.async_jobs[jid]
+        req = HackHttpReq(method=b"GET", url=job["url"], req_headers=None, req_body=None, req_body_len=0, flags=2)
+        rc = self._http_request(ctypes.byref(req), resp_ptr)
+        return 1 if rc >= 0 else -1
+
+    def _http_async_cancel(self, jid):
+        self.async_jobs.pop(jid, None)
+        return 0
 
     def _fs_chdir(self, path):
         if path:

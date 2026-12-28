@@ -325,8 +325,8 @@ sys_mem_stats:
 align 4
 hack_abi_table:
     db "HABI"                           ; +0x00 magic
-    dw 2                                ; +0x04 version
-    dw 60                               ; +0x06 count
+    dw 3                                ; +0x04 version
+    dw 64                               ; +0x06 count
     dd abi_ticks_ms                     ;  0
     dd abi_uptime_sec                   ;  1
     dd abi_rtc_get                      ;  2
@@ -388,6 +388,11 @@ hack_abi_table:
     dd abi_sched_yield                  ; 57
     dd abi_ui_set_cursor                ; 58
     dd abi_key_is_down                  ; 59
+    ; HackABI v3 entries (60..63)
+    dd abi_http_async_start             ; 60
+    dd abi_http_async_poll              ; 61
+    dd abi_http_async_cancel            ; 62
+    dd abi_usb_ctl                      ; 63
 
 ; --- System ---
 abi_ticks_ms:
@@ -482,7 +487,25 @@ abi_screen_info:
     ret
 
 abi_request_redraw:
+    push eax
+    push esi
+    cmp byte [active_menu], MENU_NONE
+    jne .rr_full
+    cmp byte [active_modal], DLG_NONE
+    jne .rr_full
+    movzx eax, byte [z_order + WIN_COUNT - 1]
+    imul esi, eax, WIN_STRUCT_SZ
+    add esi, win_table
+    cmp byte [esi + WF_STATE], 1
+    jne .rr_full
+    call gui_mark_win_dirty
+    pop esi
+    pop eax
+    ret
+.rr_full:
     mov byte [gui_full_dirty], 1
+    pop esi
+    pop eax
     ret
 
 ; abi_sys_info(u32 key)
@@ -1723,6 +1746,37 @@ abi_key_is_down:
 .ext:
     and eax, 0x7F
     movzx eax, byte [kbd_e0_down + eax]
+    ret
+
+; ============================================================================
+; HackABI v3 Handlers (entries 60..63)
+; ============================================================================
+abi_http_async_start:
+    push esi
+    mov esi, [esp + 8]
+    call async_http_start
+    pop esi
+    ret
+
+abi_http_async_poll:
+    push edi
+    mov eax, [esp + 8]
+    mov edi, [esp + 12]
+    call async_http_poll
+    pop edi
+    ret
+
+abi_http_async_cancel:
+    mov eax, [esp + 4]
+    call async_http_cancel
+    ret
+
+abi_usb_ctl:
+    push ebx
+    mov eax, [esp + 8]                  ; op
+    mov ebx, [esp + 12]                 ; arg
+    call usb_ctl_dispatch
+    pop ebx
     ret
 
 ; --- Heap & ABI State ---

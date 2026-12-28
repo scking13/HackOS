@@ -28,11 +28,15 @@ struct hackos_fetch_ctx {
     uint32_t req_body_len;
     bool   aborted;
     bool   locked;
+    int    async_id;
+    uint8_t *async_body;
+    char    *async_hdrs;
     struct hackos_fetch_ctx *r_next;
     struct hackos_fetch_ctx *r_prev;
 };
 
 static struct hackos_fetch_ctx *g_http_ring = NULL;
+static int g_async_inflight = 0;
 
 static bool hhf_init(lwc_string *scheme) {
     (void)scheme;
@@ -170,6 +174,7 @@ static void *hhf_setup(struct fetch *parent_fetch, nsurl *url,
     if (!c) return NULL;
     c->parent = parent_fetch;
     c->url = nsurl_ref(url);
+    c->async_id = -1;
     c->method = strdup(post_urlenc ? "POST" : "GET");
     if (post_urlenc) {
         c->req_body = strdup(post_urlenc);
@@ -207,22 +212,64 @@ static void *hhf_setup(struct fetch *parent_fetch, nsurl *url,
 }
 
 static bool hhf_start(void *ctx) {
-    (void)ctx;
+    struct hackos_fetch_ctx *c = (struct hackos_fetch_ctx *)ctx;
+    if (!c || c->aborted) return true;
+    /* Non-blocking submit on HackABI v3 hosts */
+    if (g_os && g_os->count >= 63u && g_os->http_async_start && g_os->http_async_poll) {
+        HackHttpReq req;
+        memset(&req, 0, sizeof(req));
+        req.method = c->method;
+        req.url = nsurl_access(c->url);
+        req.req_headers = c->req_headers;
+        req.req_body = c->req_body;
+        req.req_body_len = c->req_body_len;
+        req.flags = HTTP_F_NO_REDIRECT | HTTP_F_NO_PROGRESS;
+        int jid = g_os->http_async_start(&req);
+        if (jid >= 0) {
+            c->async_id = jid;
+            if (g_async_inflight == 0 && g_os->count >= 56u && g_os->progress_begin) {
+                g_os->progress_begin("NetSurf 3.11", nsurl_access(c->url), 0);
+            }
+            g_async_inflight++;
+        }
+    }
     return true;
+}
+
+static void _async_done_progress(void) {
+    if (g_async_inflight > 0) {
+        g_async_inflight--;
+        if (g_async_inflight == 0 && g_os && g_os->count >= 56u && g_os->progress_end) {
+            g_os->progress_end();
+        }
+    }
 }
 
 static void hhf_abort(void *ctx) {
     struct hackos_fetch_ctx *c = (struct hackos_fetch_ctx *)ctx;
-    if (c) c->aborted = true;
+    if (!c) return;
+    c->aborted = true;
+    if (c->async_id >= 0 && g_os && g_os->count >= 63u && g_os->http_async_cancel) {
+        g_os->http_async_cancel(c->async_id);
+        c->async_id = -1;
+        _async_done_progress();
+    }
 }
 
 static void hhf_free(void *ctx) {
     struct hackos_fetch_ctx *c = (struct hackos_fetch_ctx *)ctx;
     if (!c) return;
+    if (c->async_id >= 0 && g_os && g_os->count >= 63u && g_os->http_async_cancel) {
+        g_os->http_async_cancel(c->async_id);
+        c->async_id = -1;
+        _async_done_progress();
+    }
     if (c->url) nsurl_unref(c->url);
     free(c->method);
     free(c->req_headers);
     free(c->req_body);
+    free(c->async_body);
+    free(c->async_hdrs);
     free(c);
 }
 
@@ -422,12 +469,155 @@ static void _process_one(struct hackos_fetch_ctx *c) {
     free(body);
 }
 
+static void _finish_response(struct hackos_fetch_ctx *c, int rc, int status,
+                             uint8_t *body, uint32_t body_len,
+                             const char *ctype, char *location,
+                             char *resp_hdrs, uint32_t resp_hdrs_len) {
+    const char *url_str = nsurl_access(c->url);
+    if (rc < 0 && status == 0) {
+        fetch_msg m;
+        m.type = FETCH_ERROR;
+        m.data.error = "HTTP request failed";
+        _send_cb(c, &m);
+        return;
+    }
+
+    bool has_deflate_hdr = _hdr_value_contains_ci(resp_hdrs, resp_hdrs_len, "Content-Encoding:", "deflate");
+    uint8_t *inf_alloc = NULL;
+
+    if (body_len >= 18 && body[0] == 0x1Fu && body[1] == 0x8Bu && body[2] == 0x08u) {
+        size_t inf_len = 0;
+        inf_alloc = hackos_inflate_gzip(body, body_len, &inf_len);
+        if (inf_alloc) {
+            body = inf_alloc;
+            body_len = (uint32_t)inf_len;
+        }
+    } else if (has_deflate_hdr && body_len >= 2) {
+        size_t inf_len = 0;
+        inf_alloc = hackos_inflate_deflate(body, body_len, &inf_len);
+        if (inf_alloc) {
+            body = inf_alloc;
+            body_len = (uint32_t)inf_len;
+        }
+    }
+
+    fetch_set_http_code(c->parent, status > 0 ? status : 200);
+
+    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+        if (location[0] == '\0') {
+            _extract_html_redirect_href(body, body_len, location, 256);
+        }
+        if (location[0] != '\0') {
+            char lh[300];
+            snprintf(lh, sizeof(lh), "Location: %s", location);
+            _send_hdr_line(c, lh, strlen(lh));
+            if (!c->aborted) {
+                fetch_msg rm;
+                rm.type = FETCH_REDIRECT;
+                rm.data.redirect = location;
+                _send_cb(c, &rm);
+            }
+            free(inf_alloc);
+            return;
+        }
+    }
+
+    char sline[64];
+    snprintf(sline, sizeof(sline), "HTTP/1.1 %d OK", status > 0 ? status : 200);
+    _send_hdr_line(c, sline, strlen(sline));
+
+    if (resp_hdrs && resp_hdrs_len > 0) {
+        const char *p = resp_hdrs;
+        const char *end = resp_hdrs + resp_hdrs_len;
+        while (p < end && !c->aborted) {
+            const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+            size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+            while (llen > 0 && (p[llen - 1] == '\r' || p[llen - 1] == '\n')) llen--;
+            if (llen > 0 &&
+                !(llen >= 5  && strncasecmp(p, "HTTP/", 5) == 0) &&
+                !(llen >= 18 && strncasecmp(p, "Transfer-Encoding:", 18) == 0) &&
+                !(llen >= 17 && strncasecmp(p, "Content-Encoding:", 17) == 0) &&
+                !(llen >= 15 && strncasecmp(p, "Content-Length:", 15) == 0)) {
+                _send_hdr_line(c, p, llen);
+            }
+            if (!nl) break;
+            p = nl + 1;
+        }
+    }
+
+    if (!c->aborted) {
+        char clh[48];
+        snprintf(clh, sizeof(clh), "Content-Length: %u", (unsigned)body_len);
+        _send_hdr_line(c, clh, strlen(clh));
+    }
+
+    if (!c->aborted && !_has_header_prefix(resp_hdrs, resp_hdrs_len, "Content-Type:")) {
+        char ch[96];
+        const char *ct = (ctype && ctype[0]) ? ctype : _sniff_content_type(body, body_len, url_str);
+        snprintf(ch, sizeof(ch), "Content-Type: %s", ct);
+        _send_hdr_line(c, ch, strlen(ch));
+    }
+
+    uint32_t sent = 0;
+    while (sent < body_len && !c->aborted) {
+        uint32_t chunk = body_len - sent;
+        if (chunk > NS_DATA_CHUNK) chunk = NS_DATA_CHUNK;
+        fetch_msg dm;
+        dm.type = FETCH_DATA;
+        dm.data.header_or_data.buf = body + sent;
+        dm.data.header_or_data.len = chunk;
+        _send_cb(c, &dm);
+        sent += chunk;
+    }
+
+    if (!c->aborted) {
+        fetch_msg fm;
+        fm.type = FETCH_FINISHED;
+        _send_cb(c, &fm);
+    }
+
+    free(inf_alloc);
+}
+
 static void hhf_poll(lwc_string *scheme) {
     (void)scheme;
     if (!g_http_ring) return;
 
     struct hackos_fetch_ctx *c = g_http_ring;
     if (c->locked) return;
+
+    /* Non-blocking async path (HackABI v3) */
+    if (c->async_id >= 0 && g_os && g_os->count >= 63u && g_os->http_async_poll) {
+        if (!c->async_body) c->async_body = (uint8_t *)malloc(NS_HTTP_BODY_CAP);
+        if (!c->async_hdrs) c->async_hdrs = (char *)calloc(1, NS_HTTP_HDR_CAP);
+        if (c->async_body) {
+            HackHttpResp resp;
+            memset(&resp, 0, sizeof(resp));
+            resp.body_buf = c->async_body;
+            resp.body_cap = NS_HTTP_BODY_CAP;
+            resp.resp_headers_buf = c->async_hdrs;
+            resp.resp_headers_cap = c->async_hdrs ? NS_HTTP_HDR_CAP : 0;
+            int pr = g_os->http_async_poll(c->async_id, &resp);
+            if (pr == 0) {
+                /* Still downloading on worker thread: rotate ring so other jobs poll too */
+                if (c->r_next != c) g_http_ring = c->r_next;
+                return;
+            }
+            c->async_id = -1;
+            _async_done_progress();
+            RING_REMOVE(g_http_ring, c);
+            if (!c->aborted) {
+                _finish_response(c, pr > 0 ? (int)resp.body_len : -1,
+                                 resp.status, c->async_body, resp.body_len,
+                                 resp.content_type, resp.location,
+                                 c->async_hdrs, resp.resp_headers_len);
+            }
+            fetch_remove_from_queues(c->parent);
+            fetch_free(c->parent);
+            return;
+        }
+    }
+
     RING_REMOVE(g_http_ring, c);
 
     if (!c->aborted) {
