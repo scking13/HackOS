@@ -509,9 +509,25 @@ void a2dp_toggle_test_tone(A2dpState *a) {
     }
 }
 
+void a2dp_set_sys_audio(A2dpState *a, int enable) {
+    if (!a) return;
+    a->sys_audio_active = enable ? 1u : 0u;
+    if (enable) {
+        a->sys_audio_playing = 0u;
+        a->last_pace_ms = g_os->ticks_ms();
+        a->sample_acc = 0u;
+        alog(a, "SysAudio ON (%uHz -> BT speaker)", a->sample_rate);
+    } else {
+        a->sys_audio_playing = 0u;
+        alog(a, "SysAudio OFF (pkts=%u)", a->media_pkts);
+    }
+}
+
 void a2dp_stop(A2dpState *a) {
     if (!a) return;
     a->tone_active = 0u;
+    a->sys_audio_active = 0u;
+    a->sys_audio_playing = 0u;
     a->state = A2DP_IDLE;
 }
 
@@ -552,7 +568,8 @@ static void synth_stereo_arpeggio(A2dpState *a, int16_t *pcm_l, int16_t *pcm_r, 
 }
 
 void a2dp_poll(A2dpState *a, uint32_t now_ms) {
-    if (!a || !a->hci || a->state != A2DP_STREAMING || !a->tone_active) return;
+    if (!a || !a->hci || a->state != A2DP_STREAMING) return;
+    if (!a->tone_active && !a->sys_audio_active) return;
     if (a->sbc_frame_bytes == 0u || a->frames_per_pkt == 0u) return;
 
     uint32_t elapsed = now_ms - a->last_pace_ms;
@@ -563,11 +580,26 @@ void a2dp_poll(A2dpState *a, uint32_t now_ms) {
 
     uint32_t spf = (uint32_t)(a->sbc_frame.nblocks * a->sbc_frame.nsubbands);
     uint32_t spp = spf * (uint32_t)a->frames_per_pkt;
+    if (a->sample_acc > spp * 8u) a->sample_acc = spp * 8u;
 
     int burst = 0;
-    while (a->sample_acc >= spp && burst < 4) {
+    while (a->sample_acc >= spp && burst < 6) {
         if (a->hci->acl_credits <= 1u) break;
         a->sample_acc -= spp;
+
+        int use_sys = (!a->tone_active && a->sys_audio_active);
+        if (use_sys) {
+            int pulled = 0;
+            if (g_os && g_os->count >= 42u && g_os->audio_pull_pcm) {
+                pulled = g_os->audio_pull_pcm(a->pull_buf, spp);
+            }
+            if (pulled > 0) {
+                a->sys_audio_playing = 1u;
+            } else {
+                memset(a->pull_buf, 0, (size_t)spp * 2u * sizeof(int16_t));
+                a->sys_audio_playing = 0u;
+            }
+        }
 
         uint8_t pkt[680];
         /* 12-byte big-endian RTP header */
@@ -583,7 +615,15 @@ void a2dp_poll(A2dpState *a, uint32_t now_ms) {
         for (uint16_t f = 0; f < a->frames_per_pkt; f++) {
             int16_t pcml[SBC_MAX_SAMPLES];
             int16_t pcmr[SBC_MAX_SAMPLES];
-            synth_stereo_arpeggio(a, pcml, pcmr, (int)spf);
+            if (use_sys) {
+                const int16_t *src = a->pull_buf + (uint32_t)f * spf * 2u;
+                for (uint32_t i = 0; i < spf; i++) {
+                    pcml[i] = src[i * 2u];
+                    pcmr[i] = src[i * 2u + 1u];
+                }
+            } else {
+                synth_stereo_arpeggio(a, pcml, pcmr, (int)spf);
+            }
             if (sbc_encode(&a->sbc, pcml, 1, pcmr, 1, &a->sbc_frame,
                            pkt + off, (unsigned)(sizeof(pkt) - off)) != 0) {
                 return;

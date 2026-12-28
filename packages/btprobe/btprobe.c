@@ -1,11 +1,12 @@
 /*
- * HackOS 95 - BT Probe 95 v0.3.0 (Milestone 2: SSP Pairing, A2DP & SBC Audio)
+ * HackOS 95 - BT Probe 95 v0.4.0 (Milestone 3: System-Wide BT A2DP Audio Sink)
  *
- * Standalone Ring-0 C hpkg GUI application (zero kernel changes required).
+ * Standalone Ring-0 C hpkg GUI application.
  * - EHCI companion routing + 4 simultaneous UHCI BAR4 controllers
  * - Live USB port & hotplug watcher (*NEW* badge + auto HCI init)
  * - Bluetooth Classic Inquiry + SSP "Just Works" pairing + bt_keys.cfg bonding
  * - L2CAP + AVDTP 1.3 A2DP Source + Google libsbc stereo TestTone streamer
+ * - System-wide HackOS audio sink hook (Media Player, HKAV, Spotify, apps)
  */
 #include "hacklibc.h"
 #include "uhci.h"
@@ -36,6 +37,8 @@ typedef struct {
     int       last_scanning;
     uint8_t   last_conn_state;
     uint8_t   last_a2dp_state;
+    uint8_t   sink_registered;
+    uint8_t   last_sys_playing;
     uint32_t  last_media_pkts;
     uint32_t  last_poll_redraw;
     uint32_t  last_hp_poll;
@@ -43,6 +46,33 @@ typedef struct {
 } BtProbeApp;
 
 static BtProbeApp *g_app = NULL;
+
+static void on_bt_audio_poll(void *ctx, uint32_t ticks_ms) {
+    BtProbeApp *a = (BtProbeApp *)ctx;
+    if (!a) return;
+    hci_poll(&a->hci);
+    a2dp_poll(&a->a2dp, ticks_ms);
+}
+
+static void bt_set_sys_audio(BtProbeApp *a, int enable) {
+    if (!a) return;
+    if (enable) {
+        if (a->a2dp.state != A2DP_STREAMING) return;
+        if (g_os && g_os->count >= 42u && g_os->audio_set_sink) {
+            if (!a->sink_registered) {
+                g_os->audio_set_sink(a->a2dp.sample_rate, on_bt_audio_poll, a);
+                a->sink_registered = 1u;
+            }
+            a2dp_set_sys_audio(&a->a2dp, 1);
+        }
+    } else {
+        a2dp_set_sys_audio(&a->a2dp, 0);
+        if (a->sink_registered && g_os && g_os->count >= 42u && g_os->audio_set_sink) {
+            g_os->audio_set_sink(0u, NULL, NULL);
+        }
+        a->sink_registered = 0u;
+    }
+}
 
 static void app_log(void *user, const char *line) {
     BtProbeApp *a = (BtProbeApp *)user;
@@ -67,6 +97,9 @@ static void on_hci_acl_rx(void *user, uint16_t handle, uint8_t pb,
 static void on_hci_link(void *user, int ready, uint8_t reason) {
     BtProbeApp *a = (BtProbeApp *)user;
     if (!a) return;
+    if (!ready) {
+        bt_set_sys_audio(a, 0);
+    }
     a2dp_on_link(&a->a2dp, ready, reason);
     if (!ready) {
         snprintf(a->status, sizeof(a->status), "Disconnected (0x%02X)", reason);
@@ -76,6 +109,7 @@ static void on_hci_link(void *user, int ready, uint8_t reason) {
 }
 
 static void app_run_probe(BtProbeApp *a) {
+    bt_set_sys_audio(a, 0);
     a2dp_stop(&a->a2dp);
     if (a->hci.conn_state != HCI_CONN_IDLE) {
         (void)hci_disconnect(&a->hci);
@@ -93,7 +127,7 @@ static void app_run_probe(BtProbeApp *a) {
     a->usb_scroll = 0;
     a->selected_dev = 0;
 
-    app_log(a, "=== BT Probe 95 v0.3.0 ===");
+    app_log(a, "=== BT Probe 95 v0.4.0 ===");
     int rc = uhci_probe_and_attach(&a->uhci, app_log, a);
     if (rc != 0) {
         snprintf(a->status, sizeof(a->status), "No BT HCI yet - plug dongle in (live watch)");
@@ -146,6 +180,7 @@ static void app_toggle_connect(BtProbeApp *a) {
         return;
     }
     if (a->hci.conn_state != HCI_CONN_IDLE) {
+        bt_set_sys_audio(a, 0);
         a2dp_stop(&a->a2dp);
         (void)hci_disconnect(&a->hci);
         snprintf(a->status, sizeof(a->status), "Disconnecting...");
@@ -176,6 +211,21 @@ static void app_toggle_tone(BtProbeApp *a) {
              a->a2dp.tone_active ? "TestTone PLAYING -> speaker" : "TestTone stopped");
 }
 
+static void app_toggle_sys_audio(BtProbeApp *a) {
+    if (a->a2dp.state != A2DP_STREAMING) {
+        snprintf(a->status, sizeof(a->status), "Connect an A2DP speaker first");
+        return;
+    }
+    if (!g_os || g_os->count < 42u || !g_os->audio_set_sink) {
+        snprintf(a->status, sizeof(a->status), "Update HackOS kernel for SysAudio");
+        return;
+    }
+    bt_set_sys_audio(a, a->sink_registered ? 0 : 1);
+    snprintf(a->status, sizeof(a->status),
+             a->sink_registered ? "SysAudio ON -> HackOS routed to BT!"
+                                : "SysAudio OFF -> returned to AC'97");
+}
+
 static void app_save_log(BtProbeApp *a) {
     if (!g_os || !g_os->fs_write) {
         snprintf(a->status, sizeof(a->status), "HackFS write unavailable");
@@ -190,7 +240,7 @@ static void app_save_log(BtProbeApp *a) {
     size_t cap = 16384;
 
     pos += (size_t)snprintf(buf + pos, cap - pos,
-        "BT Probe 95 v0.3.0 Diagnostic Log\n"
+        "BT Probe 95 v0.4.0 Diagnostic Log\n"
         "Controllers: %d, USB Devices: %d, BT Dev Idx: %d, LastStage: %s LastTD: 0x%08X LastTok: 0x%08X\n",
         a->uhci.ctrl_count, a->uhci.dev_count, a->uhci.bt_dev_idx,
         a->uhci.last_fail_stage[0] ? a->uhci.last_fail_stage : "none",
@@ -230,10 +280,10 @@ static void app_save_log(BtProbeApp *a) {
     }
 
     pos += (size_t)snprintf(buf + pos, cap - pos,
-        "A2DP: %s | %uHz bp=%u fsz=%u fpp=%u pkts=%u tone=%u\n",
+        "A2DP: %s | %uHz bp=%u fsz=%u fpp=%u pkts=%u tone=%u sys=%u\n",
         a2dp_state_str(a->a2dp.state), a->a2dp.sample_rate, a->a2dp.sbc_bitpool,
         a->a2dp.sbc_frame_bytes, a->a2dp.frames_per_pkt, a->a2dp.media_pkts,
-        a->a2dp.tone_active);
+        a->a2dp.tone_active, a->a2dp.sys_audio_active);
 
     pos += (size_t)snprintf(buf + pos, cap - pos, "\n--- Log (%d lines) ---\n", a->log_count);
     for (int i = 0; i < a->log_count && pos + LOG_LINE_LEN + 2 < cap; i++) {
@@ -351,20 +401,21 @@ static void app_draw(uint32_t ctx, int cx, int cy, int cw, int ch) {
     g_os->gfx_fill_rect(cx, cy, cw, ch, bg);
 
     /* Compact toolbar (fits min_w = 540 cleanly) */
-    g_os->ui_draw_btn(8,   6, 48, 24, "Probe", 0);
-    g_os->ui_draw_btn(60,  6, 50, 24, "Watch", a->uhci.watching ? 1 : 0);
-    g_os->ui_draw_btn(114, 6, 48, 24, a->hci.scanning ? "Stop" : "Scan", a->hci.scanning ? 1 : 0);
-    g_os->ui_draw_btn(166, 6, 68, 24, (a->hci.conn_state != HCI_CONN_IDLE) ? "Disconn" : "Connect",
+    g_os->ui_draw_btn(6,   6, 44, 24, "Probe", 0);
+    g_os->ui_draw_btn(53,  6, 44, 24, "Watch", a->uhci.watching ? 1 : 0);
+    g_os->ui_draw_btn(100, 6, 42, 24, a->hci.scanning ? "Stop" : "Scan", a->hci.scanning ? 1 : 0);
+    g_os->ui_draw_btn(145, 6, 62, 24, (a->hci.conn_state != HCI_CONN_IDLE) ? "Disconn" : "Connect",
                       (a->hci.conn_state == HCI_CONN_READY) ? 1 : 0);
-    g_os->ui_draw_btn(238, 6, 72, 24, "TestTone", a->a2dp.tone_active ? 1 : 0);
-    g_os->ui_draw_btn(314, 6, 44, 24, "Save", 0);
+    g_os->ui_draw_btn(210, 6, 48, 24, "Tone", a->a2dp.tone_active ? 1 : 0);
+    g_os->ui_draw_btn(261, 6, 58, 24, "SysAud", a->sink_registered ? 1 : 0);
+    g_os->ui_draw_btn(322, 6, 40, 24, "Save", 0);
 
-    int tab3_x = cw - 48;
-    int tab2_x = tab3_x - 38;
-    int tab1_x = tab2_x - 44;
-    g_os->ui_draw_btn(tab1_x, 6, 40, 24, "USB", a->tab == 0 ? 1 : 0);
-    g_os->ui_draw_btn(tab2_x, 6, 34, 24, "BT",  a->tab == 1 ? 1 : 0);
-    g_os->ui_draw_btn(tab3_x, 6, 40, 24, "Log", a->tab == 2 ? 1 : 0);
+    int tab3_x = cw - 46;
+    int tab2_x = tab3_x - 36;
+    int tab1_x = tab2_x - 42;
+    g_os->ui_draw_btn(tab1_x, 6, 38, 24, "USB", a->tab == 0 ? 1 : 0);
+    g_os->ui_draw_btn(tab2_x, 6, 32, 24, "BT",  a->tab == 1 ? 1 : 0);
+    g_os->ui_draw_btn(tab3_x, 6, 38, 24, "Log", a->tab == 2 ? 1 : 0);
 
     /* Hardware & A2DP Info Card */
     g_os->ui_draw_panel(8, 36, cw - 16, 46);
@@ -393,12 +444,14 @@ static void app_draw(uint32_t ctx, int cx, int cy, int cw, int ch) {
     uint32_t line2_col = fg;
     if (a->a2dp.state == A2DP_STREAMING) {
         const char *mode = (a->a2dp.sbc_frame.mode == SBC_MODE_STEREO) ? "Stereo" : "JS/Mono";
+        const char *tag = a->a2dp.tone_active ? " [TONE]"
+                        : (a->a2dp.sys_audio_playing ? " [PLAYING]"
+                        : (a->sink_registered ? " [SYS AUDIO]" : ""));
         snprintf(line2, sizeof(line2),
                  "A2DP LIVE: %s | %u.%ukHz %s bp=%u | pkts=%u%s",
                  a->hci.peer_name,
                  a->a2dp.sample_rate / 1000u, (a->a2dp.sample_rate % 1000u) / 100u,
-                 mode, a->a2dp.sbc_bitpool, a->a2dp.media_pkts,
-                 a->a2dp.tone_active ? " [TONE]" : "");
+                 mode, a->a2dp.sbc_bitpool, a->a2dp.media_pkts, tag);
         line2_col = COL_NEW_GREEN;
     } else if (a->hci.conn_state != HCI_CONN_IDLE) {
         snprintf(line2, sizeof(line2), "Link: %s -> %s | A2DP: %s",
@@ -491,7 +544,7 @@ static void app_draw(uint32_t ctx, int cx, int cy, int cw, int ch) {
         }
     }
 
-    g_os->ui_draw_status_bar(a->status, "UHCI+A2DP v0.3.0");
+    g_os->ui_draw_status_bar(a->status, "UHCI+A2DP v0.4.0");
 }
 
 static void app_key(uint32_t ctx, uint32_t ch, uint32_t mods) {
@@ -506,6 +559,8 @@ static void app_key(uint32_t ctx, uint32_t ch, uint32_t mods) {
         app_toggle_connect(a);
     } else if (ch == 't' || ch == 'T') {
         app_toggle_tone(a);
+    } else if (ch == 'a' || ch == 'A') {
+        app_toggle_sys_audio(a);
     } else if (ch == 'r' || ch == 'R') {
         app_run_probe(a);
     } else if (ch == 'w' || ch == 'W') {
@@ -537,26 +592,28 @@ static void app_click(uint32_t ctx, int rx, int ry, uint32_t buttons) {
     if (!a) return;
 
     if (ry >= 6 && ry <= 30) {
-        int tab3_x = a->last_w - 48;
-        int tab2_x = tab3_x - 38;
-        int tab1_x = tab2_x - 44;
-        if (rx >= 8 && rx <= 56) {
+        int tab3_x = a->last_w - 46;
+        int tab2_x = tab3_x - 36;
+        int tab1_x = tab2_x - 42;
+        if (rx >= 6 && rx <= 50) {
             app_run_probe(a);
-        } else if (rx >= 60 && rx <= 110) {
+        } else if (rx >= 53 && rx <= 97) {
             app_watch_new(a);
-        } else if (rx >= 114 && rx <= 162) {
+        } else if (rx >= 100 && rx <= 142) {
             app_toggle_scan(a);
-        } else if (rx >= 166 && rx <= 234) {
+        } else if (rx >= 145 && rx <= 207) {
             app_toggle_connect(a);
-        } else if (rx >= 238 && rx <= 310) {
+        } else if (rx >= 210 && rx <= 258) {
             app_toggle_tone(a);
-        } else if (rx >= 314 && rx <= 358) {
+        } else if (rx >= 261 && rx <= 319) {
+            app_toggle_sys_audio(a);
+        } else if (rx >= 322 && rx <= 362) {
             app_save_log(a);
-        } else if (rx >= tab1_x && rx <= tab1_x + 40) {
+        } else if (rx >= tab1_x && rx <= tab1_x + 38) {
             a->tab = 0;
-        } else if (rx >= tab2_x && rx <= tab2_x + 34) {
+        } else if (rx >= tab2_x && rx <= tab2_x + 32) {
             a->tab = 1;
-        } else if (rx >= tab3_x && rx <= tab3_x + 40) {
+        } else if (rx >= tab3_x && rx <= tab3_x + 38) {
             a->tab = 2;
         } else {
             return;
@@ -611,10 +668,15 @@ static void app_poll(uint32_t ctx, uint32_t ticks_ms) {
     }
 
     int dirty = 0;
+    if (a->a2dp.state == A2DP_STREAMING && a->last_a2dp_state != A2DP_STREAMING) {
+        /* Milestone 3: auto-route system audio to BT speaker on A2DP LIVE */
+        bt_set_sys_audio(a, 1);
+    }
     if (a->hci.dev_count != a->last_dev_count ||
         a->hci.scanning != a->last_scanning ||
         a->hci.conn_state != a->last_conn_state ||
         a->a2dp.state != a->last_a2dp_state ||
+        a->a2dp.sys_audio_playing != a->last_sys_playing ||
         a->a2dp.media_pkts != a->last_media_pkts ||
         cur_names != prev_names) {
         dirty = 1;
@@ -622,11 +684,22 @@ static void app_poll(uint32_t ctx, uint32_t ticks_ms) {
         a->last_scanning = a->hci.scanning;
         a->last_conn_state = a->hci.conn_state;
         a->last_a2dp_state = a->a2dp.state;
+        a->last_sys_playing = a->a2dp.sys_audio_playing;
         a->last_media_pkts = a->a2dp.media_pkts;
         if (a->a2dp.state == A2DP_STREAMING) {
-            snprintf(a->status, sizeof(a->status),
-                     a->a2dp.tone_active ? "Streaming TestTone (%u pkts)" : "A2DP LIVE - click TestTone!",
-                     a->a2dp.media_pkts);
+            if (a->a2dp.tone_active) {
+                snprintf(a->status, sizeof(a->status),
+                         "Streaming TestTone (%u pkts)", a->a2dp.media_pkts);
+            } else if (a->a2dp.sys_audio_playing) {
+                snprintf(a->status, sizeof(a->status),
+                         "SysAudio PLAYING -> %s (%u pkts)", a->hci.peer_name, a->a2dp.media_pkts);
+            } else if (a->sink_registered) {
+                snprintf(a->status, sizeof(a->status),
+                         "SysAudio READY - play Media/Spotify!");
+            } else {
+                snprintf(a->status, sizeof(a->status),
+                         "A2DP LIVE - click Tone or SysAud!");
+            }
         } else if (a->hci.scanning) {
             snprintf(a->status, sizeof(a->status), "Scanning BT... (%d found)", a->hci.dev_count);
         } else if (a->hci.conn_state != HCI_CONN_IDLE) {
@@ -654,6 +727,7 @@ static void app_poll(uint32_t ctx, uint32_t ticks_ms) {
             dirty = 1;
         } else if (hp == 1) {
             if (a->uhci.bt_dev_idx < 0) {
+                bt_set_sys_audio(a, 0);
                 a2dp_stop(&a->a2dp);
                 memset(&a->hci, 0, sizeof(a->hci));
                 hci_set_callbacks(&a->hci, on_hci_acl_rx, a, on_hci_link, a);
@@ -676,6 +750,7 @@ static void app_poll(uint32_t ctx, uint32_t ticks_ms) {
 static void app_close(uint32_t ctx) {
     (void)ctx;
     if (!g_app) return;
+    bt_set_sys_audio(g_app, 0);
     a2dp_stop(&g_app->a2dp);
     if (g_app->hci.conn_state != HCI_CONN_IDLE) {
         (void)hci_disconnect(&g_app->hci);

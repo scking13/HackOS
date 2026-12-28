@@ -978,6 +978,8 @@ draw_client_media:
     mov edi, 0x0040F090
     cmp byte [ac97_present], 1
     je .hw_c
+    cmp byte [ac97_ext_sink], 1
+    je .hw_c
     mov edi, 0x00FFB800
 .hw_c:
     call gfx_draw_string_bold

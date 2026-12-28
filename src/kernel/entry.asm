@@ -428,6 +428,7 @@ barn_host:          resb 64
 hkav_cur_share:     resb 48
 hkav_cur_path:      resb 256
 hkav_req_buf:       resb 512
+hkav_meta_buf:      resb 256
 kbd_down:           resb 128
 kbd_e0_down:        resb 128
 assoc_tbl:          resb (16 * 32)

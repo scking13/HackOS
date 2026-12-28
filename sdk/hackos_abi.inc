@@ -5,7 +5,7 @@
 
 HABI_MAGIC              equ 0x49424148  ; "HABI"
 HABI_VERSION            equ 1
-HABI_COUNT              equ 40
+HABI_COUNT              equ 43
 
 ; HackABI table header + function pointer offsets
 ABI_MAGIC               equ 0x00
@@ -51,6 +51,9 @@ ABI_HTTP_GET            equ (8 + 36 * 4)
 ABI_SHA256              equ (8 + 37 * 4)
 ABI_SOUND_BEEP          equ (8 + 38 * 4)
 ABI_AUDIO_PLAY_MEM      equ (8 + 39 * 4)
+ABI_AUDIO_SET_SINK      equ (8 + 40 * 4)
+ABI_AUDIO_PULL_PCM      equ (8 + 41 * 4)
+ABI_AUDIO_CTL           equ (8 + 42 * 4)
 
 ; HackAppVTable offsets (passed to app_init)
 VT_ON_DRAW              equ 0

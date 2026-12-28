@@ -9,7 +9,23 @@
 
 #define HACK_ABI_MAGIC   0x49424148u  /* "HABI" */
 #define HACK_ABI_VERSION 1u
-#define HACK_ABI_COUNT   40u
+#define HACK_ABI_COUNT   43u
+
+/* audio_ctl commands (HackABI entry 42) */
+#define AUDIO_CTL_STOP          0u
+#define AUDIO_CTL_PAUSE         1u
+#define AUDIO_CTL_GET_STATUS    2u
+#define AUDIO_CTL_SET_VOL       3u
+#define AUDIO_CTL_STREAM_HKAV   4u
+#define AUDIO_CTL_GET_BARN_HOST 5u
+#define AUDIO_CTL_GET_META      6u
+
+typedef void (*HackAudioPollFn)(void *ctx, uint32_t ticks_ms);
+
+typedef struct {
+    const char *url;
+    const char *title;
+} HackAudioStreamReq;
 
 /* Theme color indices for abi->theme_color(idx) */
 enum {
@@ -159,6 +175,10 @@ typedef struct {
     void     (*sha256)(const void *data, uint32_t len, uint8_t out32[32]);   /* 37 */
     void     (*sound_beep)(uint32_t freq_hz, uint32_t dur_ms);               /* 38 */
     int      (*audio_play_mem)(const void *buf, uint32_t len);               /* 39 */
+    int      (*audio_set_sink)(uint32_t rate_hz, HackAudioPollFn poll_fn,
+                               void *ctx);                                   /* 40 */
+    int      (*audio_pull_pcm)(int16_t *dst_stereo, uint32_t frames);        /* 41 */
+    int      (*audio_ctl)(uint32_t cmd, uint32_t arg1, void *arg2);          /* 42 */
 } HackABI;
 
 /* Package entry points */

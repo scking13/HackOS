@@ -2290,6 +2290,18 @@ pkg_slot_close_common:
     call edi
     add esp, 4
 .clr:
+    ; Safety belt: unregister external audio sink if its callback lived in this slot
+    mov eax, [ac97_ext_poll_fn]
+    sub eax, [esi + PSL_BASE]
+    cmp eax, APP_SLOT_SZ
+    jae .no_sink_clr
+    push esi
+    xor eax, eax
+    xor ebx, ebx
+    xor ecx, ecx
+    call ac97_set_ext_sink
+    pop esi
+.no_sink_clr:
     mov byte [esi + PSL_ACTIVE], 0
     mov dword [esi + PSL_ON_DRAW], 0
     mov dword [esi + PSL_ON_POLL], 0

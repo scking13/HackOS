@@ -1641,7 +1641,7 @@ int uhci_hci_send_acl(UhciState *st, const uint8_t *acl, uint16_t len) {
         st->sim_media_pkts++;
         const uint8_t *sbc = p + 13;
         uint16_t sbc_len = (uint16_t)(l2_len - 13u);
-        if (st->sim_last_sbc_len == 0u && sbc_len >= 4u && sbc[0] == 0x9Cu) {
+        if (sbc_len >= 4u && sbc[0] == 0x9Cu) {
             if (sbc_len > sizeof(st->sim_last_sbc)) sbc_len = (uint16_t)sizeof(st->sim_last_sbc);
             memcpy(st->sim_last_sbc, sbc, sbc_len);
             st->sim_last_sbc_len = sbc_len;

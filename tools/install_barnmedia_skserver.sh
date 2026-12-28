@@ -49,8 +49,34 @@ echo "[4/4] Verifying local health endpoint..."
 sleep 1
 curl -fsS "http://127.0.0.1:${PORT}/ping"
 curl -fsS "http://127.0.0.1:${PORT}/web/ping" || true
+curl -fsS "http://127.0.0.1:${PORT}/spotify/ping" || true
 echo ""
+
+# Helper hook script for optional librespot Spotify Connect -> HackOS bridge
+sudo tee "${INSTALL_DIR}/librespot_event.sh" >/dev/null <<EOF
+#!/usr/bin/env bash
+EV="\${PLAYER_EVENT:-idle}"
+TITLE="\${NAME:-}"
+ARTIST="\${ARTISTS:-}"
+ALBUM="\${ALBUM:-}"
+DUR="\${DURATION_MS:-0}"
+DUR_SEC=\$(( DUR / 1000 ))
+curl -fsSG "http://127.0.0.1:${PORT}/spotify/event" \
+  --data-urlencode "ev=\${EV}" \
+  --data-urlencode "title=\${TITLE}" \
+  --data-urlencode "artist=\${ARTIST}" \
+  --data-urlencode "album=\${ALBUM}" \
+  --data-urlencode "dur=\${DUR_SEC}" >/dev/null 2>&1 || true
+EOF
+sudo chmod 755 "${INSTALL_DIR}/librespot_event.sh"
+
 echo "Optional: for full Chromium modern-web rendering in HackOS Browser [Mod], run:"
 echo "  python3 -m pip install playwright pillow && playwright install chromium"
 echo "  sudo systemctl restart barnmedia-stream.service"
+echo "Optional: for Spotify 95 full-track streaming, install yt-dlp:"
+echo "  python3 -m pip install -U yt-dlp"
+echo "Optional: for live Spotify Connect (Premium), run librespot with:"
+echo "  mkfifo /tmp/hackos_librespot.pcm"
+echo "  librespot --name 'HackOS X41' --backend pipe --device /tmp/hackos_librespot.pcm --onevent ${INSTALL_DIR}/librespot_event.sh"
+echo "Optional: link your Spotify Web API playlists at http://<skserver-ip>:${PORT}/spotify/auth"
 echo "Installed OK! On HackOS Terminal run: barn host <skserver-ip>:${PORT}"

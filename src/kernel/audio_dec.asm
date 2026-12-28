@@ -397,6 +397,14 @@ audio_open_mem:
     ; Update AC'97 hardware rate if supported, then compute 16.16 resample step
     mov eax, [audio_src_rate]
     call ac97_set_rate
+    call audio_update_resamp
+    popad
+    stc
+    ret
+
+; audio_update_resamp: recomputes 16.16 resample step from audio_src_rate & ac97_hw_rate
+audio_update_resamp:
+    pushad
     mov ecx, [ac97_hw_rate]
     test ecx, ecx
     jz .step_1
@@ -417,7 +425,6 @@ audio_open_mem:
     mov [audio_resamp_step], eax
     mov dword [audio_resamp_frac], 0
     popad
-    stc
     ret
 
 ; ----------------------------------------------------------------------------
@@ -559,7 +566,16 @@ media_fill_dma_buf:
     pop edi
 
 .vis_snap:
-    ; Snapshot 128 mono samples (stride 8) for live oscilloscope / EQ bars
+    ; Snapshot 128 mono samples for live oscilloscope / EQ bars
+    ; Guard stride against smaller Bluetooth pull buffers (128..1023 frames)
+    mov eax, [esp + 24]                 ; saved ECX = requested frames
+    cmp eax, 128
+    jb .vis_done
+    mov edx, 32                         ; stride 8 stereo frames (32 B)
+    cmp eax, 1024
+    jae .vis_go
+    mov edx, 4                          ; stride 1 stereo frame (4 B)
+.vis_go:
     mov esi, edi
     mov edi, media_vis_pcm
     mov ecx, 128
@@ -570,9 +586,10 @@ media_fill_dma_buf:
     sar eax, 1
     mov [edi], ax
     add edi, 2
-    add esi, 32                         ; stride 8 stereo frames (32 bytes)
+    add esi, edx
     dec ecx
     jnz .vis_l
+.vis_done:
 
     popad
     stc
@@ -2032,7 +2049,10 @@ BOOT_SND_VOICES equ 12
 sound_play_boot_ambient:
     pushad
     cmp byte [ac97_present], 1
+    je .bs_hw_ok
+    cmp byte [ac97_ext_sink], 1
     jne .bs_ret
+.bs_hw_ok:
     cmp byte [media_state], MEDIA_PLAYING
     je .bs_ret
     cmp byte [hkav_active], 1

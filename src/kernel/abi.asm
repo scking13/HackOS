@@ -310,13 +310,13 @@ sys_mem_stats:
     ret
 
 ; ============================================================================
-; HackABI v1 Jump Table ("HABI", version=1, count=40)
+; HackABI v1 Jump Table ("HABI", version=1, count=43)
 ; ============================================================================
 align 4
 hack_abi_table:
     db "HABI"                           ; +0x00 magic
     dw 1                                ; +0x04 version
-    dw 40                               ; +0x06 count
+    dw 43                               ; +0x06 count
     dd abi_ticks_ms                     ;  0
     dd abi_uptime_sec                   ;  1
     dd abi_rtc_get                      ;  2
@@ -357,6 +357,9 @@ hack_abi_table:
     dd abi_sha256                       ; 37
     dd abi_sound_beep                   ; 38
     dd abi_audio_play_mem               ; 39
+    dd abi_audio_set_sink               ; 40
+    dd abi_audio_pull_pcm               ; 41
+    dd abi_audio_ctl                    ; 42
 
 ; --- System ---
 abi_ticks_ms:
@@ -1147,6 +1150,7 @@ abi_audio_play_mem:
     jz .err
     test ecx, ecx
     jz .err
+    xor edx, edx
     call media_open_and_play_mem
     jnc .err
     xor eax, eax
@@ -1155,6 +1159,313 @@ abi_audio_play_mem:
     mov eax, -1
 .done:
     pop esi
+    pop ebp
+    ret
+
+; abi_audio_set_sink(u32 rate_hz, HackAudioPollFn poll_fn, void* ctx) -> int
+abi_audio_set_sink:
+    push ebp
+    mov ebp, esp
+    push ebx
+    mov eax, [ebp + 8]
+    mov ebx, [ebp + 12]
+    mov ecx, [ebp + 16]
+    call ac97_set_ext_sink
+    xor eax, eax
+    pop ebx
+    pop ebp
+    ret
+
+; abi_audio_pull_pcm(int16_t* dst_stereo, u32 frames) -> int frames_written
+abi_audio_pull_pcm:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    push edi
+
+    mov edi, [ebp + 8]                  ; dst_stereo
+    mov ecx, [ebp + 12]                 ; frames
+    test edi, edi
+    jz .zero
+    test ecx, ecx
+    jz .zero
+    cmp ecx, 2048
+    ja .zero
+    cmp byte [ac97_playing], 1
+    jne .zero
+
+    call media_fill_dma_buf
+    jc .filled
+
+    ; EOF handling matches ac97_poll .eof
+    call ac97_stop_stream
+    cmp byte [ac97_sys_sound], 1
+    jne .eof_m
+    mov byte [ac97_sys_sound], 0
+    mov dword [audio_total_frames], 0
+    mov dword [audio_play_frame], 0
+    jmp .zero
+.eof_m:
+    call media_on_eof
+.zero:
+    xor eax, eax
+    jmp .done
+
+.filled:
+    mov eax, ecx                        ; return frames_written
+    cmp byte [ac97_muted], 1
+    je .mute_it
+    mov ebx, [ac97_vol]
+    test ebx, ebx
+    jz .mute_it
+    cmp ebx, 31
+    jae .done                           ; full volume: skip scaling
+    inc ebx                             ; scale = (vol + 1) / 32
+    lea ecx, [eax * 2]                  ; int16 samples (L+R)
+.vol_l:
+    movsx edx, word [edi]
+    imul edx, ebx
+    sar edx, 5
+    mov [edi], dx
+    add edi, 2
+    dec ecx
+    jnz .vol_l
+    jmp .done
+.mute_it:
+    push eax
+    xor eax, eax
+    rep stosd
+    pop eax
+.done:
+    pop edi
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+; abi_audio_ctl(u32 cmd, u32 arg1, void* arg2) -> int
+abi_audio_ctl:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push esi
+    push edi
+
+    mov eax, [ebp + 8]                  ; cmd
+    mov ebx, [ebp + 12]                 ; arg1
+    mov edi, [ebp + 16]                 ; arg2
+
+    cmp eax, 0                          ; AUDIO_CTL_STOP
+    je .stop
+    cmp eax, 1                          ; AUDIO_CTL_PAUSE
+    je .pause
+    cmp eax, 2                          ; AUDIO_CTL_GET_STATUS
+    je .status
+    cmp eax, 3                          ; AUDIO_CTL_SET_VOL
+    je .set_vol
+    cmp eax, 4                          ; AUDIO_CTL_STREAM_HKAV
+    je .stream_hkav
+    cmp eax, 5                          ; AUDIO_CTL_GET_BARN_HOST
+    je .get_barn
+    cmp eax, 6                          ; AUDIO_CTL_GET_META
+    je .get_meta
+    mov eax, -1
+    jmp .done
+
+.stop:
+    call hkav_stop
+    call ac97_stop_stream
+    mov byte [media_state], MEDIA_STOPPED
+    mov byte [gui_full_dirty], 1
+    xor eax, eax
+    jmp .done
+
+.pause:
+    cmp byte [hkav_active], 1
+    jne .p_norm
+    cmp ebx, 2
+    je .p_hk_tog
+    cmp bl, [hkav_paused]
+    je .p_ret
+.p_hk_tog:
+    call hkav_toggle_pause
+    jmp .p_ret
+.p_norm:
+    cmp ebx, 2
+    jne .p_set
+    cmp byte [media_state], MEDIA_PLAYING
+    je .p_do_pause
+    cmp byte [media_state], MEDIA_PAUSED
+    je .p_do_resume
+    jmp .p_ret
+.p_set:
+    cmp ebx, 1
+    je .p_do_pause
+.p_do_resume:
+    cmp byte [media_state], MEDIA_PAUSED
+    jne .p_ret
+    mov byte [media_state], MEDIA_PLAYING
+    call ac97_start_stream
+    mov byte [gui_full_dirty], 1
+    jmp .p_ret
+.p_do_pause:
+    cmp byte [media_state], MEDIA_PLAYING
+    jne .p_ret
+    mov byte [media_state], MEDIA_PAUSED
+    call ac97_stop_stream
+    mov byte [gui_full_dirty], 1
+.p_ret:
+    movzx eax, byte [media_state]
+    jmp .done
+
+.status:
+    test ebx, ebx
+    jnz .st1
+    movzx eax, byte [media_state]
+    jmp .done
+.st1:
+    cmp ebx, 1
+    jne .st2
+    cmp byte [hkav_active], 1
+    jne .st1_norm
+    mov eax, [hkav_cur_ms]
+    jmp .done
+.st1_norm:
+    mov ecx, [audio_src_rate]
+    test ecx, ecx
+    jz .st_zero
+    mov eax, [audio_play_frame]
+    mov ebx, 1000
+    mul ebx
+    div ecx
+    jmp .done
+.st2:
+    cmp ebx, 2
+    jne .st3
+    cmp byte [hkav_active], 1
+    jne .st2_norm
+    mov eax, [hkav_duration_sec]
+    jmp .done
+.st2_norm:
+    mov ecx, [audio_src_rate]
+    test ecx, ecx
+    jz .st_zero
+    mov eax, [audio_total_frames]
+    xor edx, edx
+    div ecx
+    jmp .done
+.st3:
+    cmp ebx, 3
+    jne .st_zero
+    ; bit0=ac97_present, bit1=ac97_ext_sink, bit2=ac97_muted, bit3=hkav_active
+    ; bits8..15=ac97_vol, bits16..31=ac97_hw_rate/100
+    mov eax, [ac97_hw_rate]
+    xor edx, edx
+    mov ecx, 100
+    div ecx
+    shl eax, 16
+    mov ecx, [ac97_vol]
+    and ecx, 0xFF
+    shl ecx, 8
+    or eax, ecx
+    cmp byte [ac97_present], 1
+    jne .st3_1
+    or eax, 1
+.st3_1:
+    cmp byte [ac97_ext_sink], 1
+    jne .st3_2
+    or eax, 2
+.st3_2:
+    cmp byte [ac97_muted], 1
+    jne .st3_3
+    or eax, 4
+.st3_3:
+    cmp byte [hkav_active], 1
+    jne .done
+    or eax, 8
+    jmp .done
+.st_zero:
+    xor eax, eax
+    jmp .done
+
+.set_vol:
+    cmp ebx, 0x100
+    jne .sv_num
+    mov al, [ac97_muted]
+    xor al, 1
+    call ac97_set_mute
+    jmp .sv_ret
+.sv_num:
+    cmp ebx, 31
+    jbe .sv_ok
+    mov ebx, 31
+.sv_ok:
+    mov eax, ebx
+    call ac97_set_volume
+.sv_ret:
+    mov byte [gui_full_dirty], 1
+    mov eax, [ac97_vol]
+    jmp .done
+
+.stream_hkav:
+    test edi, edi
+    jz .err
+    mov esi, [edi + 0]                  ; req->url
+    test esi, esi
+    jz .err
+    mov edx, [edi + 4]                  ; req->title
+    call hkav_open_url
+    jnc .err
+    xor eax, eax
+    jmp .done
+
+.get_barn:
+    test edi, edi
+    jz .st_zero
+    cmp ebx, 8
+    jb .st_zero
+    mov esi, barn_host
+    cmp byte [esi], 0
+    jne .gb_cp
+    mov esi, smb_host_clean
+    cmp byte [esi], 0
+    je .st_zero
+.gb_cp:
+    push edi
+    lea ecx, [ebx - 7]
+    call sys_copy_bounded
+    ; Advance to NUL, append ':' + decimal barn_port
+    pop edi
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov byte [edi], ':'
+    inc edi
+    movzx eax, word [barn_port]
+    call fmt_dec
+    mov esi, [ebp + 16]
+    call str_len
+    jmp .done
+
+.get_meta:
+    test edi, edi
+    jz .st_zero
+    test ebx, ebx
+    jz .st_zero
+    mov esi, hkav_meta_buf
+    lea ecx, [ebx - 1]
+    call sys_copy_bounded
+    mov esi, edi
+    call str_len
+    jmp .done
+
+.err:
+    mov eax, -1
+.done:
+    pop edi
+    pop esi
+    pop ebx
     pop ebp
     ret
 

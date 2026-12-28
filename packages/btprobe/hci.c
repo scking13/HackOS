@@ -240,14 +240,17 @@ static void load_keys_from_fs(HciState *h) {
                 const char *nm = (strlen(p) > 51) ? (p + 51) : "Speaker";
                 strncpy(lk->name, nm, sizeof(lk->name) - 1u);
                 lk->name[sizeof(lk->name) - 1u] = '\0';
-
+                /* Seed bonded speaker into device list for 1-click reconnect */
                 BtDevice *d = find_or_add_dev(h, bd);
                 if (d) {
                     d->bonded = 1u;
                     d->is_audio = 1u;
+                    d->has_a2dp_uuid = 1u;
                     d->psrm = 1u;
-                    strncpy(d->name, lk->name, sizeof(d->name) - 1u);
-                    d->name[sizeof(d->name) - 1u] = '\0';
+                    if (!d->name[0] && lk->name[0]) {
+                        strncpy(d->name, lk->name, sizeof(d->name) - 1u);
+                        d->name[sizeof(d->name) - 1u] = '\0';
+                    }
                 }
             }
         }

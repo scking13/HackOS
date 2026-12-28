@@ -45,6 +45,10 @@ ac97_init:
     pushad
     mov byte [ac97_present], 0
     mov byte [ac97_playing], 0
+    mov byte [ac97_ext_sink], 0
+    mov byte [ac97_ext_in_cb], 0
+    mov dword [ac97_ext_poll_fn], 0
+    mov dword [ac97_ext_poll_ctx], 0
     mov byte [ac97_eof_queued], 0
     mov byte [ac97_sys_sound], 0
     mov byte [ac97_muted], 0
@@ -289,6 +293,13 @@ ac97_set_mute:
 ; ac97_set_rate: EAX = target Hz (e.g. 48000, 44100, 32000, 22050)
 ac97_set_rate:
     pushad
+    cmp byte [ac97_ext_sink], 1
+    jne .hw_rate
+    mov eax, [ac97_ext_rate]
+    mov [ac97_hw_rate], eax
+    popad
+    ret
+.hw_rate:
     cmp eax, 8000
     jae .r_hi
     mov eax, 48000
@@ -315,12 +326,80 @@ ac97_set_rate:
     popad
     ret
 
+; ac97_set_ext_sink: EAX = rate_hz (0=disable), EBX = poll_fn, ECX = ctx
+ac97_set_ext_sink:
+    pushad
+    movzx edx, byte [ac97_playing]      ; save was_playing
+    test eax, eax
+    jz .disable
+
+    ; Clamp rate_hz to 8000..48000 (default 44100)
+    cmp eax, 8000
+    jb .def_rate
+    cmp eax, 48000
+    jbe .rate_ok
+.def_rate:
+    mov eax, 44100
+.rate_ok:
+    ; Stop AC'97 hardware DMA if currently active & switching from HW
+    cmp byte [ac97_present], 1
+    jne .set_fields
+    cmp byte [ac97_ext_sink], 0
+    jne .set_fields
+    push eax
+    push edx
+    mov dx, [ac97_nabmbar]
+    add dx, AC97_PO_CR
+    xor al, al
+    out dx, al
+    call ac97_reset_po
+    pop edx
+    pop eax
+.set_fields:
+    mov byte [ac97_ext_sink], 1
+    mov [ac97_ext_rate], eax
+    mov [ac97_hw_rate], eax
+    mov [ac97_ext_poll_fn], ebx
+    mov [ac97_ext_poll_ctx], ecx
+    mov dword [ac97_status_ptr], str_ac97_bt
+    call audio_update_resamp
+    mov [ac97_playing], dl
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+
+.disable:
+    mov byte [ac97_ext_sink], 0
+    mov dword [ac97_ext_poll_fn], 0
+    mov dword [ac97_ext_poll_ctx], 0
+    mov dword [ac97_status_ptr], str_ac97_none
+    cmp byte [ac97_present], 1
+    jne .dis_rate
+    mov dword [ac97_status_ptr], str_ac97_ok
+.dis_rate:
+    mov eax, [audio_src_rate]
+    call ac97_set_rate
+    call audio_update_resamp
+    test dl, dl
+    jz .dis_dirty
+    call ac97_start_stream
+.dis_dirty:
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+
 ; ----------------------------------------------------------------------------
 ; ac97_start_stream: resets DMA, pre-fills 16 buffers (683 ms), starts playback
 ; ----------------------------------------------------------------------------
 ac97_start_stream:
     pushad
     mov byte [ac97_eof_queued], 0
+    cmp byte [ac97_ext_sink], 1
+    jne .hw_start
+    mov byte [ac97_playing], 1
+    popad
+    ret
+.hw_start:
     cmp byte [ac97_present], 1
     jne .done
 
@@ -376,6 +455,8 @@ ac97_stop_stream:
     pushad
     mov byte [ac97_playing], 0
     mov byte [ac97_eof_queued], 0
+    cmp byte [ac97_ext_sink], 1
+    je .done
     cmp byte [ac97_present], 1
     jne .done
     mov dx, [ac97_nabmbar]
@@ -395,9 +476,36 @@ ac97_stop_stream:
 ; ac97_poll: keeps 16 DMA buffers queued, recovers DCH underruns, drains EOF
 ; ----------------------------------------------------------------------------
 ac97_poll:
+    cmp byte [ac97_ext_sink], 1
+    je .ext_mode
     cmp byte [ac97_present], 1
     je .chk_play
     ret
+.ext_mode:
+    pushad
+    cmp byte [ac97_playing], 1
+    jne .ext_cb
+    mov eax, 131072
+    mov edx, 2
+    call audio_mp3_pump
+.ext_cb:
+    cmp byte [ac97_ext_in_cb], 0
+    jne .ext_vis
+    mov edi, [ac97_ext_poll_fn]
+    test edi, edi
+    jz .ext_vis
+    mov byte [ac97_ext_in_cb], 1
+    mov eax, [pit_ticks]
+    imul eax, 10
+    push eax
+    push dword [ac97_ext_poll_ctx]
+    call edi
+    add esp, 8
+    mov byte [ac97_ext_in_cb], 0
+.ext_vis:
+    cmp byte [ac97_playing], 1
+    je .check_vis
+    jmp .done
 .chk_play:
     cmp byte [ac97_playing], 1
     je .run
@@ -555,6 +663,8 @@ ac97_present:       db 0
 ac97_playing:       db 0
 ac97_eof_queued:    db 0
 ac97_sys_sound:     db 0
+ac97_ext_sink:      db 0
+ac97_ext_in_cb:     db 0
 ac97_need_run:      db 0
 ac97_filled_any:    db 0
 ac97_muted:         db 0
@@ -565,10 +675,14 @@ ac97_nambar:        dw 0
 ac97_nabmbar:       dw 0
 ac97_vol:           dd 24
 ac97_hw_rate:       dd 48000
+ac97_ext_rate:      dd 44100
+ac97_ext_poll_fn:   dd 0
+ac97_ext_poll_ctx:  dd 0
 ac97_lvi:           dd 0
 ac97_tmp_idx:       dd 0
 ac97_last_vis_tick: dd 0
 ac97_status_ptr:    dd str_ac97_none
 
 str_ac97_ok:        db "AC'97 OK", 0
+str_ac97_bt:        db "BT A2DP", 0
 str_ac97_none:      db "NO AC97", 0

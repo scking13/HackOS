@@ -28,6 +28,7 @@ HKAV_VID_MASK       equ 127
 HKAV_PKT_VIDEO      equ 1
 HKAV_PKT_AUDIO      equ 2
 HKAV_PKT_EOF        equ 3
+HKAV_PKT_META       equ 4
 
 ; ----------------------------------------------------------------------------
 ; hkav_init: initializes Barnmedia client defaults
@@ -720,6 +721,7 @@ hkav_open_stream:
     jnc .cls_fail
 
     ; Read HTTP status + headers
+.after_send:
     call hkav_read_http_hdr
     jnc .cls_fail
 
@@ -783,22 +785,7 @@ hkav_open_stream:
     mov [audio_src_ch], eax
     mov eax, [audio_src_rate]
     call ac97_set_rate
-    mov ecx, [ac97_hw_rate]
-    test ecx, ecx
-    jz .st_1
-    mov eax, [audio_src_rate]
-    cmp eax, ecx
-    je .st_1
-    mov edx, eax
-    shl eax, 16
-    shr edx, 16
-    div ecx
-    test eax, eax
-    jnz .st_wr
-.st_1:
-    mov eax, 0x00010000
-.st_wr:
-    mov [audio_resamp_step], eax
+    call audio_update_resamp
 
 .init_rings:
     mov dword [hkav_vid_rd], 0
@@ -822,6 +809,7 @@ hkav_open_stream:
     mov ebp, [pit_ticks]
     add ebp, 150
 .pre_l:
+    call ac97_poll
     call hkav_poll
     cmp byte [hkav_eof], 1
     je .pre_done
@@ -853,6 +841,86 @@ hkav_open_stream:
     mov byte [hkav_eof], 1
     mov byte [h264_active], 0
     mov byte [h264_live_mode], 0
+    mov dword [media_status_ptr], str_hkav_st_err
+    popad
+    clc
+    ret
+
+; ----------------------------------------------------------------------------
+; hkav_open_url: ESI = http:// URL, EDX = title_or_null -> CF=1 on success
+; ----------------------------------------------------------------------------
+hkav_open_url:
+    pushad
+    push edx
+    push esi
+    call hkav_stop
+    call ac97_stop_stream
+    call h264_stop
+    call smb_suspend_tcp
+
+    mov byte [hkav_cur_share], 0
+    mov byte [hkav_cur_path], 0
+    mov byte [hkav_meta_buf], 0
+    mov dword [hkav_seek_sec], 0
+    mov byte [hkav_audio_only], 1
+
+    pop esi
+    pop edx
+    test edx, edx
+    jz .u_parse
+    push esi
+    mov esi, edx
+    mov edi, media_ext_track
+    mov ecx, 89
+    call sys_copy_bounded
+    mov dword [media_track_ptr], media_ext_track
+    pop esi
+.u_parse:
+    mov edi, PKW_URL
+    mov ecx, 511
+    call sys_copy_bounded
+    call pkg_parse_url
+    jnc .u_fail
+    cmp byte [http_req_use_tls], 0
+    jne .u_fail
+
+    mov esi, PKW_HOST
+    mov [hkav_host_ptr], esi
+    call net_parse_ipv4
+    jc .u_ip
+    call net_dns_resolve
+    jnc .u_fail
+.u_ip:
+    mov bx, [http_req_port]
+    call tcp_connect
+    jnc .u_fail
+
+    mov edi, hkav_req_buf
+    mov ebp, hkav_req_buf + 510
+    mov esi, str_hkav_get_p
+    call sys_append_bounded
+    mov esi, PKW_PATH
+    call sys_append_bounded
+    mov esi, str_hkav_http10
+    call sys_append_bounded
+    mov esi, PKW_HOST
+    call sys_append_bounded
+    mov esi, str_hkav_hdr_end
+    call sys_append_bounded
+    mov byte [edi], 0
+
+    mov ecx, edi
+    sub ecx, hkav_req_buf
+    mov esi, hkav_req_buf
+    call tcp_send
+    jnc .u_cls
+    jmp hkav_open_stream.after_send
+.u_cls:
+    call tcp_close
+.u_fail:
+    mov byte [hkav_active], 0
+    mov byte [hkav_playing], 0
+    mov byte [hkav_eof], 1
     mov dword [media_status_ptr], str_hkav_st_err
     popad
     clc
@@ -995,10 +1063,43 @@ hkav_poll:
     je .disp_vid
     cmp eax, HKAV_PKT_AUDIO
     je .disp_aud
+    cmp eax, HKAV_PKT_META
+    je .disp_meta
     cmp eax, HKAV_PKT_EOF
     jne .p1_nx
     mov byte [hkav_eof], 1
     jmp .phase2
+
+.disp_meta:
+    mov ecx, [hkav_pkt_need]
+    cmp ecx, 255
+    jbe .dm_len
+    mov ecx, 255
+.dm_len:
+    mov esi, HKAV_PKT_BUF
+    mov edi, hkav_meta_buf
+    rep movsb
+    mov byte [edi], 0
+    ; Copy title prefix before first '\t' into media_ext_track
+    mov esi, hkav_meta_buf
+    mov edi, media_ext_track
+    mov ecx, 89
+.dm_t:
+    test ecx, ecx
+    jz .dm_td
+    lodsb
+    test al, al
+    jz .dm_td
+    cmp al, 9
+    je .dm_td
+    stosb
+    dec ecx
+    jmp .dm_t
+.dm_td:
+    mov byte [edi], 0
+    mov dword [media_track_ptr], media_ext_track
+    mov byte [gui_full_dirty], 1
+    jmp .p1_nx
 
 .disp_vid:
     mov eax, [hkav_pkt_need]
@@ -1109,7 +1210,10 @@ hkav_poll:
     cmp byte [hkav_has_aud], 1
     jne .clk_pit
     cmp byte [ac97_present], 1
+    je .clk_aud_ok
+    cmp byte [ac97_ext_sink], 1
     jne .clk_pit
+.clk_aud_ok:
     cmp byte [hkav_ac97_started], 1
     jne .clk_pit
     mov eax, [audio_play_frame]
@@ -1250,6 +1354,7 @@ str_hkav_ping_req:  db "GET /ping HTTP/1.0", 13, 10, "Host: ", 0
 str_hkav_shares_req: db "GET /shares HTTP/1.0", 13, 10, "Host: ", 0
 str_hkav_browse_req: db "GET /browse?share=", 0
 str_hkav_strm_req:  db "GET /stream?share=", 0
+str_hkav_get_p:     db "GET ", 0
 str_hkav_q_path:    db "&path=", 0
 str_hkav_q_w:       db "&w=", 0
 str_hkav_q_fps:     db "&fps=", 0

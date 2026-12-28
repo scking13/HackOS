@@ -115,6 +115,17 @@ F_HTTP = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes
 F_SHA = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p)
 F_BEEP = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_uint32)
 F_AUDIO = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+F_AUDIO_POLL = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32)
+F_AUDIO_SINK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint32, F_AUDIO_POLL, ctypes.c_void_p)
+F_AUDIO_PULL = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+F_AUDIO_CTL = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
+
+
+class HackAudioStreamReq(ctypes.Structure):
+    _fields_ = [
+        ("url", ctypes.c_char_p),
+        ("title", ctypes.c_char_p),
+    ]
 
 
 class HackABI(ctypes.Structure):
@@ -162,6 +173,9 @@ class HackABI(ctypes.Structure):
         ("sha256", F_SHA),
         ("sound_beep", F_BEEP),
         ("audio_play_mem", F_AUDIO),
+        ("audio_set_sink", F_AUDIO_SINK),
+        ("audio_pull_pcm", F_AUDIO_PULL),
+        ("audio_ctl", F_AUDIO_CTL),
     ]
 
 
@@ -175,10 +189,26 @@ class MockOS:
         self.strings = []
         self.rects = 0
         self._keep = []
+        # Milestone 3 mock kernel audio sink state
+        self.sink_rate = 0
+        self.sink_poll = None
+        self.sink_ctx = None
+        self.sink_set_calls = []
+        self.audio_playing = 0
+        self.audio_vol = 24
+        self.audio_muted = 0
+        self.audio_hkav_active = 0
+        self.audio_meta = ""
+        self.barn_host = ""
+        self.pull_phase = 0
+        self.pull_calls = 0
+        self.played_mem = []
+        self.http_handler = None
+        self.stream_reqs = []
         self.abi = HackABI()
         self.abi.magic = 0x49424148
         self.abi.version = 1
-        self.abi.count = 40
+        self.abi.count = 43
         self._bind()
 
     def _k(self, fn):
@@ -223,10 +253,114 @@ class MockOS:
         a.fs_delete = self._k(F_FSDEL(self._fs_delete))
         a.fs_stat = self._k(F_FSSTAT(self._fs_stat))
         a.fs_list = self._k(F_FSLIST(self._fs_list))
-        a.http_get = self._k(F_HTTP(lambda *args: -1))
+        a.http_get = self._k(F_HTTP(self._http_get))
         a.sha256 = self._k(F_SHA(lambda *args: None))
         a.sound_beep = self._k(F_BEEP(lambda *args: None))
-        a.audio_play_mem = self._k(F_AUDIO(lambda *args: -1))
+        a.audio_play_mem = self._k(F_AUDIO(self._audio_play_mem))
+        a.audio_set_sink = self._k(F_AUDIO_SINK(self._audio_set_sink))
+        a.audio_pull_pcm = self._k(F_AUDIO_PULL(self._audio_pull_pcm))
+        a.audio_ctl = self._k(F_AUDIO_CTL(self._audio_ctl))
+
+    def _http_get(self, url, buf, max_len, out_status):
+        if not self.http_handler:
+            return -1
+        u = url.decode("latin1", "replace")
+        code, data = self.http_handler(u)
+        if out_status:
+            out_status.contents.value = code
+        if code != 200 or data is None:
+            return -1
+        n = min(len(data), max_len)
+        if buf and n > 0:
+            ctypes.memmove(buf, data[:n], n)
+        return n
+
+    def _audio_play_mem(self, buf, length):
+        self.played_mem.append(bytes(ctypes.string_at(buf, length)))
+        self.audio_playing = 1
+        return 0
+
+    def _audio_set_sink(self, rate_hz, poll_fn, ctx):
+        self.sink_rate = int(rate_hz)
+        self.sink_poll = poll_fn if bool(poll_fn) else None
+        self.sink_ctx = ctx
+        self.sink_set_calls.append(int(rate_hz))
+        return 0
+
+    def _audio_pull_pcm(self, dst, frames):
+        import math
+        if not self.audio_playing or not dst or frames <= 0:
+            return 0
+        self.pull_calls += 1
+        sr = self.sink_rate or 44100
+        out = (ctypes.c_int16 * (frames * 2))()
+        for i in range(frames):
+            v = int(12000.0 * math.sin(2.0 * math.pi * 1000.0 * self.pull_phase / sr))
+            out[i * 2] = v
+            out[i * 2 + 1] = v
+            self.pull_phase += 1
+        ctypes.memmove(dst, out, frames * 4)
+        return frames
+
+    def _audio_ctl(self, cmd, arg1, arg2):
+        if cmd == 0:  # STOP
+            self.audio_playing = 0
+            self.audio_hkav_active = 0
+            return 0
+        if cmd == 1:  # PAUSE
+            if arg1 == 2:
+                self.audio_playing = 2 if self.audio_playing == 1 else (1 if self.audio_playing == 2 else 0)
+            elif arg1 == 1:
+                self.audio_playing = 2 if self.audio_playing == 1 else self.audio_playing
+            else:
+                self.audio_playing = 1 if self.audio_playing == 2 else self.audio_playing
+            return self.audio_playing
+        if cmd == 2:  # GET_STATUS
+            if arg1 == 0:
+                return self.audio_playing
+            if arg1 == 1:
+                return 12000 if self.audio_playing else 0
+            if arg1 == 2:
+                return 180
+            if arg1 == 3:
+                rate_h = (self.sink_rate or 44100) // 100
+                fl = 1
+                if self.sink_rate: fl |= 2
+                if self.audio_muted: fl |= 4
+                if self.audio_hkav_active: fl |= 8
+                fl |= (self.audio_vol & 0xFF) << 8
+                fl |= (rate_h & 0xFFFF) << 16
+                return fl
+            return 0
+        if cmd == 3:  # SET_VOL
+            if arg1 == 0x100:
+                self.audio_muted ^= 1
+            else:
+                self.audio_vol = min(31, int(arg1))
+            return self.audio_vol
+        if cmd == 4:  # STREAM_HKAV
+            if not arg2:
+                return -1
+            req = ctypes.cast(arg2, ctypes.POINTER(HackAudioStreamReq)).contents
+            u = req.url.decode("latin1", "replace") if req.url else ""
+            t = req.title.decode("latin1", "replace") if req.title else ""
+            self.stream_reqs.append((u, t))
+            self.audio_hkav_active = 1
+            self.audio_playing = 1
+            return 0
+        if cmd == 5:  # GET_BARN_HOST
+            if not arg2 or arg1 < 4 or not self.barn_host:
+                return 0
+            raw = self.barn_host.encode("latin1")[:arg1 - 1] + b"\x00"
+            ctypes.memmove(arg2, raw, len(raw))
+            return len(raw) - 1
+        if cmd == 6:  # GET_META
+            if not arg2 or arg1 < 1:
+                return 0
+            raw = self.audio_meta.encode("latin1")[:arg1 - 1] + b"\x00"
+            ctypes.memmove(arg2, raw, len(raw))
+            return len(raw) - 1
+        return -1
 
     def _next_tick(self):
         self.ticks += 20
@@ -583,15 +717,18 @@ def main():
         assert "A2DP LIVE" in joined and "44.1kHz" in joined, f"A2DP did not reach LIVE: {m.strings}"
         assert "bt_keys.cfg" in m.vfs, "bt_keys.cfg bonding key not saved"
 
-        # 5) Toggle TestTone via 't', pump ~200 ms, verify RTP media packets + Google libsbc decode!
-        vt.on_key(0, ord("t"), 0)
+        # 5) Verify Milestone 3 auto-registered audio sink & streams system PCM -> SBC!
+        assert m.sink_rate == 44100 and m.sink_poll is not None, \
+            f"expected auto-registered sink 44100, got rate={m.sink_rate} calls={m.sink_set_calls}"
+        m.audio_playing = 1
         for _ in range(12):
             m.ticks += 20
-            vt.on_poll(0, m.ticks)
+            m.sink_poll(m.sink_ctx, m.ticks)
+        assert m.pull_calls > 0, "expected btprobe to pull system PCM via audio_pull_pcm"
         m.strings.clear()
         vt.on_draw(0, 0, 0, 620, 460)
         joined = "\n".join(m.strings)
-        assert "[TONE]" in joined and "pkts=" in joined, f"missing [TONE]/pkts=: {m.strings}"
+        assert "[PLAYING]" in joined or "[SYS AUDIO]" in joined, f"missing sys audio badge: {m.strings}"
 
         dec_fn = lib.btprobe_test_decode_last_sbc
         dec_fn.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint32)]
@@ -600,11 +737,20 @@ def main():
         peak = ctypes.c_int(0)
         pkts = ctypes.c_uint32(0)
         drc = dec_fn(ctypes.byref(freq), ctypes.byref(peak), ctypes.byref(pkts))
-        assert drc == 0, f"SBC decode failed: rc={drc} pkts={pkts.value}"
+        assert drc == 0, f"SysAudio SBC decode failed: rc={drc} pkts={pkts.value}"
         assert freq.value == 44100 and peak.value > 500 and pkts.value > 0, \
-            f"bad SBC output: freq={freq.value} peak={peak.value} pkts={pkts.value}"
+            f"bad SysAudio SBC output: freq={freq.value} peak={peak.value} pkts={pkts.value}"
 
-        # 6) Save btprobe.log via 's' key
+        # 6) Also toggle TestTone via 't', verify [TONE] and save btprobe.log
+        vt.on_key(0, ord("t"), 0)
+        for _ in range(6):
+            m.ticks += 20
+            vt.on_poll(0, m.ticks)
+        m.strings.clear()
+        vt.on_draw(0, 0, 0, 620, 460)
+        joined = "\n".join(m.strings)
+        assert "[TONE]" in joined and "pkts=" in joined, f"missing [TONE]/pkts=: {m.strings}"
+
         vt.on_key(0, ord("s"), 0)
         assert "btprobe.log" in m.vfs, "btprobe.log not written to VFS"
         log_txt = bytes(m.vfs["btprobe.log"]).decode("latin1", "replace")
@@ -612,8 +758,97 @@ def main():
             assert needle in log_txt, f"missing {needle!r} in btprobe.log"
 
         vt.on_close(0)
+        assert m.sink_rate == 0, f"expected sink unregistered on close, got {m.sink_rate}"
         assert len(m.allocs) == 0, f"leaked {len(m.allocs)} alloc(s)"
-        return f"SSP+A2DP+SBC OK ({freq.value}Hz peak={peak.value} pkts={pkts.value} leaked=0)"
+        return f"SysAudio+A2DP+SBC OK ({freq.value}Hz pulls={m.pull_calls} peak={peak.value} pkts={pkts.value} leaked=0)"
+
+    def t_spotify():
+        import base64
+        m = MockOS()
+        m.barn_host = "192.168.1.50:8095"
+        m.sink_rate = 44100  # Simulate BT A2DP sink active
+
+        # Real valid 4x4 green baseline JPEG (fallback to minimal valid JPEG if PIL absent)
+        try:
+            from PIL import Image
+            jb = io.BytesIO()
+            Image.new("RGB", (4, 4), (29, 185, 84)).save(jb, format="JPEG", quality=80, progressive=False)
+            tiny_jpg = jb.getvalue()
+        except Exception:
+            tiny_jpg = bytes.fromhex(
+                "ffd8ffe000104a46494600010100000100010000ffdb00430008060607060508070707"
+                "0909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c28"
+                "37292c30313434341f27393d38323c2e333432ffc0000b080001000101011100ffc400"
+                "1f0000010501010101010100000000000000000102030405060708090a0bffc400b510"
+                "0002010303020403050504040000017d01020300041105122131410613516107227114"
+                "328191a1082342b1c11552d1f02433627282090a161718191a25262728292a34353637"
+                "38393a434445464748494a535455565758595a636465666768696a737475767778797a"
+                "838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9ba"
+                "c2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7"
+                "f8f9faffda0008010100003f00fb28a00280ff00ffd9"
+            )
+        fake_mp3 = b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"\xff\xfb\x90\x00" * 64
+
+        def router(url):
+            if url.endswith("/spotify/ping"):
+                return 200, b"SPOTIFY_BRIDGE OK v1 oauth=0 librespot=1 ytdlp=1 local_tracks=1 connect_state=playing\n"
+            if url.endswith("/spotify/playlists"):
+                return 200, (
+                    b"librespot:live\tSpotify Connect\t0\tconnect\n"
+                    b"local:all\tLocal Music\t1\tlocal\n"
+                    b"mix:synthwave\tSynthwave Mix\t1\tmix\n"
+                )
+            if "/spotify/playlist?id=" in url or "/spotify/search?q=" in url:
+                return 200, b"t001\tMidnight City\tM83\tHurry Up\t243\ta001\n"
+            if "/spotify/art?id=a001" in url:
+                return 200, tiny_jpg
+            if "/spotify/chunk?id=t001" in url:
+                pkt = struct.pack("<II", len(fake_mp3), len(fake_mp3)) + fake_mp3
+                return 200, pkt
+            if url.endswith("/spotify/now"):
+                return 200, b"playing\tStarboy\tThe Weeknd\tStarboy\t230\ta001\n"
+            return 404, b"Not found\n"
+
+        m.http_handler = router
+        lib = ctypes.CDLL(os.path.join(DLL_DIR, "spotify.dll"))
+        fn = lib.app_init
+        fn.argtypes = [ctypes.POINTER(HackABI), ctypes.POINTER(HackAppVTable), ctypes.c_uint32]
+        fn.restype = ctypes.c_int
+        vt = HackAppVTable()
+        rc = fn(ctypes.byref(m.abi), ctypes.byref(vt), 0)
+        assert rc == 0, f"spotify app_init returned {rc}"
+
+        vt.on_draw(0, 0, 0, 720, 480)
+        joined = "\n".join(m.strings)
+        assert "SPOTIFY 95" in joined and "Midnight City" in joined and "BT 44k" in joined, \
+            f"missing UI strings: {m.strings}"
+
+        # Play selected track via Enter -> art JPEG decoded & blitted + MP3 played via audio_play_mem
+        vt.on_key(0, 0x0A, 0)
+        assert len(m.played_mem) == 1 and m.played_mem[0] == fake_mp3, "expected fake_mp3 in audio_play_mem"
+        m.blits.clear()
+        vt.on_draw(0, 0, 0, 720, 480)
+        assert len(m.blits) > 0, "expected album art blit via gfx_blit_argb_scaled"
+
+        # Volume + Mute controls
+        vt.on_key(0, ord("+"), 0)
+        assert m.audio_vol == 26, f"expected vol=26, got {m.audio_vol}"
+        vt.on_key(0, ord("m"), 0)
+        assert m.audio_muted == 1, "expected muted=1"
+
+        # Switch to Spotify Connect live stream (click [Connect] button) & poll meta update
+        vt.on_click(0, 560, 18, 1)
+        assert any("/spotify/live" in u for u, _ in m.stream_reqs), f"missing /spotify/live stream req: {m.stream_reqs}"
+        m.audio_meta = "Blinding Lights\tThe Weeknd\tAfter Hours\t200"
+        m.ticks += 400
+        vt.on_poll(0, m.ticks)
+        m.strings.clear()
+        vt.on_draw(0, 0, 0, 720, 480)
+        assert "Blinding Lights" in "\n".join(m.strings), f"meta did not update: {m.strings}"
+
+        vt.on_close(0)
+        assert len(m.allocs) == 0, f"leaked {len(m.allocs)} alloc(s)"
+        return f"art+chunk+connect OK (blits={len(m.blits)} mp3={len(fake_mp3)}B leaked=0)"
 
     print(f"Testing HackOS host DLLs in {DLL_DIR}...")
     for name, fn in [
@@ -632,6 +867,7 @@ def main():
         ("life95", t_life95),
         ("peanutgb", t_peanutgb),
         ("btprobe", t_btprobe),
+        ("spotify", t_spotify),
     ]:
         test(name, fn)
 

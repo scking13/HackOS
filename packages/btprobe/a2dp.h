@@ -68,9 +68,10 @@ typedef struct {
     uint8_t          sbc_cfg_b1;
     uint8_t          sbc_bitpool;
 
-    /* Test tone & RTP media streaming state */
+    /* Test tone, System Audio & RTP media streaming state */
     uint8_t   tone_active;
-    uint8_t   pad1[2];
+    uint8_t   sys_audio_active;
+    uint8_t   sys_audio_playing;
     uint16_t  rtp_seq;
     uint32_t  rtp_ts;
     uint32_t  media_pkts;
@@ -79,6 +80,7 @@ typedef struct {
     uint32_t  tone_phase_acc;
     uint32_t  tone_sample_cnt;
     uint32_t  tone_note_idx;
+    int16_t   pull_buf[5 * SBC_MAX_SAMPLES * 2];
 } A2dpState;
 
 void a2dp_init(A2dpState *a, HciState *h, UhciLogFn log_fn, void *log_user);
@@ -86,6 +88,7 @@ void a2dp_on_link(A2dpState *a, int ready, uint8_t reason);
 void a2dp_on_acl_rx(A2dpState *a, uint16_t handle, uint8_t pb,
                     const uint8_t *payload, uint16_t len);
 void a2dp_toggle_test_tone(A2dpState *a);
+void a2dp_set_sys_audio(A2dpState *a, int enable);
 void a2dp_stop(A2dpState *a);
 void a2dp_poll(A2dpState *a, uint32_t now_ms);
 const char *a2dp_state_str(uint8_t st);
