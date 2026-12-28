@@ -197,7 +197,7 @@ irq0_pit:
     jb .check_sec
     mov dword [blink_counter], 0
     xor byte [cursor_blink], 1
-    mov byte [gui_full_dirty], 1
+    mov byte [blink_dirty], 1
 
 .check_sec:
     inc dword [sec_counter]
@@ -206,7 +206,6 @@ irq0_pit:
     mov dword [sec_counter], 0
     inc dword [uptime_secs]
     mov byte [rtc_dirty], 1
-    mov byte [gui_full_dirty], 1
 
 .eoi:
     mov al, 0x20
@@ -565,3 +564,4 @@ uptime_secs:    dd 0
 blink_counter:  dd 0
 sec_counter:    dd 0
 cursor_blink:   db 1
+blink_dirty:    db 0

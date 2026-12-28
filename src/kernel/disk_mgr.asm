@@ -172,6 +172,11 @@ dm_fmt_size_mb:
 ; dm_ch_short: ESI = ata_drive_table entry -> ESI = "PRI-M"/"PRI-S"/"SEC-M"/"SEC-S"
 ; ----------------------------------------------------------------------------
 dm_ch_short:
+    cmp byte [esi + AD_TYPE], ATA_TYPE_USB_MSC
+    jne .not_u
+    mov esi, str_dm_usb
+    ret
+.not_u:
     cmp byte [esi + AD_CHANNEL], 0
     jne .sec
     cmp byte [esi + AD_ROLE], 0
@@ -191,6 +196,11 @@ dm_ch_short:
     ret
 
 dm_ch_long:
+    cmp byte [esi + AD_TYPE], ATA_TYPE_USB_MSC
+    jne .not_ul
+    mov esi, str_dm_usbl
+    ret
+.not_ul:
     cmp byte [esi + AD_CHANNEL], 0
     jne .sec
     cmp byte [esi + AD_ROLE], 0
@@ -321,7 +331,10 @@ disk_mgr_scan_all:
 
 .chk_hdd:
     cmp byte [esi + AD_TYPE], ATA_TYPE_HDD
+    je .scan_blk
+    cmp byte [esi + AD_TYPE], ATA_TYPE_USB_MSC
     jne .drv_next
+.scan_blk:
     mov eax, ecx
     call ata_select_drive
     jnc .drv_next
@@ -391,6 +404,20 @@ disk_mgr_scan_all:
     mov eax, [dm_fat_part_lba]
     test eax, eax
     jnz .probe_bpb
+    ; Check superfloppy FAT32 BPB directly at LBA 0
+    cmp word [DISK_IO_SCRATCH + 11], 512
+    jne .no_sf
+    cmp byte [DISK_IO_SCRATCH + 13], 0
+    je .no_sf
+    cmp dword [DISK_IO_SCRATCH + 36], 0
+    je .no_sf
+    cmp dword [DISK_IO_SCRATCH + 82], "FAT3"
+    jne .no_sf
+    cmp byte [DISK_IO_SCRATCH + 86], '2'
+    jne .no_sf
+    xor eax, eax
+    jmp .probe_bpb
+.no_sf:
     cmp byte [edi + DI_PART_CNT], 0
     je .do_smart
     mov byte [edi + DI_FS_TYPE], 2
@@ -505,6 +532,8 @@ disk_mgr_scan_all:
     mov byte [edi + DI_FS_TYPE], 2
 
 .do_smart:
+    cmp byte [esi + AD_TYPE], ATA_TYPE_USB_MSC
+    je .drv_next
     mov eax, [esp]                      ; drive index
     call ata_smart_query
 
@@ -571,6 +600,7 @@ disk_mgr_rescan:
     mov [dm_saved_id], al
 .do_init:
     call ata_init
+    call usb_rescan_all
     ; Re-match mounted drive index if previously mounted
     cmp word [dm_saved_base], 0
     je .do_scan
@@ -3089,6 +3119,8 @@ str_dm_h_pcidef:    db "Standard Legacy IDE", 0
 str_dm_col_hdr:     db "DRV  CH     MODEL                     SIZE      MODE   STATUS", 0
 str_dm_no_drv:      db "No ATA/ATAPI storage drives detected.", 0
 str_dm_pm:          db "PRI-M", 0
+str_dm_usb:         db "USB", 0
+str_dm_usbl:        db "USB Mass Storage (UHCI BOT)", 0
 str_dm_ps:          db "PRI-S", 0
 str_dm_sm:          db "SEC-M", 0
 str_dm_ss:          db "SEC-S", 0

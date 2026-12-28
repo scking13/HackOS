@@ -26,12 +26,16 @@
 
 /* UI chrome geometry */
 #define NS_TOPBAR_H     32
+#define NS_TABBAR_H     24
+#define NS_FINDBAR_H    24
 #define NS_STATUS_H     22
 #define NS_SCROLLBAR_W  14
 
+#define NS_MAX_TABS     6
 #define NS_URL_MAX      512
 #define NS_TITLE_MAX    128
 #define NS_STATUS_MAX   128
+#define NS_FIND_MAX     64
 
 /* Software ARGB32 canvas with clip rectangle */
 typedef struct {
@@ -67,8 +71,18 @@ struct gui_window {
 };
 
 typedef struct {
+    struct gui_window *gw;
+    char url_edit[NS_URL_MAX];
+    int  url_len;
+    int  zoom_pct;
+} HackNSTab;
+
+typedef struct {
     uint32_t slot_id;
     struct gui_window *gw;
+    HackNSTab tabs[NS_MAX_TABS];
+    int tab_count;
+    int active_tab;
     uint32_t *fb;
     int fb_w;
     int fb_h;
@@ -79,6 +93,11 @@ typedef struct {
     char url_edit[NS_URL_MAX];
     int  url_len;
     bool url_focused;
+
+    /* Find-in-page bar state */
+    bool find_open;
+    char find_text[NS_FIND_MAX];
+    int  find_len;
 
     /* Scrollbar drag state */
     bool sb_dragging;
@@ -105,10 +124,11 @@ nserror hackos_stb_image_register(void);
 uint8_t *hackos_inflate_gzip(const uint8_t *src, size_t src_len, size_t *out_len);
 uint8_t *hackos_inflate_deflate(const uint8_t *src, size_t src_len, size_t *out_len);
 
-/* Frontend helpers for JS bridge (hackos_netsurf.c) */
+/* Frontend helpers for JS bridge (hackos_netsurf.c & hackos_js_duktape.c) */
 void hackos_ns_set_status(const char *text);
 void hackos_ns_mark_dirty(void);
 void hackos_ns_get_view_size(int *w, int *h);
+void hackos_js_flush_relayout(void);
 
 /* Inline color helper: NetSurf colour is 0x00BBGGRR -> HackOS 0x00RRGGBB.
  * Top byte stays 0x00 so pure black (#000000) never collides with the

@@ -29,14 +29,14 @@ struct hackos_fetch_ctx {
     bool   aborted;
     bool   locked;
     int    async_id;
-    uint8_t *async_body;
-    char    *async_hdrs;
     struct hackos_fetch_ctx *r_next;
     struct hackos_fetch_ctx *r_prev;
 };
 
 static struct hackos_fetch_ctx *g_http_ring = NULL;
 static int g_async_inflight = 0;
+static uint8_t *g_poll_body = NULL;
+static char    *g_poll_hdrs = NULL;
 
 static bool hhf_init(lwc_string *scheme) {
     (void)scheme;
@@ -268,8 +268,6 @@ static void hhf_free(void *ctx) {
     free(c->method);
     free(c->req_headers);
     free(c->req_body);
-    free(c->async_body);
-    free(c->async_hdrs);
     free(c);
 }
 
@@ -558,6 +556,35 @@ static void _finish_response(struct hackos_fetch_ctx *c, int rc, int status,
         _send_hdr_line(c, ch, strlen(ch));
     }
 
+    /* Auto-save attachment / binary downloads to /DOWNLOADS/ on HackFS */
+    if (!c->aborted && body && body_len > 0 && g_os && g_os->fs_write && g_os->fs_mkdir) {
+        bool is_dl = _hdr_value_contains_ci(resp_hdrs, resp_hdrs_len, "Content-Disposition:", "attachment") ||
+                     (ctype && (strncasecmp(ctype, "application/octet-stream", 24) == 0 ||
+                                strncasecmp(ctype, "application/zip", 15) == 0 ||
+                                strncasecmp(ctype, "application/pdf", 15) == 0 ||
+                                strncasecmp(ctype, "application/x-hpk", 17) == 0));
+        if (is_dl) {
+            const char *base = strrchr(url_str, '/');
+            base = (base && base[1]) ? (base + 1) : "download.bin";
+            char fname[64];
+            size_t fl = 0;
+            while (base[fl] && base[fl] != '?' && base[fl] != '#' && fl < 48) {
+                fname[fl] = base[fl];
+                fl++;
+            }
+            fname[fl] = '\0';
+            if (!fname[0]) strcpy(fname, "download.bin");
+            char dpath[96];
+            snprintf(dpath, sizeof(dpath), "/DOWNLOADS/%s", fname);
+            g_os->fs_mkdir("/DOWNLOADS");
+            if (g_os->fs_write(dpath, body, body_len) >= 0) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "Saved %s (%u B)", dpath, (unsigned)body_len);
+                hackos_ns_set_status(msg);
+            }
+        }
+    }
+
     uint32_t sent = 0;
     while (sent < body_len && !c->aborted) {
         uint32_t chunk = body_len - sent;
@@ -586,35 +613,57 @@ static void hhf_poll(lwc_string *scheme) {
     struct hackos_fetch_ctx *c = g_http_ring;
     if (c->locked) return;
 
-    /* Non-blocking async path (HackABI v3) */
-    if (c->async_id >= 0 && g_os && g_os->count >= 63u && g_os->http_async_poll) {
-        if (!c->async_body) c->async_body = (uint8_t *)malloc(NS_HTTP_BODY_CAP);
-        if (!c->async_hdrs) c->async_hdrs = (char *)calloc(1, NS_HTTP_HDR_CAP);
-        if (c->async_body) {
-            HackHttpResp resp;
-            memset(&resp, 0, sizeof(resp));
-            resp.body_buf = c->async_body;
-            resp.body_cap = NS_HTTP_BODY_CAP;
-            resp.resp_headers_buf = c->async_hdrs;
-            resp.resp_headers_cap = c->async_hdrs ? NS_HTTP_HDR_CAP : 0;
-            int pr = g_os->http_async_poll(c->async_id, &resp);
-            if (pr == 0) {
-                /* Still downloading on worker thread: rotate ring so other jobs poll too */
-                if (c->r_next != c) g_http_ring = c->r_next;
+    /* Non-blocking async path (HackABI v3): never fall through to blocking _process_one */
+    if (g_os && g_os->count >= 63u && g_os->http_async_start && g_os->http_async_poll) {
+        if (c->async_id < 0 && !c->aborted) {
+            HackHttpReq req;
+            memset(&req, 0, sizeof(req));
+            req.method = c->method;
+            req.url = nsurl_access(c->url);
+            req.req_headers = c->req_headers;
+            req.req_body = c->req_body;
+            req.req_body_len = c->req_body_len;
+            req.flags = HTTP_F_NO_REDIRECT | HTTP_F_NO_PROGRESS;
+            int jid = g_os->http_async_start(&req);
+            if (jid >= 0) {
+                c->async_id = jid;
+                if (g_async_inflight == 0 && g_os->count >= 56u && g_os->progress_begin) {
+                    g_os->progress_begin("NetSurf", nsurl_access(c->url), 0);
+                }
+                g_async_inflight++;
+            }
+            if (c->r_next != c) g_http_ring = c->r_next;
+            return;
+        }
+        if (c->async_id >= 0) {
+            if (!g_poll_body) g_poll_body = (uint8_t *)malloc(NS_HTTP_BODY_CAP);
+            if (!g_poll_hdrs) g_poll_hdrs = (char *)calloc(1, NS_HTTP_HDR_CAP);
+            if (g_poll_body) {
+                HackHttpResp resp;
+                memset(&resp, 0, sizeof(resp));
+                resp.body_buf = g_poll_body;
+                resp.body_cap = NS_HTTP_BODY_CAP;
+                resp.resp_headers_buf = g_poll_hdrs;
+                resp.resp_headers_cap = g_poll_hdrs ? NS_HTTP_HDR_CAP : 0;
+                int pr = g_os->http_async_poll(c->async_id, &resp);
+                if (pr == 0) {
+                    /* Still downloading on worker thread: rotate ring so other jobs poll too */
+                    if (c->r_next != c) g_http_ring = c->r_next;
+                    return;
+                }
+                c->async_id = -1;
+                _async_done_progress();
+                RING_REMOVE(g_http_ring, c);
+                if (!c->aborted) {
+                    _finish_response(c, pr > 0 ? (int)resp.body_len : -1,
+                                     resp.status, g_poll_body, resp.body_len,
+                                     resp.content_type, resp.location,
+                                     g_poll_hdrs, resp.resp_headers_len);
+                }
+                fetch_remove_from_queues(c->parent);
+                fetch_free(c->parent);
                 return;
             }
-            c->async_id = -1;
-            _async_done_progress();
-            RING_REMOVE(g_http_ring, c);
-            if (!c->aborted) {
-                _finish_response(c, pr > 0 ? (int)resp.body_len : -1,
-                                 resp.status, c->async_body, resp.body_len,
-                                 resp.content_type, resp.location,
-                                 c->async_hdrs, resp.resp_headers_len);
-            }
-            fetch_remove_from_queues(c->parent);
-            fetch_free(c->parent);
-            return;
         }
     }
 

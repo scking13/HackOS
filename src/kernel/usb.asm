@@ -309,6 +309,80 @@ usb_add_ehci:
     mov eax, 8
 .np_ok:
     mov [edi + UC_N_PORTS], al
+
+    ; EHCI BIOS handoff (USBLEGSUP @ HCCPARAMS EECP, matching btprobe/uhci.c)
+    push edx
+    mov eax, [ebp + 0x08]               ; HCCPARAMS
+    shr eax, 8
+    and eax, 0xFF                       ; eecp
+    mov esi, 16                         ; guard max 16 caps
+.eh_eecp:
+    cmp eax, 0x40
+    jb .eh_eecp_d
+    test esi, esi
+    jz .eh_eecp_d
+    dec esi
+    push eax
+    mov bl, [edi + UC_BUS]
+    mov bh, [edi + UC_SLOT]
+    mov cl, [edi + UC_FUNC]
+    mov ch, al
+    call pci_read_dword                 ; EAX = USBLEGSUP
+    mov edx, eax
+    pop eax
+    cmp dl, 0x01                        ; cap_id == 0x01?
+    je .eh_got_leg
+    shr edx, 8
+    and edx, 0xFF                       ; next cap
+    cmp edx, eax
+    je .eh_eecp_d
+    mov eax, edx
+    jmp .eh_eecp
+.eh_got_leg:
+    test edx, (1 << 16)                 ; BIOS owns EHCI?
+    jz .eh_clr_smi
+    push eax
+    mov bl, [edi + UC_BUS]
+    mov bh, [edi + UC_SLOT]
+    mov cl, [edi + UC_FUNC]
+    mov ch, al
+    mov eax, edx
+    or eax, (1 << 24)                   ; set OS Owned Semaphore
+    call pci_write_dword
+    pop eax
+    push ecx
+    mov ecx, 50                         ; wait up to 500 ms
+.eh_ow:
+    push eax
+    push ecx
+    mov bl, [edi + UC_BUS]
+    mov bh, [edi + UC_SLOT]
+    mov cl, [edi + UC_FUNC]
+    mov ch, al
+    call pci_read_dword
+    pop ecx
+    mov edx, eax
+    pop eax
+    test edx, (1 << 16)
+    jz .eh_ow_d
+    push eax
+    mov eax, 10
+    call usb_sleep_ms
+    pop eax
+    dec ecx
+    jnz .eh_ow
+.eh_ow_d:
+    pop ecx
+.eh_clr_smi:
+    add al, 4                           ; USBLEGCTLSTS
+    mov bl, [edi + UC_BUS]
+    mov bh, [edi + UC_SLOT]
+    mov cl, [edi + UC_FUNC]
+    mov ch, al
+    xor eax, eax
+    call pci_write_dword
+.eh_eecp_d:
+    pop edx
     lea ebp, [ebp + edx]                ; ebp = op_base
 
     ; Halt & reset EHCI
@@ -341,7 +415,7 @@ usb_add_ehci:
     inc edx
     jmp .eh_p
 .eh_pd:
-    mov eax, 60
+    mov eax, 100
     call usb_sleep_ms
 .rec:
     inc byte [usb_ctrl_cnt]
@@ -398,8 +472,8 @@ usb_add_uhci:
     mov cl, [edi + UC_FUNC]
     call pci_enable_io_mem_bm
     mov ch, 0xC0
-    mov eax, 0x00008F00
-    call pci_write_dword
+    mov ax, 0x8F00
+    call pci_write_word
 
     movzx edx, word [edi + UC_IO_BASE]
     ; Global reset 50 ms
@@ -510,7 +584,7 @@ usb_add_uhci:
     pop dx
     mov ax, 0x00C1
     out dx, ax
-    mov eax, 60
+    mov eax, 100
     call usb_sleep_ms
 
     ; Verify not halted
@@ -722,6 +796,10 @@ usb_control_xfer:
     call usb_slot_ptr
     mov [uct_buf], eax
 
+    ; Clear sticky UHCI_USBSTS before control transfer
+    mov eax, [ebp + 8]
+    call usb_clear_slot_sts
+
     ; Copy 8-byte SETUP packet
     mov esi, [ebp + 24]
     mov edi, [uct_setup]
@@ -902,6 +980,10 @@ usb_bulk_xfer:
     mov ebx, USB_OFF_TD_BULK
     call usb_slot_ptr
     mov [ubx_td], eax
+
+    ; Clear sticky UHCI_USBSTS before bulk transfer
+    movzx eax, byte [esi + UD_UHCI_SLOT]
+    call usb_clear_slot_sts
 
     cmp byte [ubx_in], 0
     je .out_ep
@@ -1119,12 +1201,47 @@ usb_enumerate_port:
     push eax
     call usb_control_xfer
     lea esp, [esp + 32]
+    jc .got_d8
+    ; Fallback for real FS USB 2.0 devices: fresh reset + 64-byte MPS GET_DESC(18)
+    cmp byte [ue_ls], 0
+    jne .done
+    call usb_reset_port
     jnc .done
+    mov [ue_ls], al
+    mov dword [ue_setup], 0x01000680
+    mov dword [ue_setup + 4], 0x00120000
+    push dword 1
+    push dword 18
+    push dword USB_DESC_BUF
+    push dword ue_setup
+    movzx eax, byte [ue_ls]
+    push eax
+    push dword 64
+    push dword 0
+    movzx eax, byte [edi + UC_UHCI_SLOT]
+    push eax
+    call usb_control_xfer
+    lea esp, [esp + 32]
+    jnc .done
+.got_d8:
     mov al, [USB_DESC_BUF + 7]
-    test al, al
-    jz .mps_d
+    cmp al, 8
+    je .mps_set
+    cmp al, 16
+    je .mps_set
+    cmp al, 32
+    je .mps_set
+    cmp al, 64
+    je .mps_set
+    mov al, 8
+.mps_set:
     mov [ebp + UD_MPS0], al
 .mps_d:
+    ; Windows-style clean port reset right before SET_ADDRESS (vital on ICH6-M!)
+    call usb_reset_port
+    jnc .done
+    mov [ue_ls], al
+
     ; 2. SET_ADDRESS(usb_next_addr)
     movzx edx, byte [usb_next_addr]
     inc byte [usb_next_addr]
@@ -1281,7 +1398,8 @@ usb_parse_config:
     lea edx, [esi + eax]
     mov al, [esi + 5]
     mov [ebp + UD_CFG_VAL], al
-    xor ecx, ecx                        ; current interface class match
+    mov byte [up_matched_intf], 0xFF
+    mov byte [up_cur_intf], 0xFF
 .pc_l:
     lea eax, [esi + 2]
     cmp eax, edx
@@ -1298,7 +1416,10 @@ usb_parse_config:
     cmp ebx, 9
     jb .pc_nx
     mov al, [esi + 2]
-    mov [ebp + UD_INTF_NUM], al
+    mov [up_cur_intf], al
+    ; If we already matched a primary class interface, don't let later interfaces clobber it
+    cmp byte [up_matched_intf], 0xFF
+    jne .pc_nx
     mov al, [esi + 5]                   ; class
     mov ah, [esi + 6]                   ; subclass
     mov cl, [esi + 7]                   ; protocol
@@ -1309,6 +1430,9 @@ usb_parse_config:
     cmp cl, 0x50                        ; Bulk-Only Transport
     jne .c_hid
     mov byte [ebp + UD_KIND], USB_KIND_MSC
+    mov al, [up_cur_intf]
+    mov [up_matched_intf], al
+    mov [ebp + UD_INTF_NUM], al
     jmp .pc_nx
 .c_hid:
     cmp al, 0x03                        ; HID
@@ -1318,14 +1442,23 @@ usb_parse_config:
     cmp cl, 0x01                        ; Keyboard
     jne .c_mou
     mov byte [ebp + UD_KIND], USB_KIND_HID_KBD
+    mov al, [up_cur_intf]
+    mov [up_matched_intf], al
+    mov [ebp + UD_INTF_NUM], al
     jmp .pc_nx
 .c_mou:
     cmp cl, 0x02                        ; Mouse
     jne .c_pad
     mov byte [ebp + UD_KIND], USB_KIND_HID_MOUSE
+    mov al, [up_cur_intf]
+    mov [up_matched_intf], al
+    mov [ebp + UD_INTF_NUM], al
     jmp .pc_nx
 .c_pad:
     mov byte [ebp + UD_KIND], USB_KIND_HID_PAD
+    mov al, [up_cur_intf]
+    mov [up_matched_intf], al
+    mov [ebp + UD_INTF_NUM], al
     jmp .pc_nx
 .c_bt:
     cmp al, 0xE0
@@ -1335,6 +1468,9 @@ usb_parse_config:
     cmp cl, 0x01
     jne .pc_nx
     mov byte [ebp + UD_KIND], USB_KIND_BT_HCI
+    mov al, [up_cur_intf]
+    mov [up_matched_intf], al
+    mov [ebp + UD_INTF_NUM], al
     jmp .pc_nx
 
 .pc_ep:
@@ -1342,10 +1478,21 @@ usb_parse_config:
     jne .pc_nx
     cmp ebx, 7
     jb .pc_nx
+    ; Only attach endpoints belonging to the matched interface (when matched)
+    cmp byte [up_matched_intf], 0xFF
+    je .pc_nx
+    mov al, [up_cur_intf]
+    cmp al, [up_matched_intf]
+    jne .pc_nx
     mov al, [esi + 2]                   ; ep addr
     mov ah, [esi + 3]                   ; attr
     and ah, 3
-    mov cl, [esi + 4]                   ; mps low
+    movzx ecx, word [esi + 4]           ; 16-bit wMaxPacketSize
+    and ecx, 0x07FF
+    cmp ecx, 64
+    jbe .ep_mps_ok
+    mov ecx, 64                         ; clamp to UHCI Full-Speed max
+.ep_mps_ok:
     cmp ah, 2                           ; Bulk
     jne .ep_intr
     test al, 0x80
@@ -1440,6 +1587,69 @@ usb_poll:
     popad
     ret
 
+; EAX = uhci_slot -> clears sticky UHCI_USBSTS (0x003F)
+usb_clear_slot_sts:
+    push eax
+    push ecx
+    push edx
+    push esi
+    mov bl, al
+    xor ecx, ecx
+.l:
+    cmp cl, [usb_ctrl_cnt]
+    jae .d
+    mov eax, ecx
+    shl eax, 5
+    lea esi, [USB_CTRLS_ADDR + eax]
+    cmp byte [esi + UC_IS_EHCI], 1
+    je .nx
+    cmp [esi + UC_UHCI_SLOT], bl
+    jne .nx
+    movzx edx, word [esi + UC_IO_BASE]
+    test dx, dx
+    jz .d
+    add dx, UHCI_USBSTS
+    mov ax, 0x003F
+    out dx, ax
+    jmp .d
+.nx:
+    inc ecx
+    jmp .l
+.d:
+    pop esi
+    pop edx
+    pop ecx
+    pop eax
+    ret
+
+; usb_rescan_all: re-registers existing USB MSC drives after ata_init & scans for new devices
+usb_rescan_all:
+    pushad
+    cmp byte [usb_ctrl_cnt], 0
+    je .done
+    xor ecx, ecx
+.re_l:
+    cmp ecx, USB_MAX_DEVS
+    jae .do_scan
+    mov eax, ecx
+    shl eax, 6
+    lea esi, [USB_DEVS_ADDR + eax]
+    cmp byte [esi + UD_PRESENT], 1
+    jne .re_nx
+    cmp byte [esi + UD_KIND], USB_KIND_MSC
+    jne .re_nx
+    mov byte [esi + UD_DRIVE_SLOT], 0xFF
+    mov eax, ecx
+    call usb_msc_attach
+.re_nx:
+    inc ecx
+    jmp .re_l
+.do_scan:
+    call usb_scan_ports
+.done:
+    popad
+    ret
+
 ; Shared Ring-3/Kernel USB Control ABI (HackABI v3 entry 63)
 ; EAX = op, EBX = arg
 usb_ctl_dispatch:
@@ -1486,6 +1696,8 @@ usb_dev_cnt:        db 0
 usb_uhci_slots:     db 0
 usb_next_addr:      db 1
 usb_hp_last_tick:   dd 0
+up_matched_intf:    db 0xFF
+up_cur_intf:        db 0xFF
 ue_ls:              db 0
 ue_idx:             db 0
 ue_setup:           times 8 db 0

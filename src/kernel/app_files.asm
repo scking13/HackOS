@@ -703,6 +703,24 @@ fm_build_addr_display:
     mov edi, term_tmp_line
     cmp byte [files_mode], 1
     je .smb
+    cmp byte [fs_mounted], 1
+    jne .loc_c
+    movzx eax, byte [fs_mounted_drive]
+    cmp eax, ATA_MAX_DRIVES
+    jae .loc_c
+    imul esi, eax, ATA_DRV_SZ
+    add esi, ata_drive_table
+    cmp byte [esi + AD_TYPE], ATA_TYPE_USB_MSC
+    jne .loc_c
+    mov word [edi], 'us'
+    mov al, [esi + AD_ROLE]
+    add al, '0'
+    mov [edi + 2], al
+    mov word [edi + 3], ':\'
+    mov byte [edi + 5], 0
+    popad
+    ret
+.loc_c:
     mov esi, str_fe_bc_c
     call copy_z_adv
     mov byte [edi], 0
@@ -1720,6 +1738,11 @@ fm_sidebar_click:
     jl .done
     cmp ebx, 42
     jge .c_f0
+    cmp byte [fs_mounted_drive], 0
+    je .c_hd0_ok
+    xor eax, eax
+    call disk_mgr_mount_drive
+.c_hd0_ok:
     mov byte [files_mode], 0
     mov byte [files_cat_filter], 0
     mov dword [files_sel_idx], 0
@@ -1747,7 +1770,7 @@ fm_sidebar_click:
     jmp .cat_done
 .c_f3:
     cmp ebx, 122
-    jge .c_net
+    jge .c_usb
     mov byte [files_mode], 0
     mov byte [files_cat_filter], 3
 .cat_done:
@@ -1756,13 +1779,62 @@ fm_sidebar_click:
     mov byte [gui_full_dirty], 1
     jmp .done
 
+.c_usb:
+    ; USB DRIVES section: header 126..142, drives 144..204 (up to 3 x 20px), Rescan 204..222
+    cmp ebx, 144
+    jl .done
+    cmp ebx, 204
+    jge .c_usb_rescan
+    sub ebx, 144
+    mov eax, ebx
+    xor edx, edx
+    mov ecx, 20
+    div ecx                             ; eax = usb ordinal (0..2)
+    mov edx, eax
+    xor ecx, ecx
+    xor edi, edi
+.fu_l:
+    movzx eax, byte [ata_drive_count]
+    cmp ecx, eax
+    jae .done
+    imul esi, ecx, ATA_DRV_SZ
+    add esi, ata_drive_table
+    cmp byte [esi + AD_TYPE], ATA_TYPE_USB_MSC
+    jne .fu_nx
+    cmp edi, edx
+    je .fu_hit
+    inc edi
+.fu_nx:
+    inc ecx
+    jmp .fu_l
+.fu_hit:
+    mov eax, ecx
+    call disk_mgr_mount_drive
+    mov byte [files_mode], 0
+    mov byte [files_cat_filter], 0
+    mov dword [files_sel_idx], 0
+    mov dword [files_scroll], 0
+    mov dword [files_status_ptr], str_fm_usb_mnt
+    call fm_hist_push
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.c_usb_rescan:
+    cmp ebx, 222
+    jge .c_net
+    call usb_rescan_all
+    call disk_mgr_scan_all
+    mov dword [files_status_ptr], str_fm_usb_rsc
+    mov byte [gui_full_dirty], 1
+    jmp .done
+
 .c_net:
-    ; NETWORK (SMB) items start at rel_y = 148:
-    ;   148..168: Discover LAN
-    ;   170..190: Saved server (if smb_host != 0)
-    ;   192..232: Discovered hosts (up to 2 x 20px)
-    ;   234..314: Disk shares tree (up to 4 x 20px)
-    ;   316..340: + Add / Creds...
+    ; NETWORK (SMB) items shifted down by 96px (starts at rel_y = 244):
+    ;   244..264: Discover LAN
+    ;   266..286: Saved server (if smb_host != 0)
+    ;   288..328: Discovered hosts (up to 2 x 20px)
+    ;   330..410: Disk shares tree (up to 4 x 20px)
+    ;   412..436: + Add / Creds...
+    sub ebx, 96
     cmp ebx, 148
     jl .done
     cmp ebx, 168
@@ -3160,6 +3232,8 @@ draw_client_files:
     jne .sb_c_nh
     cmp byte [files_cat_filter], 0
     jne .sb_c_nh
+    cmp byte [fs_mounted_drive], 0
+    jne .sb_c_nh
     call fm_draw_sb_hl
 .sb_c_nh:
     mov eax, [cli_x]
@@ -3194,12 +3268,103 @@ draw_client_files:
     mov ebx, 104
     call fm_draw_sb_cat
 
-    ; Section 2: NETWORK (SMB)
+    ; Section 2: USB DRIVES (rel_y = 126..222)
     mov eax, [cli_x]
     add eax, 8
     mov ebx, [cli_y]
     add ebx, [fm_top_cache]
-    add ebx, 130
+    add ebx, 126
+    mov esi, str_fe_sec_usb
+    mov edi, [thm_accent]
+    call gfx_draw_string
+
+    xor ecx, ecx
+    xor ebp, ebp                        ; USB row count (max 3)
+.sbu_l:
+    movzx eax, byte [ata_drive_count]
+    cmp ecx, eax
+    jae .sbu_end
+    cmp ebp, 3
+    jae .sbu_end
+    imul esi, ecx, ATA_DRV_SZ
+    add esi, ata_drive_table
+    cmp byte [esi + AD_TYPE], ATA_TYPE_USB_MSC
+    jne .sbu_nx
+    mov ebx, ebp
+    imul ebx, 20
+    add ebx, [cli_y]
+    add ebx, [fm_top_cache]
+    add ebx, 144
+    cmp byte [files_mode], 0
+    jne .sbu_nh
+    movzx eax, byte [fs_mounted_drive]
+    cmp eax, ecx
+    jne .sbu_nh
+    call fm_draw_sb_hl
+.sbu_nh:
+    push ecx
+    push ebp
+    push esi
+    mov edi, term_tmp_line
+    mov word [edi], 'us'
+    mov al, [esi + AD_ROLE]
+    add al, '0'
+    mov [edi + 2], al
+    mov word [edi + 3], ' ('
+    add edi, 5
+    mov eax, [esi + AD_SIZE_MB]
+    call dm_fmt_size_mb
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov word [edi], ')'
+    mov eax, [cli_x]
+    add eax, 10
+    push ebx
+    add ebx, 4
+    mov cl, 9
+    call fm_draw_item_icon
+    pop ebx
+    add eax, 18
+    add ebx, 2
+    mov esi, term_tmp_line
+    mov edi, 0x0050E890
+    mov ecx, 16
+    call gfx_draw_string_trunc
+    pop esi
+    pop ebp
+    pop ecx
+    inc ebp
+.sbu_nx:
+    inc ecx
+    jmp .sbu_l
+.sbu_end:
+    test ebp, ebp
+    jnz .sbu_rsc
+    mov eax, [cli_x]
+    add eax, 14
+    mov ebx, [cli_y]
+    add ebx, [fm_top_cache]
+    add ebx, 146
+    mov esi, str_fe_sb_nousb
+    mov edi, 0x008090A0
+    call gfx_draw_string
+.sbu_rsc:
+    mov eax, [cli_x]
+    add eax, 12
+    mov ebx, [cli_y]
+    add ebx, [fm_top_cache]
+    add ebx, 206
+    mov esi, str_fe_sb_rusb
+    mov edi, [thm_accent]
+    call gfx_draw_string
+
+    ; Section 3: NETWORK (SMB) (shifted down by +96px -> rel_y = 226)
+    mov eax, [cli_x]
+    add eax, 8
+    mov ebx, [cli_y]
+    add ebx, [fm_top_cache]
+    add ebx, 226
     mov esi, str_fe_sec_net
     mov edi, [thm_accent]
     call gfx_draw_string
@@ -3207,7 +3372,7 @@ draw_client_files:
     ; Discover LAN
     mov ebx, [cli_y]
     add ebx, [fm_top_cache]
-    add ebx, 148
+    add ebx, 244
     cmp byte [files_mode], 1
     jne .sb_d_nh
     cmp byte [smb_ui_view], 1
@@ -3232,7 +3397,7 @@ draw_client_files:
     je .sb_hosts
     mov ebx, [cli_y]
     add ebx, [fm_top_cache]
-    add ebx, 170
+    add ebx, 266
     mov eax, [cli_x]
     add eax, 14
     push ebx
@@ -3258,7 +3423,7 @@ draw_client_files:
     imul ebx, 20
     add ebx, [cli_y]
     add ebx, [fm_top_cache]
-    add ebx, 192
+    add ebx, 288
     imul esi, ebp, SMB_HOST_ENT_SZ
     add esi, SMB_HOST_TABLE
     mov eax, [cli_x]
@@ -3296,7 +3461,7 @@ draw_client_files:
     imul ebx, 20
     add ebx, [cli_y]
     add ebx, [fm_top_cache]
-    add ebx, 234
+    add ebx, 330
     imul esi, ebp, SMB_SHARE_ENT_SZ
     add esi, SMB_SHARE_TABLE
     mov eax, [cli_x]
@@ -3319,7 +3484,7 @@ draw_client_files:
     add eax, 10
     mov ebx, [cli_y]
     add ebx, [fm_top_cache]
-    add ebx, 318
+    add ebx, 414
     mov esi, str_fe_sb_add
     mov edi, [thm_accent]
     call gfx_draw_string
@@ -4056,6 +4221,11 @@ str_fe_sb_all:      db "All Files", 0
 str_fe_sb_doc:      db "Docs & Code", 0
 str_fe_sb_med:      db "Media (A/V)", 0
 str_fe_sb_web:      db "Web & Imgs", 0
+str_fe_sec_usb:     db "USB DRIVES", 0
+str_fe_sb_nousb:    db "(No USB)", 0
+str_fe_sb_rusb:     db "Rescan USB", 0
+str_fm_usb_mnt:     db "Mounted USB drive.", 0
+str_fm_usb_rsc:     db "USB scan complete.", 0
 str_fe_sec_net:     db "NETWORK (SMB)", 0
 str_fe_sb_scan:     db "Discover LAN", 0
 str_fe_sb_add:      db "+ Add / Creds...", 0

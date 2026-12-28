@@ -121,12 +121,21 @@ static void _reset_exec_start(jsthread *t);
 static void _clear_exec_start(jsthread *t);
 static void _ensure_listener_registered(jsthread *t, dom_node *node, dom_string *type);
 
+static struct browser_window *g_js_relayout_bw = NULL;
+static bool g_js_relayout_pending = false;
+
+static uint64_t _js_now_ms(void) {
+    if (g_os && g_os->ticks_ms) return (uint64_t)g_os->ticks_ms();
+    uint64_t now = 0;
+    (void)nsu_getmonotonic_ms(&now);
+    return now;
+}
+
 /* --- Timeout callback invoked by Duktape bytecode interpreter --- */
 duk_bool_t dukky_check_timeout(void *udata) {
     jsheap *heap = (jsheap *)udata;
     if (!heap || heap->exec_start_time == 0) return 0;
-    uint64_t now = 0;
-    (void)nsu_getmonotonic_ms(&now);
+    uint64_t now = _js_now_ms();
     return (now > heap->exec_start_time + heap->timeout_ms) ? 1 : 0;
 }
 
@@ -137,7 +146,7 @@ static void _duk_fatal(void *udata, const char *msg) {
 
 static void _reset_exec_start(jsthread *t) {
     if (!t || !t->heap) return;
-    (void)nsu_getmonotonic_ms(&t->heap->exec_start_time);
+    t->heap->exec_start_time = _js_now_ms();
 }
 
 static void _clear_exec_start(jsthread *t) {
@@ -164,17 +173,27 @@ static void _leave_thread(jsthread *t) {
     }
 }
 
-/* --- Post-mutation DOM sync helper --- */
+/* --- Post-mutation DOM sync helper (debounced to once per _on_poll) --- */
 static void _sync_after_dom_mutation(jsthread *t) {
     if (!t || !t->htmlc) return;
     html_content *htmlc = t->htmlc;
     if (htmlc->conversion_begun && htmlc->layout != NULL && htmlc->box_conversion_context == NULL) {
-        int vw = 746, vh = 466;
-        hackos_ns_get_view_size(&vw, &vh);
         if (t->bw) {
-            browser_window_reformat(t->bw, false, vw, vh);
+            g_js_relayout_bw = t->bw;
+            g_js_relayout_pending = true;
         }
     }
+    hackos_ns_mark_dirty();
+}
+
+void hackos_js_flush_relayout(void) {
+    if (!g_js_relayout_pending || !g_js_relayout_bw) return;
+    struct browser_window *bw = g_js_relayout_bw;
+    g_js_relayout_pending = false;
+    g_js_relayout_bw = NULL;
+    int vw = 746, vh = 466;
+    hackos_ns_get_view_size(&vw, &vh);
+    browser_window_reformat(bw, false, vw, vh);
     hackos_ns_mark_dirty();
 }
 
@@ -1797,7 +1816,9 @@ nserror js_newheap(int timeout, jsheap **heap) {
     if (!heap) return NSERROR_BAD_PARAMETER;
     jsheap *h = (jsheap *)calloc(1, sizeof(*h));
     if (!h) return NSERROR_NOMEM;
-    h->timeout_ms = (timeout > 0 ? (uint64_t)timeout : 5u) * 1000u;
+    uint64_t tmo = (timeout > 0 ? (uint64_t)timeout : 2u) * 1000u;
+    if (tmo > 2000u) tmo = 2000u;
+    h->timeout_ms = tmo;
     h->ctx = duk_create_heap(NULL, NULL, NULL, h, _duk_fatal);
     if (!h->ctx) {
         free(h);
@@ -1945,7 +1966,18 @@ nserror js_newthread(jsheap *heap, void *win_priv, void *doc_priv, jsthread **th
         "window.localStorage=__mkStore();window.sessionStorage=__mkStore();"
         "window.addEventListener=function(){};window.removeEventListener=function(){};"
         "window.scrollTo=function(){};window.requestAnimationFrame=function(f){return setTimeout(f,16);};"
-        "window.cancelAnimationFrame=clearTimeout;");
+        "window.cancelAnimationFrame=clearTimeout;"
+        "window.fetch=function(url,opts){"
+        "var o=opts||{};var m=o.method||'GET';var x=new XMLHttpRequest();"
+        "var resp=null;var err=null;"
+        "try{x.open(m,String(url),false);if(o.headers){for(var k in o.headers){if(Object.prototype.hasOwnProperty.call(o.headers,k))x.setRequestHeader(k,o.headers[k]);}}"
+        "x.send(o.body||null);"
+        "resp={ok:(x.status>=200&&x.status<300),status:x.status,statusText:x.statusText||'OK',"
+        "text:function(){return {then:function(f){return f(x.responseText||'');},catch:function(){return this;}};},"
+        "json:function(){return {then:function(f){try{return f(JSON.parse(x.responseText||'null'));}catch(e){return {then:function(){return this;},catch:function(cf){return cf(e);}};}}};}};"
+        "}catch(e){err=e;}"
+        "var p={then:function(ok,bad){if(err){if(bad)bad(err);return p;}try{var r=ok?ok(resp):resp;return (r&&typeof r.then==='function')?r:p;}catch(e){err=e;if(bad)bad(e);return p;}},"
+        "catch:function(bad){if(err&&bad)bad(err);return p;}};return p;};");
     duk_pop(ctx);
 
     duk_pop(ctx); /* pop global */
@@ -1972,6 +2004,10 @@ nserror js_closethread(jsthread *thread) {
 
 static void _duk_destroythread_now(jsthread *thread) {
     if (!thread) return;
+    if (thread->bw && thread->bw == g_js_relayout_bw) {
+        g_js_relayout_pending = false;
+        g_js_relayout_bw = NULL;
+    }
     jsheap *heap = thread->heap;
     (void)js_closethread(thread);
 

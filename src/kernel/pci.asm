@@ -88,6 +88,39 @@ pci_write_dword:
     pop eax
     ret
 
+; Write 16-bit PCI config word:
+; Input: BL=bus, BH=slot, CL=func, CH=offset, AX=value
+pci_write_word:
+    push eax
+    push edx
+    push eax
+    mov eax, 0x80000000
+    movzx edx, bl
+    shl edx, 16
+    or eax, edx
+    movzx edx, bh
+    shl edx, 11
+    or eax, edx
+    movzx edx, cl
+    and edx, 7
+    shl edx, 8
+    or eax, edx
+    movzx edx, ch
+    and edx, 0xFC
+    or eax, edx
+    mov dx, PCI_CFG_ADDR
+    out dx, eax
+    pop eax
+    mov dx, PCI_CFG_DATA
+    test ch, 2
+    jz .pw_lo
+    add dx, 2
+.pw_lo:
+    out dx, ax
+    pop edx
+    pop eax
+    ret
+
 ; Enable Memory Space (bit 1) and Bus Master (bit 2) on PCI device
 ; Input: BL=bus, BH=slot, CL=func
 pci_enable_mem_bm:

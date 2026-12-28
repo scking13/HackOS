@@ -979,6 +979,15 @@ gfx_draw_char:
     jle .done
 
     movzx edx, cl
+    cmp byte [ui_font_mode], 1
+    jne .classic_glyph
+    cmp cl, 0x20
+    jb .classic_glyph
+    cmp cl, 0x7F
+    ja .classic_glyph
+    jmp .draw_aa_glyph
+
+.classic_glyph:
     shl edx, 4
     add edx, [font_addr]
     mov [char_x], eax
@@ -1036,6 +1045,157 @@ gfx_draw_char:
     pop edx
 .done:
     popad
+    ret
+
+; Fast 4-bit anti-aliased glyph renderer (8x16, packed 2 nibbles/byte)
+.draw_aa_glyph:
+    sub edx, 0x20
+    shl edx, 6                          ; * 64 bytes/glyph
+    add edx, font_modern_aa
+    mov [char_x], eax
+    mov [char_fg], esi
+    mov [char_glyph], edx
+
+    ; Pre-clip row range [start_row .. end_row)
+    xor ecx, ecx
+    mov eax, [gfx_clip_y1]
+    sub eax, ebx
+    jle .aa_sr_ok
+    mov ecx, eax
+.aa_sr_ok:
+    mov edx, 16
+    mov eax, [gfx_clip_y2]
+    sub eax, ebx
+    cmp eax, edx
+    jge .aa_er_ok
+    mov edx, eax
+.aa_er_ok:
+    cmp ecx, edx
+    jge .done
+
+    lea eax, [ebx + ecx]
+    imul eax, [bb_pitch]
+    lea edi, [eax + BACKBUF_ADDR]
+    push edx                            ; [esp] = end_row
+.aa_row:
+    mov esi, [char_glyph]
+    lea esi, [esi + ecx*4]              ; 4 bytes per row (8 pixels)
+    mov [aa_row_ptr], esi
+    mov edx, [char_x]
+    xor ebx, ebx                        ; byte index 0..3
+.aa_byte:
+    mov esi, [aa_row_ptr]
+    movzx eax, byte [esi + ebx]
+    test eax, eax
+    jz .aa_skip2
+    ; Pixel 0 (high nibble)
+    push eax
+    shr eax, 4
+    call .aa_put
+    pop eax
+    inc edx
+    ; Pixel 1 (low nibble)
+    and eax, 0x0F
+    call .aa_put
+    inc edx
+    jmp .aa_nb
+.aa_skip2:
+    add edx, 2
+.aa_nb:
+    inc ebx
+    cmp ebx, 4
+    jb .aa_byte
+
+    add edi, [bb_pitch]
+    inc ecx
+    cmp ecx, [esp]
+    jb .aa_row
+    pop edx
+    jmp .done
+
+; EAX = alpha (0..15), EDX = x, EDI = row_ptr, [char_fg] = fg color
+.aa_put:
+    test eax, eax
+    jz .ap_ret
+    cmp edx, [gfx_clip_x1]
+    jl .ap_ret
+    cmp edx, [gfx_clip_x2]
+    jge .ap_ret
+    cmp eax, 15
+    jne .ap_blend
+    push ebx
+    mov ebx, [char_fg]
+    mov [edi + edx*4], ebx
+    pop ebx
+    ret
+.ap_blend:
+    push ebx
+    push ecx
+    push esi
+    push edx
+    mov [aa_alpha], eax
+    mov ebx, [edi + edx*4]              ; dst 0x00RRGGBB
+    mov ecx, [char_fg]                  ; src 0x00RRGGBB
+    mov esi, 15
+    sub esi, eax                        ; inv_a = 15 - a
+
+    ; Red
+    push ecx
+    push ebx
+    shr ecx, 16
+    and ecx, 0xFF
+    imul ecx, [aa_alpha]
+    shr ebx, 16
+    and ebx, 0xFF
+    imul ebx, esi
+    add ecx, ebx
+    add ecx, 7
+    imul ecx, 0x1111
+    shr ecx, 16
+    and ecx, 0xFF
+    shl ecx, 16
+    mov [aa_out], ecx
+    pop ebx
+    pop ecx
+
+    ; Green
+    push ecx
+    push ebx
+    shr ecx, 8
+    and ecx, 0xFF
+    imul ecx, [aa_alpha]
+    shr ebx, 8
+    and ebx, 0xFF
+    imul ebx, esi
+    add ecx, ebx
+    add ecx, 7
+    imul ecx, 0x1111
+    shr ecx, 16
+    and ecx, 0xFF
+    shl ecx, 8
+    or [aa_out], ecx
+    pop ebx
+    pop ecx
+
+    ; Blue
+    and ecx, 0xFF
+    imul ecx, [aa_alpha]
+    and ebx, 0xFF
+    imul ebx, esi
+    add ecx, ebx
+    add ecx, 7
+    imul ecx, 0x1111
+    shr ecx, 16
+    and ecx, 0xFF
+    or [aa_out], ecx
+
+    pop edx
+    mov eax, [aa_out]
+    mov [edi + edx*4], eax
+    pop esi
+    pop ecx
+    pop ebx
+.ap_ret:
     ret
 
 ; EAX=x, EBX=y, ESI=str, EDI=fg
@@ -2109,6 +2269,11 @@ bb_pitch:   dd 4096
 fb_bpp:     dd 32
 vbe_mode:   dd 0
 font_addr:  dd FONT_ADDR
+ui_font_mode: db 1
+aa_row_ptr: dd 0
+aa_alpha:   dd 0
+aa_out:     dd 0
+%include "src/kernel/font_modern_aa.inc"
 
 char_x:     dd 0
 char_y:     dd 0

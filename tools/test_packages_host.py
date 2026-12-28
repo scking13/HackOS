@@ -258,6 +258,7 @@ class MockOS:
         self.btns = []
         self.blit_transparent_black_hits = 0
         self.blit_opaque_black_hits = 0
+        self.blit_aa_gray_hits = 0
         self.strings = []
         self.rects = 0
         self._keep = []
@@ -597,6 +598,10 @@ class MockOS:
                     self.blit_transparent_black_hits += 1
                 elif px == 0x00000000:
                     self.blit_opaque_black_hits += 1
+                else:
+                    r, g, b = (px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF
+                    if r == g == b and 0 < r < 255:
+                        self.blit_aa_gray_hits += 1
 
     def _term_print(self, s, col):
         if s is not None:
@@ -1071,6 +1076,10 @@ def main():
             b"</script>"
             b"</body></html>"
         )
+        hang_html = (
+            b"<!DOCTYPE html><html><head><title>Hang Guard</title></head>"
+            b"<body><p>Before loop</p><script>while(true){}</script><p>After</p></body></html>"
+        )
         app_js = b"window.__extLoaded = true; document.title = 'JS External Title';"
 
         def router(url):
@@ -1091,6 +1100,8 @@ def main():
                 return 200, tiny_png, "image/png"
             if url == "http://example.test/js.html":
                 return 200, js_page_html, "text/html"
+            if url == "http://example.test/hang.html":
+                return 200, hang_html, "text/html"
             if url == "http://example.test/app.js":
                 return 200, app_js, "application/javascript"
             return 404, b"Not found", "text/plain"
@@ -1115,11 +1126,13 @@ def main():
         assert m.blits, "expected initial about:welcome blit"
 
         # Verify all toolbar buttons use client-relative coords inside (0..760, 0..32)
+        # and tab-bar '+' button sits inside (0..760, 32..56)
         btn_labels = {b[4] for b in m.btns}
-        for lbl in ("<", ">", "R", "X", "H", "Go", "JS"):
-            assert lbl in btn_labels, f"missing toolbar btn {lbl!r}: {m.btns}"
+        for lbl in ("<", ">", "R", "X", "H", "*", "B", "Go", "JS", "+"):
+            assert lbl in btn_labels, f"missing toolbar/tab btn {lbl!r}: {m.btns}"
         for x, y, w, h, lbl, fl in m.btns:
-            assert 0 <= x and x + w <= 760 and 0 <= y and y + h <= 32, \
+            max_y = 56 if lbl == "+" else 32
+            assert 0 <= x and x + w <= 760 and 0 <= y and y + h <= max_y, \
                 f"toolbar btn {lbl!r} out of client-relative bounds: {(x, y, w, h)}"
 
         # Verify pure black (#000000) is NOT emitted as 0xFF000000 transparent sentinel
@@ -1168,17 +1181,43 @@ def main():
         assert m.blit_opaque_black_hits > 0, \
             "expected opaque black (0x00000000) pixels on default-styled HTML JS page!"
 
+        # Verify TrueType anti-aliased intermediate gray pixels exist on rendered text
+        aa_pixels = m.blit_aa_gray_hits
+        assert aa_pixels > 0, "expected anti-aliased TrueType gray pixels (aa_pixels > 0)!"
+
+        # Verify JS setTimeout, console.log, multi-tab (Ctrl+T/W), zoom (Ctrl+=/0)
         assert "http://example.test/app.js" in fetched_urls, f"external JS not fetched: {fetched_urls}"
         lib.hackos_js_last_console.restype = ctypes.c_char_p
         last_con = (lib.hackos_js_last_console() or b"").decode("latin1", "replace")
         assert "hi from duktape" in last_con, f"expected console.log from Duktape, got {last_con!r}"
         assert any("JS Timer Title" in t for t in m.win_titles), f"setTimeout did not update title: {m.win_titles}"
 
+        # Infinite-loop JS timeout guard test (must abort cleanly within ~5s)
+        import time as _time
+        t0 = _time.monotonic()
+        vt.on_click(0, 220, 14, 1)
+        for _ in range(40):
+            vt.on_key(0, 0x08, 0)
+        for ch in "http://example.test/hang.html":
+            vt.on_key(0, ord(ch), 0)
+        vt.on_key(0, 0x0A, 0)
+        for _ in range(10):
+            m.ticks += 50
+            vt.on_poll(0, m.ticks)
+        elapsed = _time.monotonic() - t0
+        assert elapsed < 5.0, f"JS infinite loop took too long: {elapsed:.2f}s"
+
+        # Multi-tab + zoom smoke test
+        vt.on_key(0, ord('t'), 2)  # Ctrl+T new tab
+        vt.on_key(0, ord('='), 2)  # Ctrl+= zoom in
+        vt.on_key(0, ord('0'), 2)  # Ctrl+0 reset zoom
+        vt.on_key(0, ord('w'), 2)  # Ctrl+W close tab
+
         # Hover (BTN_MOVE=16), scroll, and clean close
         vt.on_click(0, 40, 120, 16)
         vt.on_wheel(0, -1)
         vt.on_close(0)
-        return f"UI+black+JS(ext+DOM+timer)+301+gzip+CSS+PNG OK (urls={len(fetched_urls)} title={m.win_titles[-1]!r} con={last_con!r} leaked={len(m.allocs)})"
+        return f"TTF(aa={aa_pixels})+Timeout({elapsed:.2f}s)+Tabs+Zoom+JS+301+gzip+CSS+PNG OK (urls={len(fetched_urls)} title={m.win_titles[-1]!r} leaked={len(m.allocs)})"
 
     print(f"Testing HackOS host DLLs in {DLL_DIR}...")
     for name, fn in [

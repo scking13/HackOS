@@ -86,6 +86,22 @@ fs_mount_active:
     add esi, 16
     dec ecx
     jnz .pt_l
+    ; No MBR 0x0C/0x0B partition: check if LBA 0 itself is a superfloppy FAT32 BPB
+    cmp word [FS_IO_BUF + 510], 0xAA55
+    jne .read_bpb
+    cmp word [FS_IO_BUF + 11], 512
+    jne .read_bpb
+    cmp byte [FS_IO_BUF + 13], 0
+    je .read_bpb
+    cmp dword [FS_IO_BUF + 36], 0
+    je .read_bpb
+    cmp dword [FS_IO_BUF + 44], 2
+    jb .read_bpb
+    cmp dword [FS_IO_BUF + 82], "FAT3"
+    jne .read_bpb
+    cmp byte [FS_IO_BUF + 86], '2'
+    jne .read_bpb
+    mov dword [fat_part_lba], 0
     jmp .read_bpb
 .pt_found:
     mov eax, [esi + 8]

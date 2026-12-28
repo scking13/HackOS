@@ -69,7 +69,7 @@
 ;   0x07000000 - RAM_END              PMM allocatable physical pages (Ring 3)
 ; ============================================================================
 
-%define HACKOS_VERSION "v0.21.0"
+%define HACKOS_VERSION "v0.22.0"
 
 FONT_ADDR          equ 0x00005000
 VBE_INFO_ADDR      equ 0x00006000

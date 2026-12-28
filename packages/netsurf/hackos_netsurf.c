@@ -9,6 +9,7 @@
 #include "utils/corestrings.h"
 #include "desktop/gui_internal.h"
 #include "desktop/browser_history.h"
+#include "desktop/search.h"
 #include "netsurf/netsurf.h"
 
 #include <stdlib.h>
@@ -74,6 +75,140 @@ static void _sched_pump(uint32_t now_ms, int max_steps) {
     }
 }
 
+static int _chrome_top(const HackNSApp *a) {
+    (void)a;
+    return NS_TOPBAR_H + NS_TABBAR_H;
+}
+
+static int _chrome_bot(const HackNSApp *a) {
+    return NS_STATUS_H + ((a && a->find_open) ? NS_FINDBAR_H : 0);
+}
+
+/* --- Persistent Bookmarks (/ns_bmarks.txt) & History (/ns_hist.txt) --- */
+#define NS_MAX_BMARKS  32
+#define NS_MAX_HIST    64
+#define NS_FN_BMARKS   "/ns_bmarks.txt"
+#define NS_FN_HIST     "/ns_hist.txt"
+
+typedef struct {
+    char url[NS_URL_MAX];
+    char title[NS_TITLE_MAX];
+} HackNSEntry;
+
+static HackNSEntry g_bmarks[NS_MAX_BMARKS];
+static int g_bmark_cnt = 0;
+static HackNSEntry g_hist[NS_MAX_HIST];
+static int g_hist_cnt = 0;
+static bool g_bh_loaded = false;
+
+static void _bh_save_list(const char *fname, const HackNSEntry *arr, int cnt) {
+    if (!g_os || !g_os->fs_write) return;
+    char *buf = (char *)malloc(16384);
+    if (!buf) return;
+    size_t pos = 0;
+    for (int i = 0; i < cnt && pos + 640 < 16384; i++) {
+        int n = snprintf(buf + pos, 16384 - pos, "%s|%s\n", arr[i].url, arr[i].title);
+        if (n > 0) pos += (size_t)n;
+    }
+    g_os->fs_write(fname, buf, (uint32_t)pos);
+    free(buf);
+}
+
+static int _bh_load_list(const char *fname, HackNSEntry *arr, int max_cnt) {
+    if (!g_os || !g_os->fs_read) return 0;
+    char *buf = (char *)malloc(16384);
+    if (!buf) return 0;
+    int rd = g_os->fs_read(fname, buf, 16383);
+    int cnt = 0;
+    if (rd > 0) {
+        buf[rd] = '\0';
+        char *p = buf;
+        while (*p && cnt < max_cnt) {
+            char *nl = strchr(p, '\n');
+            if (nl) *nl = '\0';
+            char *cr = strchr(p, '\r');
+            if (cr) *cr = '\0';
+            if (*p) {
+                char *sep = strchr(p, '|');
+                if (sep) {
+                    *sep = '\0';
+                    strncpy(arr[cnt].url, p, NS_URL_MAX - 1);
+                    arr[cnt].url[NS_URL_MAX - 1] = '\0';
+                    strncpy(arr[cnt].title, sep + 1, NS_TITLE_MAX - 1);
+                    arr[cnt].title[NS_TITLE_MAX - 1] = '\0';
+                } else {
+                    strncpy(arr[cnt].url, p, NS_URL_MAX - 1);
+                    arr[cnt].url[NS_URL_MAX - 1] = '\0';
+                    strncpy(arr[cnt].title, p, NS_TITLE_MAX - 1);
+                    arr[cnt].title[NS_TITLE_MAX - 1] = '\0';
+                }
+                cnt++;
+            }
+            if (!nl) break;
+            p = nl + 1;
+        }
+    }
+    free(buf);
+    return cnt;
+}
+
+static void _bh_ensure_loaded(void) {
+    if (g_bh_loaded) return;
+    g_bh_loaded = true;
+    g_bmark_cnt = _bh_load_list(NS_FN_BMARKS, g_bmarks, NS_MAX_BMARKS);
+    g_hist_cnt  = _bh_load_list(NS_FN_HIST, g_hist, NS_MAX_HIST);
+}
+
+static void _bmark_add(const char *url, const char *title) {
+    if (!url || !url[0] || strncmp(url, "data:", 5) == 0) return;
+    _bh_ensure_loaded();
+    for (int i = 0; i < g_bmark_cnt; i++) {
+        if (strcmp(g_bmarks[i].url, url) == 0) return;
+    }
+    if (g_bmark_cnt >= NS_MAX_BMARKS) return;
+    strncpy(g_bmarks[g_bmark_cnt].url, url, NS_URL_MAX - 1);
+    g_bmarks[g_bmark_cnt].url[NS_URL_MAX - 1] = '\0';
+    strncpy(g_bmarks[g_bmark_cnt].title, (title && title[0]) ? title : url, NS_TITLE_MAX - 1);
+    g_bmarks[g_bmark_cnt].title[NS_TITLE_MAX - 1] = '\0';
+    g_bmark_cnt++;
+    _bh_save_list(NS_FN_BMARKS, g_bmarks, g_bmark_cnt);
+}
+
+static void _hist_record(const char *url, const char *title) {
+    if (!url || !url[0] || strncmp(url, "data:", 5) == 0 || strncmp(url, "about:", 6) == 0) return;
+    _bh_ensure_loaded();
+    if (g_hist_cnt > 0 && strcmp(g_hist[0].url, url) == 0) return;
+    int keep = (g_hist_cnt < NS_MAX_HIST) ? g_hist_cnt : (NS_MAX_HIST - 1);
+    if (keep > 0) memmove(&g_hist[1], &g_hist[0], (size_t)keep * sizeof(HackNSEntry));
+    strncpy(g_hist[0].url, url, NS_URL_MAX - 1);
+    g_hist[0].url[NS_URL_MAX - 1] = '\0';
+    strncpy(g_hist[0].title, (title && title[0]) ? title : url, NS_TITLE_MAX - 1);
+    g_hist[0].title[NS_TITLE_MAX - 1] = '\0';
+    if (g_hist_cnt < NS_MAX_HIST) g_hist_cnt++;
+    _bh_save_list(NS_FN_HIST, g_hist, g_hist_cnt);
+}
+
+static bool _build_bh_data_url(const char *heading, const HackNSEntry *arr, int cnt, char *out, size_t cap) {
+    size_t pos = 0;
+    int n = snprintf(out + pos, cap - pos,
+                     "data:text/html,<html><head><title>%s</title></head>"
+                     "<body style='font-family:sans-serif;padding:12px;'>"
+                     "<h2>%s</h2><p><a href='about:bookmarks'>Bookmarks</a> | "
+                     "<a href='about:history'>History</a> | <a href='about:welcome'>Home</a></p><ul>",
+                     heading, heading);
+    if (n > 0) pos += (size_t)n;
+    if (cnt == 0) {
+        n = snprintf(out + pos, cap - pos, "<li>(Empty)</li>");
+        if (n > 0) pos += (size_t)n;
+    }
+    for (int i = 0; i < cnt && pos + 320 < cap; i++) {
+        n = snprintf(out + pos, cap - pos, "<li><a href='%s'>%s</a></li>", arr[i].url, arr[i].title);
+        if (n > 0) pos += (size_t)n;
+    }
+    n = snprintf(out + pos, cap - pos, "</ul></body></html>");
+    return (n > 0 && pos + (size_t)n < cap);
+}
+
 /* --- GUI Window table --- */
 static struct gui_window *hgw_create(struct browser_window *bw,
                                      struct gui_window *existing,
@@ -84,9 +219,10 @@ static struct gui_window *hgw_create(struct browser_window *bw,
     if (!gw) return NULL;
     gw->bw = bw;
     gw->view_w = (g_ns_app && g_ns_app->last_cw > NS_SCROLLBAR_W) ? (g_ns_app->last_cw - NS_SCROLLBAR_W) : 746;
-    gw->view_h = (g_ns_app && g_ns_app->last_ch > NS_TOPBAR_H + NS_STATUS_H) ? (g_ns_app->last_ch - NS_TOPBAR_H - NS_STATUS_H) : 466;
+    gw->view_h = (g_ns_app && g_ns_app->last_ch > _chrome_top(g_ns_app) + _chrome_bot(g_ns_app))
+                 ? (g_ns_app->last_ch - _chrome_top(g_ns_app) - _chrome_bot(g_ns_app)) : 442;
     gw->dirty = true;
-    strcpy(gw->title, "NetSurf 3.11");
+    strcpy(gw->title, "NetSurf 3.12");
     strcpy(gw->status, "Ready");
     if (g_ns_app && !g_ns_app->gw) g_ns_app->gw = gw;
     return gw;
@@ -181,11 +317,12 @@ static nserror hgw_set_url(struct gui_window *gw, struct nsurl *url) {
     if (!s) return NSERROR_OK;
     strncpy(gw->url, s, NS_URL_MAX - 1);
     gw->url[NS_URL_MAX - 1] = '\0';
-    if (g_ns_app && !g_ns_app->url_focused) {
+    if (g_ns_app && g_ns_app->gw == gw && !g_ns_app->url_focused) {
         strncpy(g_ns_app->url_edit, gw->url, NS_URL_MAX - 1);
         g_ns_app->url_edit[NS_URL_MAX - 1] = '\0';
         g_ns_app->url_len = (int)strlen(g_ns_app->url_edit);
     }
+    _hist_record(gw->url, gw->title);
     return NSERROR_OK;
 }
 
@@ -325,10 +462,78 @@ void hackos_ns_get_view_size(int *w, int *h) {
     if (h) *h = (g_ns_app && g_ns_app->gw && g_ns_app->gw->view_h > 0) ? g_ns_app->gw->view_h : 466;
 }
 
+static void _sync_active_tab(HackNSApp *a) {
+    if (!a || a->tab_count <= 0) return;
+    if (a->active_tab < 0) a->active_tab = 0;
+    if (a->active_tab >= a->tab_count) a->active_tab = a->tab_count - 1;
+    a->gw = a->tabs[a->active_tab].gw;
+    strncpy(a->url_edit, a->tabs[a->active_tab].url_edit, NS_URL_MAX - 1);
+    a->url_edit[NS_URL_MAX - 1] = '\0';
+    a->url_len = (int)strlen(a->url_edit);
+    if (a->gw) {
+        a->gw->dirty = true;
+        if (g_os && g_os->win_set_title) g_os->win_set_title(a->slot_id, a->gw->title);
+    }
+}
+
+static void _save_active_tab_url(HackNSApp *a) {
+    if (!a || a->active_tab < 0 || a->active_tab >= a->tab_count) return;
+    strncpy(a->tabs[a->active_tab].url_edit, a->url_edit, NS_URL_MAX - 1);
+    a->tabs[a->active_tab].url_edit[NS_URL_MAX - 1] = '\0';
+    a->tabs[a->active_tab].url_len = a->url_len;
+}
+
+static void _new_tab(HackNSApp *a, const char *init_url) {
+    if (!a || a->tab_count >= NS_MAX_TABS) return;
+    _save_active_tab_url(a);
+    const char *u = (init_url && init_url[0]) ? init_url : "about:welcome";
+    nsurl *url = NULL;
+    struct browser_window *bw = NULL;
+    struct gui_window *prev_gw = a->gw;
+    a->gw = NULL;
+    if (nsurl_create(u, &url) == NSERROR_OK && url) {
+        browser_window_create(BW_CREATE_HISTORY, url, NULL, NULL, &bw);
+        nsurl_unref(url);
+    }
+    struct gui_window *ngw = a->gw;
+    a->gw = prev_gw;
+    if (!ngw) return;
+    int idx = a->tab_count++;
+    a->tabs[idx].gw = ngw;
+    a->tabs[idx].zoom_pct = 100;
+    strncpy(a->tabs[idx].url_edit, u, NS_URL_MAX - 1);
+    a->tabs[idx].url_edit[NS_URL_MAX - 1] = '\0';
+    a->tabs[idx].url_len = (int)strlen(a->tabs[idx].url_edit);
+    a->active_tab = idx;
+    _sync_active_tab(a);
+    _sched_pump(_now_ms(), 8);
+}
+
+static void _close_tab(HackNSApp *a, int idx) {
+    if (!a || a->tab_count <= 1 || idx < 0 || idx >= a->tab_count) return;
+    struct gui_window *tgw = a->tabs[idx].gw;
+    if (tgw && tgw->bw) {
+        browser_window_destroy(tgw->bw);
+    }
+    for (int i = idx; i + 1 < a->tab_count; i++) {
+        a->tabs[i] = a->tabs[i + 1];
+    }
+    a->tab_count--;
+    if (a->active_tab >= a->tab_count) a->active_tab = a->tab_count - 1;
+    _sync_active_tab(a);
+    if (g_os && g_os->request_redraw) g_os->request_redraw();
+}
+
 static void _navigate_url(HackNSApp *a, const char *raw) {
     if (!a || !a->gw || !a->gw->bw || !raw || !raw[0]) return;
-    char norm[NS_URL_MAX];
-    if (strstr(raw, "://") || strncmp(raw, "about:", 6) == 0 || strncmp(raw, "data:", 5) == 0) {
+    char norm[4096];
+    if (strcmp(raw, "about:bookmarks") == 0) {
+        _bh_ensure_loaded();
+        if (!_build_bh_data_url("Bookmarks", g_bmarks, g_bmark_cnt, norm, sizeof(norm))) return;
+    } else if (strcmp(raw, "about:history") == 0) {
+        _bh_ensure_loaded();
+        if (!_build_bh_data_url("History", g_hist, g_hist_cnt, norm, sizeof(norm))) return;
+    } else if (strstr(raw, "://") || strncmp(raw, "about:", 6) == 0 || strncmp(raw, "data:", 5) == 0) {
         strncpy(norm, raw, sizeof(norm) - 1);
         norm[sizeof(norm) - 1] = '\0';
     } else {
@@ -341,6 +546,21 @@ static void _navigate_url(HackNSApp *a, const char *raw) {
         a->gw->dirty = true;
         _sched_pump(_now_ms(), 8);
     }
+}
+
+static void _apply_zoom(HackNSApp *a, int delta_pct, bool reset) {
+    if (!a || !a->gw || !a->gw->bw) return;
+    int idx = a->active_tab;
+    int z = reset ? 100 : (a->tabs[idx].zoom_pct + delta_pct);
+    if (z < 75) z = 75;
+    if (z > 175) z = 175;
+    a->tabs[idx].zoom_pct = z;
+    browser_window_set_scale(a->gw->bw, (float)z / 100.0f, true);
+    char msg[32];
+    snprintf(msg, sizeof(msg), "Zoom: %d%%", z);
+    hgw_set_status(a->gw, msg);
+    a->gw->dirty = true;
+    if (g_os && g_os->request_redraw) g_os->request_redraw();
 }
 
 static void _ensure_fb(HackNSApp *a, int vw, int vh) {
@@ -379,10 +599,12 @@ static void _draw_toolbar(HackNSApp *a, int cx, int cy, int cw) {
     g_os->ui_draw_btn(56,  4, 24, 24, "R", 0);
     g_os->ui_draw_btn(82,  4, 24, 24, "X", stop_flags);
     g_os->ui_draw_btn(108, 4, 24, 24, "H", 0);
+    g_os->ui_draw_btn(134, 4, 24, 24, "*", 0);
+    g_os->ui_draw_btn(160, 4, 24, 24, "B", 0);
 
     int js_x = cw - 38;
     int go_x = cw - 78;
-    int ux = 138;
+    int ux = 190;
     int uw = go_x - ux - 4;
     if (uw < 60) uw = 60;
 
@@ -408,11 +630,34 @@ static void _draw_toolbar(HackNSApp *a, int cx, int cy, int cw) {
     /* [Go] and [JS] buttons (client-relative) */
     g_os->ui_draw_btn(go_x, 4, 36, 24, "Go", 1);
     g_os->ui_draw_btn(js_x, 4, 34, 24, "JS", js_on ? 1 : 0);
+
+    /* Tab bar (y = NS_TOPBAR_H .. NS_TOPBAR_H + NS_TABBAR_H) */
+    int ty = cy + NS_TOPBAR_H;
+    g_os->gfx_fill_rect(cx, ty, cw, NS_TABBAR_H, 0x0011161Fu);
+    g_os->gfx_hline(cx, ty + NS_TABBAR_H - 1, cw, border);
+    int tx = 4;
+    int tw = (cw - 36) / (a->tab_count > 0 ? a->tab_count : 1);
+    if (tw > 160) tw = 160;
+    if (tw < 60) tw = 60;
+    for (int i = 0; i < a->tab_count; i++) {
+        bool act = (i == a->active_tab);
+        g_os->gfx_fill_rect(cx + tx, ty + 2, tw - 2, NS_TABBAR_H - 3, act ? 0x001E293Bu : 0x000D121Au);
+        g_os->gfx_rect_outline(cx + tx, ty + 2, tw - 2, NS_TABBAR_H - 3, act ? accent : border);
+        const char *ttl = (a->tabs[i].gw && a->tabs[i].gw->title[0]) ? a->tabs[i].gw->title : "New Tab";
+        g_os->gfx_draw_string_trunc(cx + tx + 5, ty + 5, ttl, act ? 0x00F8FAFCu : 0x0094A3B8u, (tw - 24) / 8);
+        if (a->tab_count > 1) {
+            g_os->gfx_draw_string(cx + tx + tw - 14, ty + 5, "x", 0x0094A3B8u);
+        }
+        tx += tw;
+    }
+    if (a->tab_count < NS_MAX_TABS) {
+        g_os->ui_draw_btn(tx + 2, NS_TOPBAR_H + 2, 24, NS_TABBAR_H - 4, "+", 0);
+    }
 }
 
 static void _draw_scrollbar(HackNSApp *a, int cx, int cy, int cw, int vh) {
     int sx = cx + cw - NS_SCROLLBAR_W;
-    int sy = cy + NS_TOPBAR_H;
+    int sy = cy + _chrome_top(a);
     uint32_t border = g_os->theme_color(THM_GRID_LINE);
     g_os->gfx_fill_rect(sx, sy, NS_SCROLLBAR_W, vh, 0x00161B22u);
     g_os->gfx_vline(sx, sy, vh, border);
@@ -435,8 +680,10 @@ static void _on_draw(uint32_t ctx, int cx, int cy, int cw, int ch) {
     a->last_cw = cw;
     a->last_ch = ch;
 
+    int top_h = _chrome_top(a);
+    int bot_h = _chrome_bot(a);
     int vw = cw - NS_SCROLLBAR_W;
-    int vh = ch - NS_TOPBAR_H - NS_STATUS_H;
+    int vh = ch - top_h - bot_h;
     if (vw < 16) vw = 16;
     if (vh < 16) vh = 16;
     _ensure_fb(a, vw, vh);
@@ -463,10 +710,22 @@ static void _on_draw(uint32_t ctx, int cx, int cy, int cw, int ch) {
             browser_window_redraw(a->gw->bw, -a->gw->scroll_x, -a->gw->scroll_y, &cv.clip, &rctx);
             a->gw->dirty = false;
         }
-        g_os->gfx_blit_argb(cx, cy + NS_TOPBAR_H, a->fb_w, a->fb_h, a->fb);
+        g_os->gfx_blit_argb(cx, cy + top_h, a->fb_w, a->fb_h, a->fb);
     }
 
     _draw_scrollbar(a, cx, cy, cw, vh);
+
+    /* Optional Find-in-Page bar (Ctrl+F) */
+    if (a->find_open) {
+        int fy = cy + ch - NS_STATUS_H - NS_FINDBAR_H;
+        g_os->gfx_fill_rect(cx, fy, cw, NS_FINDBAR_H, 0x00131922u);
+        g_os->gfx_hline(cx, fy, cw, g_os->theme_color(THM_GRID_LINE));
+        g_os->gfx_draw_string(cx + 8, fy + 4, "Find:", 0x0094A3B8u);
+        g_os->gfx_fill_rect(cx + 52, fy + 3, 220, 18, 0x000B0F17u);
+        g_os->gfx_rect_outline(cx + 52, fy + 3, 220, 18, g_os->theme_color(THM_ACCENT));
+        g_os->gfx_draw_string_trunc(cx + 56, fy + 4, a->find_text, 0x00F0F6FCu, 26);
+        g_os->gfx_draw_string(cx + 280, fy + 4, "[Enter=Next Esc=Close]", 0x0064748Bu);
+    }
 
     /* Status bar */
     int sy = cy + ch - NS_STATUS_H;
@@ -490,7 +749,71 @@ static void _on_key(uint32_t ctx, uint32_t ch, uint32_t mods) {
     bool ctrl = (mods & 2u) != 0;
 
     if (ctrl && (ch == 'l' || ch == 'L' || ch == 12)) {
+        a->find_open = false;
         a->url_focused = true;
+        if (g_os && g_os->request_redraw) g_os->request_redraw();
+        return;
+    }
+    if (ctrl && (ch == 't' || ch == 'T' || ch == 20)) {
+        a->url_focused = false;
+        a->find_open = false;
+        _new_tab(a, "about:welcome");
+        if (g_os && g_os->request_redraw) g_os->request_redraw();
+        return;
+    }
+    if (ctrl && (ch == 'w' || ch == 'W' || ch == 23)) {
+        _close_tab(a, a->active_tab);
+        return;
+    }
+    if (ctrl && ch == 9) {
+        if (a->tab_count > 1) {
+            _save_active_tab_url(a);
+            a->active_tab = (a->active_tab + 1) % a->tab_count;
+            _sync_active_tab(a);
+            if (g_os && g_os->request_redraw) g_os->request_redraw();
+        }
+        return;
+    }
+    if (ctrl && (ch == 'f' || ch == 'F' || ch == 6)) {
+        a->url_focused = false;
+        a->find_open = true;
+        if (g_os && g_os->request_redraw) g_os->request_redraw();
+        return;
+    }
+    if (ctrl && (ch == 'b' || ch == 'B' || ch == 2)) {
+        a->url_focused = false;
+        _navigate_url(a, "about:bookmarks");
+        return;
+    }
+    if (ctrl && (ch == '+' || ch == '=')) {
+        _apply_zoom(a, 15, false);
+        return;
+    }
+    if (ctrl && ch == '-') {
+        _apply_zoom(a, -15, false);
+        return;
+    }
+    if (ctrl && ch == '0') {
+        _apply_zoom(a, 0, true);
+        return;
+    }
+
+    if (a->find_open) {
+        if (ch == KEY_ESC) {
+            a->find_open = false;
+            browser_window_search_clear(a->gw->bw);
+        } else if (ch == KEY_ENTER || ch == '\r') {
+            browser_window_search(a->gw->bw, NULL, SEARCH_FLAG_FORWARDS | SEARCH_FLAG_SHOWALL, a->find_text);
+        } else if (ch == KEY_BS || ch == 127) {
+            if (a->find_len > 0) a->find_text[--a->find_len] = '\0';
+            if (a->find_len > 0) browser_window_search(a->gw->bw, NULL, SEARCH_FLAG_FORWARDS | SEARCH_FLAG_SHOWALL, a->find_text);
+            else browser_window_search_clear(a->gw->bw);
+        } else if (ch >= 32 && ch < 127 && a->find_len < NS_FIND_MAX - 2) {
+            a->find_text[a->find_len++] = (char)ch;
+            a->find_text[a->find_len] = '\0';
+            browser_window_search(a->gw->bw, NULL, SEARCH_FLAG_FORWARDS | SEARCH_FLAG_SHOWALL, a->find_text);
+        }
+        a->gw->dirty = true;
         if (g_os && g_os->request_redraw) g_os->request_redraw();
         return;
     }
@@ -560,13 +883,15 @@ static void _on_click(uint32_t ctx, int rx, int ry, uint32_t buttons) {
     HackNSApp *a = g_ns_app;
     if (!a || !a->gw || !a->gw->bw) return;
 
+    int top_h = _chrome_top(a);
+    int bot_h = _chrome_bot(a);
     int cw = a->last_cw > 0 ? a->last_cw : 760;
     int ch = a->last_ch > 0 ? a->last_ch : 520;
     int vw = cw - NS_SCROLLBAR_W;
-    int vh = ch - NS_TOPBAR_H - NS_STATUS_H;
+    int vh = ch - top_h - bot_h;
     int js_x = cw - 38;
     int go_x = cw - 78;
-    int ux = 138;
+    int ux = 190;
     int uw = go_x - ux - 4;
     if (uw < 60) uw = 60;
 
@@ -600,6 +925,13 @@ static void _on_click(uint32_t ctx, int rx, int ry, uint32_t buttons) {
         } else if (rx >= 108 && rx < 132) {
             a->url_focused = false;
             _navigate_url(a, "about:welcome");
+        } else if (rx >= 134 && rx < 158) {
+            a->url_focused = false;
+            _bmark_add(a->gw->url, a->gw->title);
+            hgw_set_status(a->gw, "Bookmarked!");
+        } else if (rx >= 160 && rx < 184) {
+            a->url_focused = false;
+            _navigate_url(a, "about:bookmarks");
         } else if (rx >= ux && rx < ux + uw) {
             a->url_focused = true;
         } else if (rx >= go_x && rx < go_x + 36) {
@@ -618,13 +950,40 @@ static void _on_click(uint32_t ctx, int rx, int ry, uint32_t buttons) {
         return;
     }
 
+    /* Tab bar hits */
+    if (ry >= NS_TOPBAR_H && ry < top_h && !is_move && !is_drag && !is_up) {
+        int tx = 4;
+        int tw = (cw - 36) / (a->tab_count > 0 ? a->tab_count : 1);
+        if (tw > 160) tw = 160;
+        if (tw < 60) tw = 60;
+        for (int i = 0; i < a->tab_count; i++) {
+            if (rx >= tx && rx < tx + tw - 2) {
+                if (a->tab_count > 1 && rx >= tx + tw - 18) {
+                    _close_tab(a, i);
+                } else if (i != a->active_tab) {
+                    _save_active_tab_url(a);
+                    a->active_tab = i;
+                    _sync_active_tab(a);
+                    if (g_os && g_os->request_redraw) g_os->request_redraw();
+                }
+                return;
+            }
+            tx += tw;
+        }
+        if (a->tab_count < NS_MAX_TABS && rx >= tx + 2 && rx < tx + 26) {
+            _new_tab(a, "about:welcome");
+            if (g_os && g_os->request_redraw) g_os->request_redraw();
+        }
+        return;
+    }
+
     /* Scrollbar drag */
     if (is_up) a->sb_dragging = false;
-    if (rx >= vw && ry >= NS_TOPBAR_H && ry < NS_TOPBAR_H + vh && is_left && !is_move && !is_up) {
+    if (rx >= vw && ry >= top_h && ry < top_h + vh && is_left && !is_move && !is_up) {
         a->sb_dragging = true;
     }
     if (a->sb_dragging && vh > 0 && a->gw->content_h > vh) {
-        int rel_y = ry - NS_TOPBAR_H;
+        int rel_y = ry - top_h;
         if (rel_y < 0) rel_y = 0;
         if (rel_y > vh) rel_y = vh;
         int max_scroll = a->gw->content_h - vh;
@@ -635,9 +994,9 @@ static void _on_click(uint32_t ctx, int rx, int ry, uint32_t buttons) {
     }
 
     /* Viewport pointer dispatch */
-    if (rx >= 0 && rx < vw && ry >= NS_TOPBAR_H && ry < NS_TOPBAR_H + vh) {
+    if (rx >= 0 && rx < vw && ry >= top_h && ry < top_h + vh) {
         int vx = rx + a->gw->scroll_x;
-        int vy = (ry - NS_TOPBAR_H) + a->gw->scroll_y;
+        int vy = (ry - top_h) + a->gw->scroll_y;
         a->last_vx = vx;
         a->last_vy = vy;
 
@@ -676,6 +1035,7 @@ static void _on_wheel(uint32_t ctx, int delta) {
 static void _on_poll(uint32_t ctx, uint32_t ticks_ms) {
     (void)ctx;
     _sched_pump(ticks_ms, 8);
+    hackos_js_flush_relayout();
     if (g_ns_app && g_ns_app->gw && g_ns_app->gw->dirty) {
         if (g_os && g_os->request_redraw) g_os->request_redraw();
     }
@@ -686,9 +1046,13 @@ static void _on_close(uint32_t ctx) {
     HackNSApp *a = g_ns_app;
     if (!a) return;
 
-    if (a->gw && a->gw->bw) {
-        browser_window_destroy(a->gw->bw);
+    for (int i = 0; i < a->tab_count; i++) {
+        if (a->tabs[i].gw && a->tabs[i].gw->bw) {
+            browser_window_destroy(a->tabs[i].gw->bw);
+            a->tabs[i].gw = NULL;
+        }
     }
+    a->gw = NULL;
     netsurf_exit();
     nsoption_finalise(nsoptions, nsoptions_default);
     guit = NULL;
@@ -772,6 +1136,13 @@ int app_init(const HackABI *os, HackAppVTable *vt, uint32_t slot_id) {
         browser_window_create(BW_CREATE_HISTORY, url, NULL, NULL, &bw);
         nsurl_unref(url);
     }
+    a->tabs[0].gw = a->gw;
+    a->tabs[0].zoom_pct = 100;
+    strncpy(a->tabs[0].url_edit, init_url, NS_URL_MAX - 1);
+    a->tabs[0].url_edit[NS_URL_MAX - 1] = '\0';
+    a->tabs[0].url_len = (int)strlen(a->tabs[0].url_edit);
+    a->tab_count = 1;
+    a->active_tab = 0;
 
     _sched_pump(_now_ms(), 8);
 

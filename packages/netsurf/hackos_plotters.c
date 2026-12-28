@@ -10,12 +10,142 @@
 #include "utils/utf8.h"
 #include "utils/nsoption.h"
 #include "font-ns-sans.h"
+#include "ns_ttf_fonts.h"
 
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
+#define STB_TRUETYPE_IMPLEMENTATION
+#define STBTT_STATIC
+#define STBTT_malloc(x,u)  ((void)(u), malloc(x))
+#define STBTT_free(x,u)    ((void)(u), free(x))
+#include "stb_truetype.h"
+
 #define GLYPH_LEN 16
+
+/* --- TrueType Anti-Aliased Font Engine & 512-slot Glyph Cache --- */
+enum {
+    TT_FACE_SANS_REG  = 0,
+    TT_FACE_SANS_BOLD = 1,
+    TT_FACE_MONO_REG  = 2,
+    TT_FACE_COUNT     = 3
+};
+
+typedef struct {
+    bool     used;
+    uint32_t ucs4;
+    uint8_t  face;
+    uint8_t  px_size;
+    uint32_t stamp;
+    int      advance;
+    int      w;
+    int      h;
+    int      xoff;
+    int      yoff;
+    uint8_t *alpha;
+} TtGlyph;
+
+#define TT_CACHE_SIZE 512
+
+static bool           g_tt_inited = false;
+static bool           g_tt_ok[TT_FACE_COUNT];
+static stbtt_fontinfo g_tt_info[TT_FACE_COUNT];
+static TtGlyph        g_tt_cache[TT_CACHE_SIZE];
+static uint32_t       g_tt_stamp = 1;
+
+static void _tt_init(void) {
+    if (g_tt_inited) return;
+    g_tt_inited = true;
+    const uint8_t *data[TT_FACE_COUNT] = { ns_ttf_sans_reg, ns_ttf_sans_bold, ns_ttf_mono_reg };
+    for (int i = 0; i < TT_FACE_COUNT; i++) {
+        int off = stbtt_GetFontOffsetForIndex(data[i], 0);
+        g_tt_ok[i] = (off >= 0 && stbtt_InitFont(&g_tt_info[i], data[i], off) != 0);
+    }
+}
+
+static int _tt_face_for_style(const plot_font_style_t *fstyle) {
+    if (!fstyle) return TT_FACE_SANS_REG;
+    if (fstyle->family == PLOT_FONT_FAMILY_MONOSPACE) return TT_FACE_MONO_REG;
+    if (fstyle->weight >= 700) return TT_FACE_SANS_BOLD;
+    return TT_FACE_SANS_REG;
+}
+
+static int _tt_px_size(const plot_font_style_t *fstyle) {
+    if (!fstyle) return 14;
+    /* NetSurf size is fixed-point pt (PLOT_STYLE_SCALE=1024); convert pt -> 96 DPI px */
+    int px = (int)(((long long)fstyle->size * 96) / (72 * PLOT_STYLE_SCALE));
+    if (px < 11) px = 11;
+    if (px > 48) px = 48;
+    return px;
+}
+
+static const TtGlyph *_tt_get_glyph(uint32_t ucs4, int face, int px_size) {
+    _tt_init();
+    if (face < 0 || face >= TT_FACE_COUNT || !g_tt_ok[face]) return NULL;
+
+    uint32_t h = (ucs4 * 2654435761u ^ ((uint32_t)face << 16) ^ ((uint32_t)px_size << 8));
+    int start = (int)(h & (TT_CACHE_SIZE - 1));
+    int evict_idx = start;
+    uint32_t oldest = 0xFFFFFFFFu;
+
+    for (int p = 0; p < 8; p++) {
+        int idx = (start + p) & (TT_CACHE_SIZE - 1);
+        TtGlyph *g = &g_tt_cache[idx];
+        if (g->used && g->ucs4 == ucs4 && g->face == (uint8_t)face && g->px_size == (uint8_t)px_size) {
+            g->stamp = g_tt_stamp++;
+            return g;
+        }
+        if (!g->used) {
+            evict_idx = idx;
+            break;
+        }
+        if (g->stamp < oldest) {
+            oldest = g->stamp;
+            evict_idx = idx;
+        }
+    }
+
+    int gi = stbtt_FindGlyphIndex(&g_tt_info[face], (int)ucs4);
+    if (gi == 0 && ucs4 != ' ') return NULL;
+
+    TtGlyph *slot = &g_tt_cache[evict_idx];
+    if (slot->used && slot->alpha) {
+        free(slot->alpha);
+        slot->alpha = NULL;
+    }
+
+    float scale = stbtt_ScaleForPixelHeight(&g_tt_info[face], (float)px_size);
+    int adv_raw = 0, lsb = 0;
+    stbtt_GetGlyphHMetrics(&g_tt_info[face], gi, &adv_raw, &lsb);
+    slot->used = true;
+    slot->ucs4 = ucs4;
+    slot->face = (uint8_t)face;
+    slot->px_size = (uint8_t)px_size;
+    slot->stamp = g_tt_stamp++;
+    slot->advance = (int)(adv_raw * scale + 0.5f);
+    if (slot->advance < 1 && ucs4 == ' ') slot->advance = px_size / 3;
+    slot->w = 0;
+    slot->h = 0;
+    slot->xoff = 0;
+    slot->yoff = 0;
+    slot->alpha = NULL;
+
+    if (ucs4 != ' ') {
+        int w = 0, hgt = 0, xoff = 0, yoff = 0;
+        uint8_t *bmp = stbtt_GetGlyphBitmap(&g_tt_info[face], scale, scale, gi, &w, &hgt, &xoff, &yoff);
+        if (bmp && w > 0 && hgt > 0) {
+            slot->w = w;
+            slot->h = hgt;
+            slot->xoff = xoff;
+            slot->yoff = yoff;
+            slot->alpha = bmp;
+        } else if (bmp) {
+            free(bmp);
+        }
+    }
+    return slot;
+}
 
 /* --- Canvas helpers --- */
 static inline int _imax(int a, int b) { return a > b ? a : b; }
@@ -439,10 +569,12 @@ static nserror hp_text(const struct redraw_context *ctx, const plot_font_style_t
     HackCanvas *cv = (HackCanvas *)ctx->priv;
     if (!cv || !text || length == 0 || !fstyle) return NSERROR_OK;
 
+    int face = _tt_face_for_style(fstyle);
+    int px_size = _tt_px_size(fstyle);
+    bool italic = (fstyle->flags & (FONTF_ITALIC | FONTF_OBLIQUE)) != 0;
     int style = _font_style_idx(fstyle);
     int scale = _font_scale(fstyle);
-    uint32_t fg = ns_col_to_argb(fstyle->foreground);
-    int top_y = y - 12 * scale; /* align NetSurf baseline near row 12 of 8x16 glyph */
+    uint32_t fg = ns_col_to_argb(fstyle->foreground) & 0x00FFFFFFu;
     int pen_x = x;
 
     size_t off = 0;
@@ -450,26 +582,50 @@ static nserror hp_text(const struct redraw_context *ctx, const plot_font_style_t
         uint32_t ucs4 = utf8_to_ucs4(text + off, length - off);
         off = utf8_next(text, length, off);
         if (!_is_displayable(ucs4)) continue;
-        const uint8_t *g = _get_glyph(ucs4, style);
-        for (int row = 0; row < GLYPH_LEN; row++) {
-            uint8_t bits = g[row];
-            if (!bits) continue;
-            for (int col = 0; col < 8; col++) {
-                if (bits & (0x80u >> col)) {
-                    if (scale == 1) {
-                        _put_px(cv, pen_x + col, top_y + row, fg);
-                    } else {
-                        int bx = pen_x + col * 2;
-                        int by = top_y + row * 2;
-                        _put_px(cv, bx,     by,     fg);
-                        _put_px(cv, bx + 1, by,     fg);
-                        _put_px(cv, bx,     by + 1, fg);
-                        _put_px(cv, bx + 1, by + 1, fg);
+
+        const TtGlyph *tg = _tt_get_glyph(ucs4, face, px_size);
+        if (tg) {
+            if (tg->alpha && tg->w > 0 && tg->h > 0) {
+                int gx = pen_x + tg->xoff;
+                int gy = y + tg->yoff;
+                for (int r = 0; r < tg->h; r++) {
+                    int slant = italic ? ((tg->h - 1 - r) / 5) : 0;
+                    const uint8_t *arow = tg->alpha + r * tg->w;
+                    for (int c = 0; c < tg->w; c++) {
+                        uint8_t a = arow[c];
+                        if (a == 0) continue;
+                        if (a >= 250) {
+                            _put_px(cv, gx + c + slant, gy + r, fg);
+                        } else {
+                            _blend_px(cv, gx + c + slant, gy + r, ((uint32_t)a << 24) | fg);
+                        }
                     }
                 }
             }
+            pen_x += tg->advance;
+        } else {
+            int top_y = y - 12 * scale;
+            const uint8_t *g = _get_glyph(ucs4, style);
+            for (int row = 0; row < GLYPH_LEN; row++) {
+                uint8_t bits = g[row];
+                if (!bits) continue;
+                for (int col = 0; col < 8; col++) {
+                    if (bits & (0x80u >> col)) {
+                        if (scale == 1) {
+                            _put_px(cv, pen_x + col, top_y + row, fg);
+                        } else {
+                            int bx = pen_x + col * 2;
+                            int by = top_y + row * 2;
+                            _put_px(cv, bx,     by,     fg);
+                            _put_px(cv, bx + 1, by,     fg);
+                            _put_px(cv, bx,     by + 1, fg);
+                            _put_px(cv, bx + 1, by + 1, fg);
+                        }
+                    }
+                }
+            }
+            pen_x += 8 * scale;
         }
-        pen_x += 8 * scale;
         if (pen_x >= cv->clip.x1) break;
     }
     return NSERROR_OK;
@@ -589,17 +745,24 @@ struct gui_bitmap_table hackos_bitmap_table = {
     .render        = hb_render,
 };
 
-/* --- Layout (font metrics) table --- */
+/* --- Layout (proportional TrueType font metrics) table --- */
+static int _glyph_adv(const plot_font_style_t *fstyle, uint32_t ucs4) {
+    int face = _tt_face_for_style(fstyle);
+    int px_size = _tt_px_size(fstyle);
+    const TtGlyph *tg = _tt_get_glyph(ucs4, face, px_size);
+    if (tg) return tg->advance;
+    return 8 * _font_scale(fstyle);
+}
+
 static nserror hl_width(const plot_font_style_t *fstyle, const char *string,
                         size_t length, int *width) {
-    int adv = 8 * _font_scale(fstyle);
     int w = 0;
     size_t off = 0;
     while (off < length) {
         uint32_t ucs4 = utf8_to_ucs4(string + off, length - off);
         off = utf8_next(string, length, off);
         if (!_is_displayable(ucs4)) continue;
-        w += adv;
+        w += _glyph_adv(fstyle, ucs4);
     }
     *width = w;
     return NSERROR_OK;
@@ -607,14 +770,19 @@ static nserror hl_width(const plot_font_style_t *fstyle, const char *string,
 
 static nserror hl_position(const plot_font_style_t *fstyle, const char *string,
                            size_t length, int x, size_t *char_offset, int *actual_x) {
-    int adv = 8 * _font_scale(fstyle);
     int cur_x = 0;
     size_t off = 0;
-    while (off < length && cur_x + adv / 2 < x) {
+    while (off < length) {
         uint32_t ucs4 = utf8_to_ucs4(string + off, length - off);
-        off = utf8_next(string, length, off);
-        if (!_is_displayable(ucs4)) continue;
+        size_t next = utf8_next(string, length, off);
+        if (!_is_displayable(ucs4)) {
+            off = next;
+            continue;
+        }
+        int adv = _glyph_adv(fstyle, ucs4);
+        if (cur_x + adv / 2 >= x) break;
         cur_x += adv;
+        off = next;
     }
     *char_offset = off;
     *actual_x = cur_x;
@@ -623,7 +791,6 @@ static nserror hl_position(const plot_font_style_t *fstyle, const char *string,
 
 static nserror hl_split(const plot_font_style_t *fstyle, const char *string,
                         size_t length, int x, size_t *char_offset, int *actual_x) {
-    int adv = 8 * _font_scale(fstyle);
     if (length == 0) {
         *char_offset = 0;
         *actual_x = 0;
@@ -633,6 +800,7 @@ static nserror hl_split(const plot_font_style_t *fstyle, const char *string,
     size_t off = 0;
     size_t last_space_off = 0;
     int last_space_x = 0;
+    int first_adv = 8 * _font_scale(fstyle);
 
     while (off < length) {
         uint32_t ucs4 = utf8_to_ucs4(string + off, length - off);
@@ -642,6 +810,8 @@ static nserror hl_split(const plot_font_style_t *fstyle, const char *string,
             last_space_x = cur_x;
         }
         if (_is_displayable(ucs4)) {
+            int adv = _glyph_adv(fstyle, ucs4);
+            if (off == 0) first_adv = adv;
             if (cur_x + adv > x && off > 0) {
                 break;
             }
@@ -660,7 +830,7 @@ static nserror hl_split(const plot_font_style_t *fstyle, const char *string,
         *actual_x = last_space_x;
     } else {
         *char_offset = (off > 0) ? off : utf8_next(string, length, 0);
-        *actual_x = (off > 0) ? cur_x : adv;
+        *actual_x = (off > 0) ? cur_x : first_adv;
     }
     return NSERROR_OK;
 }

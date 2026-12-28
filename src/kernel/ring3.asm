@@ -113,15 +113,15 @@ ring3_init:
     mov ecx, 1024
     rep stosd
 
-    ; Header: "HABI", version=2, count=60
+    ; Header: "HABI", version=3, count=64
     mov dword [RING3_TRAMP_PHYS + 0], "HABI"
-    mov word  [RING3_TRAMP_PHYS + 4], 2
-    mov word  [RING3_TRAMP_PHYS + 6], 60
+    mov word  [RING3_TRAMP_PHYS + 4], 3
+    mov word  [RING3_TRAMP_PHYS + 6], 64
 
-    ; Populate 60 function pointers & 16-byte syscall stubs at +0x200
+    ; Populate 64 function pointers & 16-byte syscall stubs at +0x200
     xor ecx, ecx
 .st_l:
-    cmp ecx, 60
+    cmp ecx, 64
     jae .st_d
     ; Table pointer = USER_ABI_ADDR + 0x200 + ecx * 16
     mov eax, ecx
@@ -483,7 +483,7 @@ isr_syscall_80:
     ; Stack after pushad + push ds + push es:
     ;   [esp+0]=es, [esp+4]=ds, [esp+8]=edi, [esp+12]=esi, [esp+16]=ebp,
     ;   [esp+20]=orig_esp, [esp+24]=ebx, [esp+28]=edx, [esp+32]=ecx, [esp+36]=eax
-    cmp eax, 60
+    cmp eax, 64
     jae .ret_err
 
     ; Validate EDX user args pointer is inside user VA window
@@ -581,6 +581,8 @@ r3_ptr_mask_tbl:
     db 0x03                                        ; 52     http_request(req, resp)
     db 0x03, (1<<2), 0, (1<<6)                     ; 53..56 progress_*, ui_draw_progress
     db 0, 0, 0                                     ; 57..59 sched_yield, cursor, key_is_down
+    ; HackABI v3 (60..63)
+    db (1<<0), (1<<1), 0, (1<<1)                   ; 60..63 http_async_start/poll/cancel, usb_ctl
 
 r3_r3_heap_tbl:
     dd uheap_alloc

@@ -2918,6 +2918,37 @@ gui_dlg_display:
     mov edi, [thm_btn_fg]
     call gfx_draw_string
 
+    ; Font toggle (right of checkboxes)
+    mov eax, [dlg_x]
+    add eax, 224
+    mov ebx, [dlg_y]
+    add ebx, 294
+    mov esi, str_dp_font
+    mov edi, [thm_btn_fg]
+    call gfx_draw_string_bold
+
+    mov eax, 224
+    mov ebx, 314
+    mov ecx, 92
+    mov esi, str_dp_f1
+    xor edi, edi
+    cmp byte [ui_font_mode], 1
+    jne .df1
+    mov edi, 1
+.df1:
+    call dlg_draw_btn
+
+    mov eax, 324
+    mov ebx, 314
+    mov ecx, 92
+    mov esi, str_dp_f0
+    xor edi, edi
+    cmp byte [ui_font_mode], 0
+    jne .df0
+    mov edi, 1
+.df0:
+    call dlg_draw_btn
+
     ; [OK] [Apply] [Cancel]
     mov eax, 152
     mov ebx, 348
@@ -3647,16 +3678,41 @@ gui_modal_click:
     ret
 
 .md_chk:
+    ; Font buttons right side (x=224..416, y=314..338)
+    cmp ebx, 314
+    jl .md_chk_l
+    cmp ebx, 338
+    jge .md_chk_l
+    cmp eax, 224
+    jl .md_chk_l
+    cmp eax, 316
+    jge .mdf_0
+    mov byte [ui_font_mode], 1
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+.mdf_0:
+    cmp eax, 416
+    jge .md_chk_l
+    mov byte [ui_font_mode], 0
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+.md_chk_l:
     cmp ebx, 294
     jl .md_btns
     cmp ebx, 316
     jge .md_chk2
+    cmp eax, 210
+    jge .md_btns
     xor byte [opt_shadows], 1
     mov byte [gui_full_dirty], 1
     popad
     ret
 .md_chk2:
     cmp ebx, 338
+    jge .md_btns
+    cmp eax, 210
     jge .md_btns
     xor byte [opt_scanlines], 1
     mov byte [gui_full_dirty], 1
@@ -4246,6 +4302,9 @@ str_dp_s0:          db "Cyber 95", 0
 str_dp_s1:          db "Classic 95", 0
 str_dp_s2:          db "Neon Synth", 0
 str_dp_s3:          db "Neo-Cyber", 0
+str_dp_font:        db "Font", 0
+str_dp_f1:          db "Modern AA", 0
+str_dp_f0:          db "VGA 8x16", 0
 str_dp_wp:          db "Desktop Wallpaper:", 0
 str_dp_w0:          db "Horizon", 0
 str_dp_w1:          db "Grid", 0

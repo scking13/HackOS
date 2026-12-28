@@ -1,13 +1,13 @@
 {
   "name": "netsurf",
-  "title": "NetSurf 3.11",
-  "version": "3.11.1",
+  "title": "NetSurf 3.12",
+  "version": "3.12.0",
   "abi": 2,
   "type": "gui",
   "lang": "c",
   "format": "elf32",
   "license": "GPL-2.0",
-  "summary": "Real upstream NetSurf 3.11 C99 web browser (HTML5/CSS2.1/JS Duktape 2.x/BMP/GIF/PNG/JPEG) over HackABI v2",
+  "summary": "Upstream NetSurf 3.11 w/ TrueType AA fonts, tabs, zoom, bookmarks, find, Duktape JS & HackABI v3 async HTTP",
   "opt": "-Os",
   "def_w": 760,
   "def_h": 520,
@@ -46,6 +46,26 @@
         "url": "https://raw.githubusercontent.com/nothings/stb/21866938dc8288aec83f31bb02e655a0d3847cd7/stb_image.h",
         "sha256": "dfc2aadda6295f67f677587773f25e5bf8c8ad427ed0db7c518525c91e72e020",
         "dest": "stb_image.h"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/nothings/stb/21866938dc8288aec83f31bb02e655a0d3847cd7/stb_truetype.h",
+        "sha256": "428cfe93520f2aed5e413a220b0db5bba5b17e2ebe5a64e4a8efa9eeeb67ec5f",
+        "dest": "stb_truetype.h"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/google/fonts/main/ufl/ubuntu/Ubuntu-Regular.ttf",
+        "sha256": "3128df86a31805618436d0ae5651ba4285d0c9de0a39057d025f64ee33bceb64",
+        "dest": "Ubuntu-Regular.ttf"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/google/fonts/main/ufl/ubuntu/Ubuntu-Bold.ttf",
+        "sha256": "679b5c1e09cab3156bb8ef529735f9382bf31ca7ac737382ab959297f8d82ad4",
+        "dest": "Ubuntu-Bold.ttf"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/firamono/FiraMono-Regular.ttf",
+        "sha256": "2e00b0cf3106a3d792f35711b7722740b76c02ee7300ea8c60f940584b7a8ac9",
+        "dest": "FiraMono-Regular.ttf"
       }
     ]
   },
@@ -414,7 +434,8 @@
         "$PKG/hackos_plotters.c",
         "$PKG/hackos_fetcher.c",
         "$PKG/hackos_stb_image.c",
-        "$PKG/hackos_netsurf.c"
+        "$PKG/hackos_netsurf.c",
+        "$GEN/ns_ttf_fonts.c"
       ],
       "include_dirs": [
         "$PKG",

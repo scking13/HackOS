@@ -221,6 +221,12 @@ main_loop:
     jmp .kbd_drain
 
 .rtc_step:
+    cmp byte [blink_dirty], 1
+    jne .rtc_chk
+    mov byte [blink_dirty], 0
+    movzx eax, byte [z_order + WIN_COUNT - 1]
+    call gui_mark_win_dirty
+.rtc_chk:
     cmp byte [rtc_dirty], 1
     jne .mouse_step
     mov byte [rtc_dirty], 0
@@ -234,6 +240,8 @@ main_loop:
     mov eax, WIN_PERFMON
     call gui_mark_win_dirty
     mov eax, WIN_GREENHOUSE
+    call gui_mark_win_dirty
+    mov eax, WIN_DIAG
     call gui_mark_win_dirty
 
 .mouse_step:
@@ -267,6 +275,11 @@ main_loop:
     call gfx_cursor_update
 
 .idle:
+    cmp dword [async_net_active_cnt], 0
+    je .do_hlt
+    call sched_yield
+    jmp main_loop
+.do_hlt:
     call perf_enter_idle
     hlt
     call perf_exit_idle

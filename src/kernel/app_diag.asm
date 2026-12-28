@@ -313,13 +313,22 @@ diag_handle_click:
     cmp eax, 94
     jl .done
     cmp eax, 164
-    jge .done
+    jge .p_rescan
     mov eax, [pci_page]
     inc eax
     imul eax, 12
     cmp eax, [pci_count]
     jae .done
     inc dword [pci_page]
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.p_rescan:
+    cmp eax, 174
+    jl .done
+    cmp eax, 276
+    jge .done
+    call usb_rescan_all
+    call disk_mgr_scan_all
     mov byte [gui_full_dirty], 1
 
 .done:
@@ -1624,7 +1633,7 @@ draw_diag_wifi:
     ret
 
 ; ----------------------------------------------------------------------------
-; Tab 3: PCI Bus Enumerator Table
+; Tab 3: PCI Bus & USB Controllers / Devices
 ; ----------------------------------------------------------------------------
 draw_diag_pci:
     mov eax, [cli_x]
@@ -1643,16 +1652,16 @@ draw_diag_pci:
     call gfx_hline
     add ebx, 4
 
-    ; Starting index = pci_page * 12
+    ; Starting index = pci_page * 8 (leave bottom 160px for USB panel)
     mov [pci_row_x], eax
     mov [pci_row_y], ebx
     mov edx, [pci_page]
-    imul edx, 12
-    xor ecx, ecx                        ; rows drawn (max 12)
+    imul edx, 8
+    xor ecx, ecx                        ; rows drawn (max 8)
 .row:
     cmp edx, [pci_count]
     jae .rows_done
-    cmp ecx, 12
+    cmp ecx, 8
     jae .rows_done
 
     push ecx
@@ -1716,7 +1725,7 @@ draw_diag_pci:
     mov edi, [thm_panel_fg]
     call gfx_draw_string
 
-    add dword [pci_row_y], 20
+    add dword [pci_row_y], 18
     pop edx
     pop ecx
     inc edx
@@ -1724,6 +1733,178 @@ draw_diag_pci:
     jmp .row
 
 .rows_done:
+    ; --- USB Controllers & Devices Panel ---
+    mov ebx, [cli_y]
+    add ebx, [cli_h]
+    sub ebx, 198
+    mov eax, [cli_x]
+    add eax, 14
+    mov ecx, [cli_w]
+    sub ecx, 28
+    mov esi, [thm_grid_line]
+    call gfx_hline
+    add ebx, 6
+    mov esi, str_du_hdr
+    mov edi, [thm_accent]
+    call gfx_draw_string
+    add ebx, 18
+    mov [pci_row_y], ebx
+
+    ; List active controllers (max 2 lines)
+    xor ecx, ecx
+.uc_l:
+    cmp cl, [usb_ctrl_cnt]
+    jae .uc_done
+    cmp ecx, 2
+    jae .uc_done
+    push ecx
+    mov eax, ecx
+    shl eax, 5
+    lea ebp, [USB_CTRLS_ADDR + eax]
+    mov edi, term_tmp_line
+    mov esi, str_du_uhci
+    cmp byte [ebp + UC_IS_EHCI], 1
+    jne .uc_t
+    mov esi, str_du_ehci
+.uc_t:
+    call copy_z_adv
+    mov word [edi], '0'
+    mov al, cl
+    add [edi], al
+    inc edi
+    mov byte [edi], ' '
+    inc edi
+    movzx eax, word [ebp + UC_VID]
+    call fmt_hex16
+    add edi, 6
+    mov byte [edi], ':'
+    inc edi
+    movzx eax, word [ebp + UC_PID]
+    call fmt_hex16
+    add edi, 6
+    mov byte [edi], ' '
+    inc edi
+    cmp byte [ebp + UC_IS_EHCI], 1
+    je .uc_b0
+    mov esi, str_du_io
+    call copy_z_adv
+    movzx eax, word [ebp + UC_IO_BASE]
+    call fmt_hex16
+    add edi, 6
+    jmp .uc_pr
+.uc_b0:
+    mov esi, str_du_bar0
+    call copy_z_adv
+    mov eax, [ebp + UC_BAR0]
+    call fmt_hex32
+    add edi, 10
+.uc_pr:
+    mov byte [edi], 0
+    mov eax, [pci_row_x]
+    mov ebx, [pci_row_y]
+    mov esi, term_tmp_line
+    mov edi, 0x0050E890
+    call gfx_draw_string
+    add dword [pci_row_y], 16
+    pop ecx
+    inc ecx
+    jmp .uc_l
+.uc_done:
+
+    ; List enumerated USB devices (max 5 lines)
+    xor ecx, ecx
+    xor edx, edx                        ; drawn count
+.ud_l:
+    cmp ecx, USB_MAX_DEVS
+    jae .ud_done
+    cmp edx, 5
+    jae .ud_done
+    mov eax, ecx
+    shl eax, 6
+    lea ebp, [USB_DEVS_ADDR + eax]
+    cmp byte [ebp + UD_PRESENT], 1
+    jne .ud_nx
+    push ecx
+    push edx
+    mov edi, term_tmp_line
+    mov byte [edi], '#'
+    inc edi
+    mov al, cl
+    add al, '0'
+    mov [edi], al
+    inc edi
+    mov dword [edi], ' U0 '
+    mov al, [ebp + UD_UHCI_SLOT]
+    add [edi + 2], al
+    add edi, 4
+    mov word [edi], 'P0'
+    mov al, [ebp + UD_PORT]
+    add [edi + 1], al
+    add edi, 2
+    mov dword [edi], ' FS '
+    cmp byte [ebp + UD_LOW_SPEED], 1
+    jne .ud_sp
+    mov byte [edi + 1], 'L'
+.ud_sp:
+    add edi, 4
+    movzx eax, word [ebp + UD_VID]
+    call fmt_hex16
+    add edi, 6
+    mov byte [edi], ':'
+    inc edi
+    movzx eax, word [ebp + UD_PID]
+    call fmt_hex16
+    add edi, 6
+    mov byte [edi], ' '
+    inc edi
+    mov al, [ebp + UD_KIND]
+    cmp al, USB_KIND_MSC
+    jne .uk1
+    mov esi, str_du_msc
+    jmp .uk_go
+.uk1: cmp al, USB_KIND_HID_KBD
+    jne .uk2
+    mov esi, str_du_kbd
+    jmp .uk_go
+.uk2: cmp al, USB_KIND_HID_MOUSE
+    jne .uk3
+    mov esi, str_du_mou
+    jmp .uk_go
+.uk3: cmp al, USB_KIND_HID_PAD
+    jne .uk4
+    mov esi, str_du_pad
+    jmp .uk_go
+.uk4: cmp al, USB_KIND_BT_HCI
+    jne .uk_unk
+    mov esi, str_du_bt
+    jmp .uk_go
+.uk_unk:
+    mov esi, str_du_unk
+.uk_go:
+    call copy_z_adv
+    mov byte [edi], 0
+    mov eax, [pci_row_x]
+    mov ebx, [pci_row_y]
+    mov esi, term_tmp_line
+    mov edi, [thm_panel_fg]
+    call gfx_draw_string
+    add dword [pci_row_y], 16
+    pop edx
+    pop ecx
+    inc edx
+.ud_nx:
+    inc ecx
+    jmp .ud_l
+.ud_done:
+    test edx, edx
+    jnz .usb_btns
+    mov eax, [pci_row_x]
+    mov ebx, [pci_row_y]
+    mov esi, str_du_none
+    mov edi, 0x008090A0
+    call gfx_draw_string
+
+.usb_btns:
     mov ebx, [cli_h]
     sub ebx, 46
     mov eax, 14
@@ -1734,6 +1915,11 @@ draw_diag_pci:
     mov eax, 94
     mov ecx, 70
     mov esi, str_btn_next
+    call diag_draw_btn
+
+    mov eax, 174
+    mov ecx, 102
+    mov esi, str_btn_rusb
     call diag_draw_btn
 
     popad
@@ -1753,7 +1939,20 @@ pci_row_y:      dd 0
 str_dt_ov:      db "Overview", 0
 str_dt_pen:     db "Pen/WACF", 0
 str_dt_wifi:    db "WiFi/Net", 0
-str_dt_pci:     db "PCI Bus", 0
+str_dt_pci:     db "PCI/USB", 0
+str_du_hdr:     db "USB CONTROLLERS & DEVICES", 0
+str_du_uhci:    db "UHCI", 0
+str_du_ehci:    db "EHCI", 0
+str_du_io:      db "IO=", 0
+str_du_bar0:    db "BAR0=", 0
+str_du_msc:     db "Mass Storage", 0
+str_du_kbd:     db "HID Keyboard", 0
+str_du_mou:     db "HID Mouse", 0
+str_du_pad:     db "HID Gamepad", 0
+str_du_bt:      db "BT HCI", 0
+str_du_unk:     db "USB/Hub", 0
+str_du_none:    db "(No USB devices enumerated - click Rescan USB)", 0
+str_btn_rusb:   db "Rescan USB", 0
 str_dt_btn:     db "Buttons", 0
 str_dt_dsk:     db "Disks", 0
 str_do_disk:    db "Disks:", 0

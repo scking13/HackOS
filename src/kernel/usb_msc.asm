@@ -83,13 +83,31 @@ usb_msc_attach:
     jnz .tur_l
 .tur_ok:
 
-    ; 3. READ CAPACITY(10) (0x25, 8 bytes)
+    ; 3. READ CAPACITY(10) (0x25, 8 bytes) — retry up to 3x with REQUEST SENSE
+    mov ecx, 3
+.rc_l:
+    push ecx
     call um_zero_cdb
     mov byte [um_cdb + 0], 0x25
     mov ecx, 8
     mov bl, 1
     call um_bot_cmd
-    jnc .done
+    pop ecx
+    jc .rc_ok
+    push ecx
+    call um_zero_cdb
+    mov byte [um_cdb + 0], 0x03         ; REQUEST SENSE
+    mov byte [um_cdb + 4], 18
+    mov ecx, 18
+    mov bl, 1
+    call um_bot_cmd
+    mov eax, 50
+    call usb_sleep_ms
+    pop ecx
+    dec ecx
+    jnz .rc_l
+    jmp .done
+.rc_ok:
 
     mov eax, [USB_MSC_BOUNCE + 0]       ; last LBA (BE)
     bswap eax
@@ -139,6 +157,37 @@ um_zero_cdb:
     pop ecx
     pop eax
     pop edi
+    ret
+
+; um_clear_halt: ESI = usb_dev ptr, AL = endpoint address (with 0x80 for IN)
+um_clear_halt:
+    pushad
+    mov [um_ch_ep], al
+    mov dword [um_ch_setup], 0x00000102 ; CLEAR_FEATURE(ENDPOINT_HALT)
+    mov dword [um_ch_setup + 4], 0
+    mov [um_ch_setup + 4], al
+    push dword 0
+    push dword 0
+    push dword 0
+    push dword um_ch_setup
+    movzx eax, byte [esi + UD_LOW_SPEED]
+    push eax
+    movzx eax, byte [esi + UD_MPS0]
+    push eax
+    movzx eax, byte [esi + UD_ADDR]
+    push eax
+    movzx eax, byte [esi + UD_UHCI_SLOT]
+    push eax
+    call usb_control_xfer
+    lea esp, [esp + 32]
+    test byte [um_ch_ep], 0x80
+    jz .ch_out
+    mov byte [esi + UD_TOG_IN], 0
+    jmp .ch_done
+.ch_out:
+    mov byte [esi + UD_TOG_OUT], 0
+.ch_done:
+    popad
     ret
 
 ; um_bot_cmd: [um_dev_ptr], [um_cdb], ECX = data_len, BL = is_in (0/1)
@@ -191,7 +240,7 @@ um_bot_cmd:
     call usb_bulk_xfer
     jnc .fail
 
-    ; 2. Optional Data Stage
+    ; 2. Optional Data Stage (on stall/error, CLEAR_FEATURE HALT and still read CSW!)
     mov ecx, [um_dlen]
     test ecx, ecx
     jz .csw
@@ -199,16 +248,31 @@ um_bot_cmd:
     mov eax, USB_MSC_BOUNCE
     mov bl, [um_din]
     call usb_bulk_xfer
-    jnc .fail
+    jc .csw
+    mov al, [esi + UD_EP_IN]
+    cmp byte [um_din], 1
+    je .ch_d
+    mov al, [esi + UD_EP_OUT]
+.ch_d:
+    call um_clear_halt
 
 .csw:
-    ; 3. Bulk IN 13-byte CSW
+    ; 3. Bulk IN 13-byte CSW (retry once after CLEAR_FEATURE HALT if stalled)
+    mov esi, [um_dev_ptr]
+    mov eax, um_csw
+    mov ecx, 13
+    mov bl, 1
+    call usb_bulk_xfer
+    jc .chk_csw
+    mov al, [esi + UD_EP_IN]
+    call um_clear_halt
     mov esi, [um_dev_ptr]
     mov eax, um_csw
     mov ecx, 13
     mov bl, 1
     call usb_bulk_xfer
     jnc .fail
+.chk_csw:
     cmp dword [um_csw + 0], UM_CSW_SIG
     jne .fail
     cmp byte [um_csw + 12], 0           ; bCSWStatus == 0 (PASS)
@@ -345,4 +409,6 @@ um_src:         dd 0
 um_cdb:         times 16 db 0
 um_cbw:         times 32 db 0
 um_csw:         times 16 db 0
+um_ch_ep:      db 0
+um_ch_setup:    times 8 db 0
 um_model:       times 28 db 0

@@ -1667,6 +1667,15 @@ abi_http_request:
     jz .err
     test edi, edi
     jz .err
+    cmp byte [r3_in_user], 0
+    jne .go_hr2
+.wait_an:
+    cmp byte [async_net_busy], 1
+    jne .go_hr2
+    call sched_yield
+    hlt
+    jmp .wait_an
+.go_hr2:
     call net_http_request_v2
     pop edi
     pop esi

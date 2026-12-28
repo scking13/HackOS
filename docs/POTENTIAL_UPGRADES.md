@@ -11,8 +11,8 @@ A living document tracking planned upgrades, active priorities, and future ideas
 |---|---|---|---|
 | 1 | Kernel USB Subsystem (UHCI/EHCI, Mass Storage, HID, Shared BT) | `[x]` Done | `v0.21.0` |
 | 3 | Non-Blocking Async Networking & Dirty-Rect Compositor | `[x]` Done | `v0.21.0` |
-| 2 | ThinkPad X41T ACPI Power, Thermal & Tablet Mode | `[ ]` Planned (Next) | `v0.22` |
-| 4 | Daily-Driver NetSurf & Crisp TrueType Typography | `[ ]` Backlog | `v0.22` |
+| 2 | ThinkPad X41T ACPI Power, Thermal & Tablet Mode | `[ ]` Planned (Next) | `v0.23` |
+| 4 | Daily-Driver NetSurf & Crisp TrueType Typography | `[x]` Done | `v0.22.0` |
 | 5 | Self-Hosting On-Device Development (HackStudio + `/SDK/`) | `[ ]` Backlog | `v0.23` |
 | 6 | Flagship Showcase Apps & Unified OS/Package Updater Hub | `[ ]` Backlog | `v0.23+` |
 
@@ -67,12 +67,12 @@ Delivered non-blocking async HTTP and partial-screen dirty-rectangle rendering a
 - `[ ]` On-screen touch/stylus virtual keyboard for folded-flat tablet usage.
 
 ### #4. Daily-Driver NetSurf & Crisp TrueType Typography
-- `[ ]` Integrate anti-aliased proportional TrueType fonts (`stb_truetype.h`) in NetSurf (and evaluate system-wide UI font support).
-- `[ ]` Multi-tab bar for NetSurf.
-- `[ ]` Persistent **Bookmarks** and **History** stored on FAT32.
-- `[ ]` **File Downloads** manager saving to `/DOWNLOADS/`.
-- `[ ]` `Ctrl+F` find-in-page, zoom controls, and JS `fetch()` API backed by async HTTP.
-- `[ ]` Incremental live DOM-to-box relayout when Duktape JavaScript mutates the DOM post-load.
+- `[x]` Integrated anti-aliased proportional TrueType fonts (`stb_truetype.h`) in NetSurf (`Ubuntu-Regular`, `Ubuntu-Bold`, `FiraMono-Regular` with 512-slot glyph cache) and a system-wide 4-bit anti-aliased 8×16 UI font (`src/kernel/font_modern_aa.inc`, toggleable in Display Settings).
+- `[x]` Multi-tab bar for NetSurf (up to 6 tabs, `Ctrl+T`/`Ctrl+W`/`Ctrl+Tab`).
+- `[x]` Persistent **Bookmarks** (`/ns_bmarks.txt`) and **History** (`/ns_hist.txt`) with `about:bookmarks`, `about:history`, `[*]`, and `[B]`.
+- `[x]` **File Downloads** auto-saving attachment/binary responses to `/DOWNLOADS/`.
+- `[x]` `Ctrl+F` find-in-page, zoom controls (`Ctrl++`/`-`/`0`), and JS `fetch()` API backed by HackABI.
+- `[x]` Debounced DOM-to-box relayout (`hackos_js_flush_relayout`) + Duktape 2 s execution timeout guard.
 
 ### #5. Self-Hosting On-Device Development (HackStudio + `/SDK/`)
 - `[ ]` Ship `/SDK/` (`hackos_abi.h`, `hacklibc`, headers) and a native HackOS `mkhpk` tool on disk.
@@ -86,6 +86,7 @@ Delivered non-blocking async HTTP and partial-screen dirty-rectangle rendering a
 ---
 
 ## Completed Milestones (Reference)
+- `[x]` **`v0.22.0`** — System-wide 4-bit anti-aliased Modern UI font (+ Display Settings toggle); NetSurf `v3.12.0` (`stb_truetype.h` with 3 embedded TTFs, multi-tabs, zoom, bookmarks/history, `/DOWNLOADS/`, `Ctrl+F` find, `fetch()`, debounced JS relayout & 2 s timeout guard); Ring-3 HackABI v3 (`64` syscalls) + `"net-worker"` yield + true dirty-rect compositing (`Blit(D/F): 27/3`); ThinkPad X41T USB reliability (EHCI `USBLEGSUP` handoff, double port reset, `CLEAR_FEATURE(ENDPOINT_HALT)`, superfloppy FAT32); USB drives in **HackFS** sidebar (`USB DRIVES`) & **System Diagnostics** (`PCI/USB` tab).
 - `[x]` **`v0.21.0`** — Kernel USB Subsystem (UHCI/EHCI core, Bulk-Only Mass Storage `us0`..`us3` integrated with DiskMgr/FAT32, HID boot keyboard/mouse/gamepad, `lsusb`, `abi_usb_ctl`); Non-Blocking Async Networking (`"net-worker"` thread, HackABI v3 `count=64`, taskbar `DL:<N>` pill, parallel non-blocking NetSurf fetcher); Dirty-Rect GUI Compositor with `Blit(D/F)` telemetry.
 - `[x]` **`v0.20.1`** — NetSurf `v3.11.1` toolbar/black-pixel UI fixes + Duktape 2.x JavaScript bridge; dynamic `ota_server.py` LAN IP & manifest handling; Disk Information & Management System (`src/kernel/disk_mgr.asm`); brick-proof A/B OTA updater (`src/kernel/ota.asm`, `src/boot/stage2.asm`); FAT32 & HTTP gzip/redirect fixes.
 - `[x]` **`v0.20.0`** — FAT32 with LFN, hardware paging, Ring 3 isolation, KVMM, threads, multi-socket TCP, HackABI v2, boot splash, progress bar, ATA DMA/LBA48, dynamic `pkg.asm`, and initial NetSurf 3.11 port.
