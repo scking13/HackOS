@@ -1,11 +1,24 @@
 ; ============================================================================
-; HackOS 95 - HackABI v1 NASM SDK Include
+; HackOS 95 - HackABI v2 NASM SDK Include
 ; Byte-identical offsets matching sdk/hackos_abi.h
 ; ============================================================================
 
 HABI_MAGIC              equ 0x49424148  ; "HABI"
-HABI_VERSION            equ 1
-HABI_COUNT              equ 43
+HABI_VERSION            equ 2
+HABI_COUNT              equ 60
+
+; Mouse/button flags passed in on_click(..., buttons)
+BTN_LEFT                equ 1
+BTN_RIGHT               equ 2
+BTN_DRAG                equ 4
+BTN_UP                  equ 8
+BTN_MOVE                equ 16
+
+; Cursor IDs for ABI_UI_SET_CURSOR
+CURSOR_ARROW            equ 0
+CURSOR_HAND             equ 1
+CURSOR_IBEAM            equ 2
+CURSOR_WAIT             equ 3
 
 ; HackABI table header + function pointer offsets
 ABI_MAGIC               equ 0x00
@@ -54,6 +67,24 @@ ABI_AUDIO_PLAY_MEM      equ (8 + 39 * 4)
 ABI_AUDIO_SET_SINK      equ (8 + 40 * 4)
 ABI_AUDIO_PULL_PCM      equ (8 + 41 * 4)
 ABI_AUDIO_CTL           equ (8 + 42 * 4)
+; HackABI v2 entries (43..59)
+ABI_FS_CHDIR            equ (8 + 43 * 4)
+ABI_FS_MKDIR            equ (8 + 44 * 4)
+ABI_FS_GETCWD           equ (8 + 45 * 4)
+ABI_FS_RMDIR            equ (8 + 46 * 4)
+ABI_NET_RESOLVE         equ (8 + 47 * 4)
+ABI_SOCK_CONNECT        equ (8 + 48 * 4)
+ABI_SOCK_SEND           equ (8 + 49 * 4)
+ABI_SOCK_RECV           equ (8 + 50 * 4)
+ABI_SOCK_CLOSE          equ (8 + 51 * 4)
+ABI_HTTP_REQUEST        equ (8 + 52 * 4)
+ABI_PROGRESS_BEGIN      equ (8 + 53 * 4)
+ABI_PROGRESS_UPDATE     equ (8 + 54 * 4)
+ABI_PROGRESS_END        equ (8 + 55 * 4)
+ABI_UI_DRAW_PROGRESS    equ (8 + 56 * 4)
+ABI_SCHED_YIELD         equ (8 + 57 * 4)
+ABI_UI_SET_CURSOR       equ (8 + 58 * 4)
+ABI_KEY_IS_DOWN         equ (8 + 59 * 4)
 
 ; HackAppVTable offsets (passed to app_init)
 VT_ON_DRAW              equ 0

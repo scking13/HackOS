@@ -3,6 +3,7 @@
   "title": "BT Probe 95",
   "version": "0.4.0",
   "type": "gui",
+  "kmod": true,
   "lang": "c",
   "format": "elf32",
   "crt": "gui",

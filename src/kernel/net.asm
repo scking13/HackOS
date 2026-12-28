@@ -1734,6 +1734,20 @@ net_http_request:
     jz .close_conn
     add [html_raw_len], eax
 .chk_dl:
+    ; Live progress bar update if a transfer toast is active
+    cmp byte [prog_active], 1
+    jne .no_dl_pb
+    pushad
+    mov eax, [html_raw_len]
+    mov ebx, [http_clen]
+    cmp ebx, -1
+    jne .dl_pb_go
+    xor ebx, ebx                        ; indeterminate shimmer when chunked/unknown
+.dl_pb_go:
+    xor esi, esi
+    call ui_progress_update
+    popad
+.no_dl_pb:
     ; Reset idle timeout whenever bytes arrive
     mov ebp, [pit_ticks]
     add ebp, [http_req_timeout]
@@ -3285,3 +3299,619 @@ str_err_conn:       db "ERR: Connect failed", 0
 str_err_tls_hs:     db "ERR: TLS 1.3 handshake failed", 0
 str_err_tls_tx:     db "ERR: TLS 1.3 send failed", 0
 str_err_empty:      db "ERR: Empty response", 0
+
+; ============================================================================
+; Multi-Socket TCP API (v0.20 — Sockets 1..7 at TCP_SOCK_TABLE = 0x00C52000)
+; Socket 0 stays mapped to legacy tcp_* globals / TCP_RX_BUF.
+; ============================================================================
+TCP_MAX_SOCKS       equ 8
+TCB_SZ              equ 64
+TCB_STATE           equ 0               ; db (0=closed, 1=open)
+TCB_EOF             equ 1               ; db
+TCB_DST_PORT        equ 2               ; dw
+TCB_SRC_PORT        equ 4               ; dw
+TCB_DST_IP          equ 8               ; dd
+TCB_SEQ             equ 12              ; dd
+TCB_ACK             equ 16              ; dd
+TCB_RX_BUF          equ 20              ; dd (64 KB from vmm_kalloc)
+TCB_RX_POS          equ 24              ; dd
+TCB_RX_LEN          equ 28              ; dd
+TCB_LAST_TICK       equ 32              ; dd
+
+; Helper: EAX = fd (1..7) -> ESI = TCB ptr (CF=1 valid)
+ms_get_tcb:
+    cmp eax, 1
+    jb .bad
+    cmp eax, TCP_MAX_SOCKS
+    jae .bad
+    imul esi, eax, TCB_SZ
+    add esi, TCP_SOCK_TABLE
+    stc
+    ret
+.bad:
+    xor esi, esi
+    clc
+    ret
+
+; Send raw TCP packet for multi-socket TCB ESI: BL=flags, EDI=payload, ECX=len
+ms_send_pkt:
+    pushad
+    mov [ms_sp_tcb], esi
+    mov [ms_sp_flags], bl
+    mov [ms_sp_data], edi
+    mov [ms_sp_len], ecx
+    ; Reuse existing tcp_send_pkt by swapping active globals temporarily
+    push dword [tcp_dst_ip]
+    push word  [tcp_dst_port]
+    push word  [tcp_src_port]
+    push dword [tcp_seq]
+    push dword [tcp_ack]
+    mov eax, [esi + TCB_DST_IP]
+    mov [tcp_dst_ip], eax
+    mov ax, [esi + TCB_DST_PORT]
+    mov [tcp_dst_port], ax
+    mov ax, [esi + TCB_SRC_PORT]
+    mov [tcp_src_port], ax
+    mov eax, [esi + TCB_SEQ]
+    mov [tcp_seq], eax
+    mov eax, [esi + TCB_ACK]
+    mov [tcp_ack], eax
+    mov bl, [ms_sp_flags]
+    mov esi, [ms_sp_data]
+    mov ecx, [ms_sp_len]
+    call tcp_send_pkt
+    pop dword [tcp_ack]
+    pop dword [tcp_seq]
+    pop word  [tcp_src_port]
+    pop word  [tcp_dst_port]
+    pop dword [tcp_dst_ip]
+    popad
+    ret
+
+; tcp_sock_connect: EAX = dst_ip_be, BX = dst_port_ho -> CF=1, EAX = fd (1..7)
+tcp_sock_connect:
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+    push ebp
+    mov [ms_c_ip], eax
+    mov [ms_c_port], bx
+
+    call net_has_link
+    jnc .fail
+
+    ; Find free socket slot (1..7)
+    mov ecx, 1
+.find:
+    cmp ecx, TCP_MAX_SOCKS
+    jae .fail
+    imul edi, ecx, TCB_SZ
+    add edi, TCP_SOCK_TABLE
+    cmp byte [edi + TCB_STATE], 0
+    je .got
+    inc ecx
+    jmp .find
+.got:
+    mov [ms_c_fd], ecx
+    mov [ms_c_tcb], edi
+
+    ; Allocate 64 KB RX buffer dynamically from KVMM
+    mov eax, 65536
+    call vmm_kalloc
+    jnc .fail
+    mov edi, [ms_c_tcb]
+    mov [edi + TCB_RX_BUF], eax
+    mov dword [edi + TCB_RX_POS], 0
+    mov dword [edi + TCB_RX_LEN], 0
+    mov byte [edi + TCB_EOF], 0
+    mov eax, [ms_c_ip]
+    mov [edi + TCB_DST_IP], eax
+    mov ax, [ms_c_port]
+    mov [edi + TCB_DST_PORT], ax
+
+    ; ARP resolve peer
+    mov eax, [ms_c_ip]
+    call net_arp_resolve
+    jnc .fail_free
+
+    ; Pick ephemeral source port
+    inc word [tcp_ephem_port]
+    mov ax, [tcp_ephem_port]
+    cmp ax, 49152
+    jae .ep_ok
+    mov ax, 49152
+    mov [tcp_ephem_port], ax
+.ep_ok:
+    mov [edi + TCB_SRC_PORT], ax
+    mov eax, [pit_ticks]
+    shl eax, 16
+    xor eax, 0x44332211
+    add eax, [ms_c_fd]
+    mov [edi + TCB_SEQ], eax
+    mov dword [edi + TCB_ACK], 0
+
+    ; Send SYN
+    mov esi, edi
+    mov bl, 0x02
+    xor edi, edi
+    xor ecx, ecx
+    call ms_send_pkt
+    mov esi, [ms_c_tcb]
+    inc dword [esi + TCB_SEQ]
+
+    ; Wait for SYN|ACK (up to 4s)
+    mov ebp, [pit_ticks]
+    add ebp, 400
+.w_sa:
+    mov edi, NET_RX_BUF
+    call net_rx_frame
+    test ecx, ecx
+    jz .sa_idle
+    mov esi, NET_RX_BUF
+    call net_handle_arp_req
+    cmp word [esi + 12], 0x0008
+    jne .w_sa
+    cmp byte [esi + 23], 6
+    jne .w_sa
+    movzx eax, byte [esi + 14]
+    and eax, 0x0F
+    shl eax, 2
+    lea ebx, [esi + 14 + eax]
+    mov esi, [ms_c_tcb]
+    mov ax, [esi + TCB_SRC_PORT]
+    call htons
+    cmp word [ebx + 2], ax
+    jne .w_sa
+    mov al, [ebx + 13]
+    test al, 0x04
+    jnz .fail_free
+    and al, 0x12
+    cmp al, 0x12
+    jne .w_sa
+    mov eax, [ebx + 4]
+    bswap eax
+    inc eax
+    mov [esi + TCB_ACK], eax
+    mov byte [esi + TCB_STATE], 1
+    mov eax, [pit_ticks]
+    mov [esi + TCB_LAST_TICK], eax
+    mov bl, 0x10
+    xor edi, edi
+    xor ecx, ecx
+    call ms_send_pkt
+
+    mov eax, [ms_c_fd]
+    pop ebp
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    stc
+    ret
+
+.sa_idle:
+    cmp [pit_ticks], ebp
+    jae .fail_free
+    call sched_yield
+    hlt
+    jmp .w_sa
+
+.fail_free:
+    mov edi, [ms_c_tcb]
+    mov eax, [edi + TCB_RX_BUF]
+    mov ecx, 65536
+    call vmm_kfree
+    mov dword [edi + TCB_RX_BUF], 0
+    mov byte [edi + TCB_STATE], 0
+.fail:
+    pop ebp
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    xor eax, eax
+    clc
+    ret
+
+; ms_poll_rx: polls incoming frames for socket TCB ESI
+ms_poll_rx:
+    pushad
+    mov [ms_pr_tcb], esi
+    mov dword [ms_pr_cnt], 0
+.pl:
+    cmp dword [ms_pr_cnt], 32
+    jae .done
+    mov edi, NET_RX_BUF
+    call net_rx_frame
+    test ecx, ecx
+    jz .done
+    inc dword [ms_pr_cnt]
+    mov esi, NET_RX_BUF
+    call net_handle_arp_req
+    call net_handle_icmp_req
+    cmp ecx, 34
+    jb .pl
+    cmp word [esi + 12], 0x0008
+    jne .pl
+    cmp byte [esi + 23], 6
+    jne .pl
+    mov ebp, [ms_pr_tcb]
+    mov eax, [ebp + TCB_DST_IP]
+    cmp [esi + 26], eax
+    jne .pl
+    movzx eax, byte [esi + 14]
+    and eax, 0x0F
+    shl eax, 2
+    mov edx, eax                        ; ip_hdr_len
+    movzx ebx, word [esi + 16]
+    xchg bl, bh                         ; ip_tot_len
+    lea edi, [esi + 14 + edx]           ; TCP hdr ptr
+    mov ax, [ebp + TCB_SRC_PORT]
+    call htons
+    cmp word [edi + 2], ax
+    jne .pl
+    movzx eax, byte [edi + 12]
+    shr eax, 4
+    shl eax, 2                          ; tcp_hdr_len
+    sub ebx, edx
+    sub ebx, eax                        ; payload_len
+    jle .chk_f
+    mov edx, [edi + 4]
+    bswap edx
+    cmp edx, [ebp + TCB_ACK]
+    jne .ack_only
+    mov edx, [ebp + TCB_RX_LEN]
+    lea ecx, [edx + ebx]
+    cmp ecx, 65536
+    ja .ack_only
+    push esi
+    push edi
+    lea esi, [edi + eax]
+    mov edi, [ebp + TCB_RX_BUF]
+    add edi, edx
+    mov ecx, ebx
+    rep movsb
+    pop edi
+    pop esi
+    add [ebp + TCB_RX_LEN], ebx
+    add [ebp + TCB_ACK], ebx
+.ack_only:
+    mov dl, [edi + 13]
+    push edx
+    mov esi, ebp
+    mov bl, 0x10
+    xor edi, edi
+    xor ecx, ecx
+    call ms_send_pkt
+    pop edx
+    jmp .chk_fr
+.chk_f:
+    mov dl, [edi + 13]
+.chk_fr:
+    test dl, 0x01                       ; FIN
+    jz .chk_rst
+    cmp byte [ebp + TCB_EOF], 1
+    je .pl
+    inc dword [ebp + TCB_ACK]
+    mov esi, ebp
+    mov bl, 0x11
+    xor edi, edi
+    xor ecx, ecx
+    call ms_send_pkt
+    mov byte [ebp + TCB_EOF], 1
+    jmp .pl
+.chk_rst:
+    test dl, 0x04                       ; RST
+    jz .pl
+    mov byte [ebp + TCB_EOF], 1
+    jmp .pl
+.done:
+    popad
+    ret
+
+; tcp_sock_send: EAX=fd, ESI=buf, ECX=len -> CF=1, EAX=bytes_sent
+tcp_sock_send:
+    push ebx
+    push edx
+    push esi
+    push edi
+    push ebp
+    mov [ms_s_ptr], esi
+    mov [ms_s_rem], ecx
+    mov [ms_s_tot], ecx
+    call ms_get_tcb
+    jnc .err
+    cmp byte [esi + TCB_STATE], 1
+    jne .err
+    mov ebp, esi
+.sl:
+    mov ecx, [ms_s_rem]
+    test ecx, ecx
+    jz .ok
+    cmp ecx, TCP_MSS
+    jbe .s1
+    mov ecx, TCP_MSS
+.s1:
+    mov esi, ebp
+    mov bl, 0x18
+    mov edi, [ms_s_ptr]
+    call ms_send_pkt
+    add [ebp + TCB_SEQ], ecx
+    add [ms_s_ptr], ecx
+    sub [ms_s_rem], ecx
+    mov esi, ebp
+    call ms_poll_rx
+    jmp .sl
+.ok:
+    mov eax, [ms_s_tot]
+    pop ebp
+    pop edi
+    pop esi
+    pop edx
+    pop ebx
+    stc
+    ret
+.err:
+    pop ebp
+    pop edi
+    pop esi
+    pop edx
+    pop ebx
+    mov eax, -1
+    clc
+    ret
+
+; tcp_sock_recv: EAX=fd, EDI=buf, ECX=max_len, EDX=timeout_ms -> EAX=bytes (0 EOF, -1 err)
+tcp_sock_recv:
+    push ebx
+    push esi
+    push edi
+    push ebp
+    mov [ms_r_dst], edi
+    mov [ms_r_max], ecx
+    call ms_get_tcb
+    jnc .err
+    cmp byte [esi + TCB_STATE], 1
+    jne .err
+    mov ebp, esi
+    ; Convert timeout_ms to PIT ticks (10 ms/tick)
+    mov eax, edx
+    xor edx, edx
+    mov ebx, 10
+    div ebx
+    test eax, eax
+    jnz .to_ok
+    inc eax
+.to_ok:
+    add eax, [pit_ticks]
+    mov [ms_r_end], eax
+.rl:
+    mov esi, ebp
+    call ms_poll_rx
+    mov eax, [ebp + TCB_RX_LEN]
+    sub eax, [ebp + TCB_RX_POS]
+    test eax, eax
+    jnz .copy
+    cmp byte [ebp + TCB_EOF], 1
+    je .eof
+    mov eax, [pit_ticks]
+    cmp eax, [ms_r_end]
+    jae .eof
+    call sched_yield
+    hlt
+    jmp .rl
+.copy:
+    cmp eax, [ms_r_max]
+    jbe .c_ok
+    mov eax, [ms_r_max]
+.c_ok:
+    push eax
+    mov esi, [ebp + TCB_RX_BUF]
+    add esi, [ebp + TCB_RX_POS]
+    mov edi, [ms_r_dst]
+    mov ecx, eax
+    rep movsb
+    pop eax
+    add [ebp + TCB_RX_POS], eax
+    ; Reset buffer cursors if fully drained
+    mov ecx, [ebp + TCB_RX_POS]
+    cmp ecx, [ebp + TCB_RX_LEN]
+    jne .ret
+    mov dword [ebp + TCB_RX_POS], 0
+    mov dword [ebp + TCB_RX_LEN], 0
+.ret:
+    pop ebp
+    pop edi
+    pop esi
+    pop ebx
+    ret
+.eof:
+    xor eax, eax
+    jmp .ret
+.err:
+    mov eax, -1
+    jmp .ret
+
+; tcp_sock_close: EAX = fd (1..7)
+tcp_sock_close:
+    pushad
+    call ms_get_tcb
+    jnc .d
+    cmp byte [esi + TCB_STATE], 0
+    je .d
+    cmp byte [esi + TCB_EOF], 1
+    je .free
+    mov bl, 0x11                        ; FIN|ACK
+    xor edi, edi
+    xor ecx, ecx
+    call ms_send_pkt
+.free:
+    mov eax, [esi + TCB_RX_BUF]
+    test eax, eax
+    jz .clr
+    mov ecx, 65536
+    call vmm_kfree
+    mov dword [esi + TCB_RX_BUF], 0
+.clr:
+    mov byte [esi + TCB_STATE], 0
+    mov byte [esi + TCB_EOF], 1
+.d:
+    popad
+    ret
+
+; ============================================================================
+; net_http_request_v2: ESI = HackHttpReq*, EDI = HackHttpResp* -> EAX = body_len or -1
+; ============================================================================
+net_http_request_v2:
+    pushad
+    mov [hr2_req], esi
+    mov [hr2_resp], edi
+    mov dword [edi + 0], 0              ; resp->status
+    mov dword [edi + 12], 0             ; resp->body_len
+    mov byte [edi + 16], 0              ; resp->content_type[0]
+    mov byte [edi + 80], 0              ; resp->location[0]
+
+    mov eax, [esi + 4]                  ; req->url
+    test eax, eax
+    jz .err
+    mov esi, eax
+    mov edi, PKW_URL
+    mov ecx, 511
+    call sys_copy_bounded
+
+    ; Optional progress toast unless HTTP_F_NO_PROGRESS (bit 1)
+    mov esi, [hr2_req]
+    test dword [esi + 20], 2
+    jnz .no_pb
+    mov esi, str_hr2_prog
+    mov edi, PKW_URL
+    xor eax, eax
+    call ui_progress_begin
+.no_pb:
+    mov dword [hr2_hops], 0
+
+.loop:
+    call pkg_parse_url
+    jnc .err_p
+    mov esi, PKW_HOST
+    call net_parse_ipv4
+    jc .ip_ok
+    call net_dns_resolve
+    jnc .err_p
+.ip_ok:
+    mov [http_req_ip], eax
+
+    ; Dynamic raw staging buffer (1 MB via vmm_kalloc)
+    mov eax, 0x00100000
+    call vmm_kalloc
+    jnc .err_p
+    mov [hr2_raw], eax
+
+    mov [http_raw_dst], eax
+    mov edi, [hr2_resp]
+    mov eax, [edi + 4]                  ; resp->body_buf
+    mov [http_body_dst], eax
+    mov eax, [edi + 8]                  ; resp->body_cap
+    mov [http_max_len], eax
+
+    mov esi, [hr2_req]
+    mov eax, [esi + 0]                  ; req->method
+    test eax, eax
+    jnz .m_ok
+    mov eax, str_http_m_get
+.m_ok:
+    mov [http_req_method], eax
+    mov dword [http_req_host], PKW_HOST
+    mov dword [http_req_path], PKW_PATH
+    mov eax, [esi + 8]                  ; req->req_headers
+    mov [http_req_hdrs], eax
+    mov eax, [esi + 12]                 ; req->req_body
+    mov [http_req_body], eax
+    mov eax, [esi + 16]                 ; req->req_body_len
+    mov [http_req_body_len], eax
+    mov dword [http_req_timeout], 800
+    call net_http_request
+    pushfd
+    mov eax, [hr2_raw]
+    mov ecx, 0x00100000
+    call vmm_kfree
+    popfd
+    jnc .err_p
+
+    mov edi, [hr2_resp]
+    mov eax, [http_status_code]
+    mov [edi + 0], eax                  ; resp->status
+    mov ecx, [http_last_body_len]
+    mov [edi + 12], ecx                 ; resp->body_len
+
+    ; Follow redirects unless HTTP_F_NO_REDIRECT (bit 0)
+    mov esi, [hr2_req]
+    test dword [esi + 20], 1
+    jnz .done_ok
+    cmp dword [hr2_hops], 4
+    jae .done_ok
+    cmp eax, 301
+    je .redir
+    cmp eax, 302
+    je .redir
+    cmp eax, 303
+    je .redir
+    cmp eax, 307
+    je .redir
+    cmp eax, 308
+    je .redir
+
+.done_ok:
+    mov eax, [edi + 12]
+    push eax
+    mov esi, [hr2_req]
+    test dword [esi + 20], 2
+    jnz .ret_ok
+    call ui_progress_end
+.ret_ok:
+    pop eax
+    mov [esp + 28], eax
+    popad
+    ret
+
+.redir:
+    call pkg_extract_location
+    jnc .done_ok
+    inc dword [hr2_hops]
+    jmp .loop
+
+.err_p:
+    mov esi, [hr2_req]
+    test dword [esi + 20], 2
+    jnz .err
+    call ui_progress_end
+.err:
+    mov dword [esp + 28], -1
+    popad
+    ret
+
+ms_sp_tcb:      dd 0
+ms_sp_flags:    db 0
+ms_sp_data:     dd 0
+ms_sp_len:      dd 0
+ms_c_ip:        dd 0
+ms_c_port:      dw 0
+ms_c_fd:        dd 0
+ms_c_tcb:       dd 0
+ms_pr_tcb:      dd 0
+ms_pr_cnt:      dd 0
+ms_s_ptr:       dd 0
+ms_s_rem:       dd 0
+ms_s_tot:       dd 0
+ms_r_dst:       dd 0
+ms_r_max:       dd 0
+ms_r_end:       dd 0
+hr2_req:        dd 0
+hr2_resp:       dd 0
+hr2_raw:        dd 0
+hr2_hops:       dd 0
+str_hr2_prog:   db "Fetching URL...", 0

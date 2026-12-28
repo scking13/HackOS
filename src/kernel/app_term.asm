@@ -3017,12 +3017,307 @@ cmd_diskinfo:
     mov esi, str_dk_mnt_y
     mov al, 2
     cmp byte [fs_mounted], 1
-    je .di_d
+    je .di_mnt
     mov esi, str_dk_mnt_n
     mov al, 3
-.di_d:
     call term_print
     ret
+.di_mnt:
+    call term_print
+    ; Print FAT32 partition LBA, free MB, CWD, entry count
+    mov edi, term_tmp_line
+    mov esi, str_dk_f32_p
+    call copy_z_adv
+    mov eax, [fat_part_lba]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov esi, str_dk_f32_f
+    call copy_z_adv
+    mov eax, [fat_free_clus]
+    imul eax, [fat_spc]
+    shr eax, 1                          ; free KB
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov esi, str_dk_f32_c
+    call copy_z_adv
+    mov eax, [fs_file_count]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    xor al, al
+    call term_print
+    mov edi, term_tmp_line
+    mov esi, str_dk_cwd_l
+    call copy_z_adv
+    mov ecx, 80
+    call fs_get_cwd
+    mov esi, term_tmp_line
+    mov al, 1
+    call term_print
+    ret
+
+cmd_cd:
+    cmp byte [esi], 0
+    je cmd_pwd
+    call fs_cd
+    jnc .cd_err
+    jmp cmd_pwd
+.cd_err:
+    mov esi, str_cd_err
+    mov al, 4
+    call term_print
+    ret
+
+cmd_pwd:
+    mov edi, term_tmp_line
+    mov ecx, 100
+    call fs_get_cwd
+    mov esi, term_tmp_line
+    mov al, 1
+    call term_print
+    ret
+
+cmd_mkdir:
+    cmp byte [esi], 0
+    je .mk_use
+    call fs_mkdir
+    jnc .mk_err
+    mov esi, str_mk_ok
+    mov al, 2
+    call term_print
+    ret
+.mk_use:
+    mov esi, str_mk_use
+    mov al, 3
+    call term_print
+    ret
+.mk_err:
+    mov esi, str_mk_err
+    mov al, 4
+    call term_print
+    ret
+
+cmd_archinfo:
+    mov esi, str_ai_hdr
+    mov al, 1
+    call term_print
+    mov esi, str_ai_fs
+    mov al, 2
+    call term_print
+    ; Paging CR0.PG status
+    mov eax, cr0
+    test eax, 0x80000000
+    jz .ai_nopg
+    mov esi, str_ai_pg_on
+    mov al, 2
+    jmp .ai_p1
+.ai_nopg:
+    mov esi, str_ai_pg_off
+    mov al, 3
+.ai_p1:
+    call term_print
+    ; PMM free / total KB
+    mov edi, term_tmp_line
+    mov esi, str_ai_pmm
+    call copy_z_adv
+    mov eax, [pmm_free_pages]
+    shl eax, 2                          ; * 4 KB
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov byte [edi], '/'
+    inc edi
+    mov eax, [pmm_total_pages]
+    shl eax, 2
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov esi, str_ai_kb
+    call copy_z_adv
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    xor al, al
+    call term_print
+    mov esi, str_ai_r3
+    mov al, 2
+    cmp byte [r3_ready], 1
+    je .ai_r3p
+    mov esi, str_ai_r3off
+    mov al, 3
+.ai_r3p:
+    call term_print
+    ; Reclaimed lazy arenas KB
+    mov edi, term_tmp_line
+    mov esi, str_ai_rec
+    call copy_z_adv
+    mov eax, [pmm_reclaimed_pages]
+    shl eax, 2
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov esi, str_ai_rkb
+    call copy_z_adv
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    mov al, 2
+    call term_print
+    ; ATA DMA / LBA48 status
+    mov edi, term_tmp_line
+    mov esi, str_ai_ata
+    call copy_z_adv
+    mov esi, str_ai_on
+    cmp byte [ata_dma_active], 1
+    je .ai_d1
+    mov esi, str_ai_pio
+.ai_d1:
+    call copy_z_adv
+    mov esi, str_ai_l48
+    call copy_z_adv
+    mov esi, str_ai_on
+    cmp byte [ata_lba48_active], 1
+    je .ai_l1
+    mov esi, str_ai_off
+.ai_l1:
+    call copy_z_adv
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    mov al, 2
+    call term_print
+    ; Scheduler & HackABI v2 status
+    mov esi, str_ai_sch
+    mov al, 2
+    call term_print
+    ret
+
+cmd_threads:
+    mov esi, str_thr_hdr
+    mov al, 1
+    call term_print
+    xor ecx, ecx
+.tl:
+    cmp ecx, SCHED_MAX_THREADS
+    jae .td
+    imul esi, ecx, SCHED_TCB_SZ
+    add esi, SCHED_TCB_BASE
+    cmp byte [esi + TCB_STATE], TS_FREE
+    je .tnx
+    push ecx
+    push esi
+    mov edi, term_tmp_line
+    mov byte [edi], ' '
+    inc edi
+    mov eax, ecx
+    call fmt_dec
+    mov esi, term_tmp_line
+    call str_len
+    lea edi, [term_tmp_line + eax]
+    mov esi, str_thr_sep
+    call copy_z_adv
+    pop esi
+    push esi
+    add esi, TCB_NAME
+    call copy_z_adv
+    mov esi, str_thr_sw
+    call copy_z_adv
+    pop esi
+    push esi
+    mov eax, [esi + TCB_SWITCHES]
+    call fmt_dec
+    mov esi, term_tmp_line
+    xor al, al
+    call term_print
+    pop esi
+    pop ecx
+.tnx:
+    inc ecx
+    jmp .tl
+.td:
+    mov edi, term_tmp_line
+    mov esi, str_thr_st
+    call copy_z_adv
+    mov esi, str_ai_pass
+    cmp byte [sched_st_ok], 1
+    je .tp
+    mov esi, str_ai_fail
+.tp:
+    call copy_z_adv
+    mov byte [edi], 0
+    mov esi, term_tmp_line
+    mov al, 2
+    call term_print
+    ret
+
+cmd_r3test:
+    mov esi, str_r3t_run
+    mov al, 1
+    call term_print
+    call ring3_run_selftest
+    jnc .r3t_f
+    mov esi, str_r3t_ok
+    mov al, 2
+    call term_print
+    ret
+.r3t_f:
+    mov esi, str_r3t_bad
+    mov al, 4
+    call term_print
+    ret
+
+str_dk_f32_p: db "  FAT32 Part LBA: ", 0
+str_dk_f32_f: db "  Free: ", 0
+str_dk_f32_c: db " KB  Items: ", 0
+str_dk_cwd_l: db "  CWD: ", 0
+str_cd_err:   db "cd: directory not found", 0
+str_mk_ok:    db "Directory created.", 0
+str_mk_use:   db "Usage: mkdir <dir>", 0
+str_mk_err:   db "mkdir: failed (exists or invalid)", 0
+str_ai_hdr:   db "=== HackOS ", HACKOS_VERSION, " Architecture ===", 0
+str_ai_fs:    db "  Filesystem : FAT32 + VFAT LFN (bootable /BOOT/*)", 0
+str_ai_pg_on: db "  Paging     : ON (CR0.PG=1, WP=1, PSE=1)", 0
+str_ai_pg_off:db "  Paging     : OFF", 0
+str_ai_pmm:   db "  PMM Pool   : ", 0
+str_ai_kb:    db " KB free", 0
+str_ai_r3:    db "  Ring 3     : ACTIVE (CPL=3, TSS IOPB blocked, int 0x80)", 0
+str_ai_r3off: db "  Ring 3     : OFF", 0
+str_ai_rec:   db "  Lazy Reclaim: ", 0
+str_ai_rkb:   db " KB (CPU-only arenas demand-paged)", 0
+str_ai_ata:   db "  ATA I/O    : DMA=", 0
+str_ai_l48:   db "  LBA48=", 0
+str_ai_on:    db "ON", 0
+str_ai_pio:   db "PIO", 0
+str_ai_off:   db "OFF", 0
+str_ai_sch:   db "  ABI/Sched  : HackABI v2 (60 entries) + Preemptive PIT", 0
+str_thr_hdr:  db "=== Preemptive Kernel Threads ===", 0
+str_thr_sep:  db " : ", 0
+str_thr_sw:   db "  switches=", 0
+str_thr_st:   db "  Selftest: ", 0
+str_ai_pass:  db "PASSED", 0
+str_ai_fail:  db "FAILED", 0
+str_c_thr:    db "threads", 0
+str_h_thr:    db "List preemptive kernel threads", 0
+str_r3t_run:  db "Running Ring-3 hardware isolation tests...", 0
+str_r3t_ok:   db "R3TEST: 3/3 PASSED (0 leaked pages)", 0
+str_r3t_bad:  db "R3TEST: FAILED", 0
+str_c_cd:     db "cd", 0
+str_c_pwd:    db "pwd", 0
+str_c_mkdir:  db "mkdir", 0
+str_c_arch:   db "archinfo", 0
+str_c_r3t:    db "r3test", 0
+str_h_cd:     db "Change FAT32 directory", 0
+str_h_pwd:    db "Print working directory", 0
+str_h_mkdir:  db "Create FAT32 directory", 0
+str_h_arch:   db "Show FAT32/Paging/Ring-3 status", 0
+str_h_r3t:    db "Test Ring-3 syscall/#PF/#GP guard", 0
 
 cmd_format:
     mov edi, str_fmt_yes
@@ -3072,11 +3367,20 @@ cmd_ls:
     mov byte [edi], ' '
     inc edi
     call copy_z_adv
+    pop esi
+    push esi
+    cmp byte [esi + FSE_FLAGS], FSE_FLAG_DIR
+    jne .ls_file
+    mov dword [edi], " <DI"
+    mov word [edi + 4], "R>"
+    mov byte [edi + 6], 0
+    mov esi, term_tmp_line
+    mov al, 1
+    jmp .ls_pr
+.ls_file:
     mov byte [edi], ' '
     mov byte [edi + 1], '('
     add edi, 2
-    pop esi
-    push esi
     mov eax, [esi + FSE_SIZE]
     call fmt_dec
     mov esi, edi
@@ -3087,6 +3391,7 @@ cmd_ls:
     mov byte [edi + 2], 0
     mov esi, term_tmp_line
     mov al, 2
+.ls_pr:
     call term_print
     pop edi
     pop edx
@@ -4599,6 +4904,12 @@ term_cmd_table:
     dd str_c_disk,    cmd_diskinfo,  str_h_disk
     dd str_c_fmt,     cmd_format,    str_h_fmt
     dd str_c_ls,      cmd_ls,        str_h_ls
+    dd str_c_cd,      cmd_cd,        str_h_cd
+    dd str_c_pwd,     cmd_pwd,       str_h_pwd
+    dd str_c_mkdir,   cmd_mkdir,     str_h_mkdir
+    dd str_c_arch,    cmd_archinfo,  str_h_arch
+    dd str_c_thr,     cmd_threads,   str_h_thr
+    dd str_c_r3t,     cmd_r3test,    str_h_r3t
     dd str_c_cat,     cmd_cat,       str_h_cat
     dd str_c_write,   cmd_write,     str_h_write
     dd str_c_append,  cmd_append,    str_h_append
@@ -6377,7 +6688,7 @@ str_inst_hdr:   db "Detected ATA/IDE Drives:", 0
 str_inst_warn:  db "WARNING: Erases HDD! Run 'install [idx] YES'", 0
 str_inst_start: db "Installing HackOS + verifying read-back...", 0
 
-str_tm_ban1:    db "HackOS Shell v0.11 // SSH-2 + SFTP/SCP + ANSI", 0
+str_tm_ban1:    db "HackOS Shell ", HACKOS_VERSION, " // FAT32 + Ring 3 + SSH-2", 0
 str_tm_ban2:    db "256-line scrollback | History | Tab | > / >>", 0
 str_tm_ban3:    db "Type 'help' (or 'help ssh', 'help fs').", 0
 str_tm_prompt:  db "hackos:/$ ", 0

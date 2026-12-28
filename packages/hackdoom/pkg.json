@@ -1,0 +1,14 @@
+{
+  "name": "hackdoom",
+  "title": "HackDOOM 95 (Ring 3)",
+  "version": "2.0.0",
+  "type": "gui",
+  "lang": "asm",
+  "format": "elf32",
+  "entry": "app_init",
+  "def_w": 648,
+  "def_h": 451,
+  "min_w": 328,
+  "min_h": 251,
+  "sources": ["hackdoom.asm"]
+}

@@ -173,6 +173,8 @@ def extract_archive(archive_path: str, out_dir: str, strip_components: int = 0):
                 rel = _strip(mem.name)
                 if not rel:
                     continue
+                if os.name == "nt" and any(ch in rel for ch in ':*?"<>|'):
+                    continue
                 target = os.path.join(out_dir, rel)
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 src = tf.extractfile(mem)
@@ -187,7 +189,7 @@ def prepare_upstream(pkg_dir: str, recipe: dict, recipe_path: str, update_sha=Fa
     """Fetch/extract upstream sources and return (up_dir, extra_sources, extra_includes)."""
     up = recipe.get("upstream")
     if not up:
-        return None, [], []
+        return None, None, [], []
 
     name = recipe["name"]
     up_dir = os.path.join(SRC_WORK, name)
@@ -207,9 +209,10 @@ def prepare_upstream(pkg_dir: str, recipe: dict, recipe_path: str, update_sha=Fa
             extract_archive(arc_path, up_dir, int(up.get("strip_components", 1)))
             with open(stamp, "w") as sf:
                 sf.write(actual)
-    elif "files" in up:
+    file_items = list(up.get("files", [])) + list(up.get("extra_files", []))
+    if file_items:
         os.makedirs(up_dir, exist_ok=True)
-        for item in up["files"]:
+        for item in file_items:
             url = item["url"]
             dest = item.get("dest") or os.path.basename(url.split("?")[0])
             cache_dst = os.path.join(CACHE, name, dest)
@@ -259,7 +262,56 @@ def prepare_upstream(pkg_dir: str, recipe: dict, recipe_path: str, update_sha=Fa
     for inc in up.get("include_dirs", ["."]):
         extra_incs.append(os.path.join(up_dir, inc))
 
-    return up_dir, extra_srcs, extra_incs
+    return up_dir, gen_dir, extra_srcs, extra_incs
+
+
+def _resolve_mod_sources(mod: dict, pkg_dir: str, up_dir: str, gen_dir: str):
+    """Resolve source paths for a declarative build module."""
+    def _base_tok(p: str) -> str:
+        if p.startswith("$GEN/"):
+            return os.path.join(gen_dir, p[5:])
+        if p.startswith("$PKG/"):
+            return os.path.join(pkg_dir, p[5:])
+        return os.path.join(up_dir, p) if up_dir else os.path.join(pkg_dir, p)
+
+    excludes = set(os.path.normpath(x) for x in mod.get("exclude", []))
+    out = []
+    seen = set()
+    for pat in mod.get("globs", []):
+        full_pat = _base_tok(pat)
+        for p in sorted(glob.glob(full_pat, recursive=True)):
+            rel = os.path.normpath(os.path.relpath(p, up_dir)) if up_dir and p.startswith(up_dir) else os.path.normpath(os.path.basename(p))
+            if rel in excludes or os.path.basename(rel) in excludes:
+                continue
+            np = os.path.normpath(p)
+            if np not in seen:
+                seen.add(np)
+                out.append(p)
+    for rel in mod.get("sources", []):
+        p = _base_tok(rel)
+        if not os.path.exists(p):
+            raise FileNotFoundError(f"module {mod.get('name')}: missing source {p}")
+        np = os.path.normpath(p)
+        if np not in seen:
+            seen.add(np)
+            out.append(p)
+    return out
+
+
+def _resolve_mod_incs(mod: dict, pkg_dir: str, up_dir: str, gen_dir: str):
+    out = []
+    for inc in mod.get("include_dirs", []):
+        if inc == "$GEN":
+            out.append(gen_dir)
+        elif inc.startswith("$GEN/"):
+            out.append(os.path.join(gen_dir, inc[5:]))
+        elif inc == "$PKG":
+            out.append(pkg_dir)
+        elif inc.startswith("$PKG/"):
+            out.append(os.path.join(pkg_dir, inc[5:]))
+        else:
+            out.append(os.path.join(up_dir, inc) if up_dir else os.path.join(pkg_dir, inc))
+    return out
 
 
 def run(cmd):
@@ -288,6 +340,10 @@ def build_asm_package(nasm, py, pkg_dir, recipe):
         run([nasm, "-f", "elf32", "-w+all", "-w-reloc-abs-dword", f"-I{ROOT}/", src, "-o", obj_p])
         cmd = [py, MKHPK, "--elf-obj", obj_p, "--entry", recipe.get("entry", "app_init"),
                "--name", name, "--title", title, "--version", ver, "--type", ptype, "-o", out_hpk]
+        if "abi" in recipe:
+            cmd += ["--abi", str(recipe["abi"])]
+        if recipe.get("kmod"):
+            cmd.append("--kmod")
         for k, flag in (("def_w", "--def-w"), ("def_h", "--def-h"), ("min_w", "--min-w"), ("min_h", "--min-h")):
             if k in recipe:
                 cmd += [flag, str(recipe[k])]
@@ -366,12 +422,146 @@ def main():
                 continue
 
             # C package: prepare upstream sources
-            _, up_srcs, up_incs = prepare_upstream(pkg_dir, recipe, rp, update_sha=args.update_sha)
+            up_dir, gen_dir, up_srcs, up_incs = prepare_upstream(pkg_dir, recipe, rp, update_sha=args.update_sha)
+            prep_script = recipe.get("prep_script")
+            if prep_script and up_dir:
+                os.makedirs(gen_dir, exist_ok=True)
+                tool_cc = find_host_cc() or (cc32[0] if cc32 else "gcc")
+                tool_dir = os.path.dirname(tool_cc)
+                if tool_dir and tool_dir not in os.environ.get("PATH", ""):
+                    os.environ["PATH"] = tool_dir + os.pathsep + os.environ.get("PATH", "")
+                run([py, os.path.join(pkg_dir, prep_script), up_dir, gen_dir, tool_cc])
+
             local_srcs = [os.path.join(pkg_dir, s) for s in recipe.get("sources", [])]
             all_srcs = local_srcs + up_srcs
-            all_incs = [os.path.join(ROOT, "sdk", "include"), os.path.join(ROOT, "sdk"), pkg_dir] + up_incs
+            local_incs = [os.path.join(pkg_dir, d) for d in recipe.get("local_include_dirs", [])]
+            all_incs = [os.path.join(ROOT, "sdk", "include"), os.path.join(ROOT, "sdk")] + local_incs + [pkg_dir] + up_incs
             extra_cflags = list(recipe.get("cflags", []))
             opt_flag = recipe.get("opt", "-O2")
+            modules = recipe.get("modules")
+
+            if modules:
+                if cc32:
+                    pkg_obj_dir = os.path.join(OBJ, name)
+                    os.makedirs(pkg_obj_dir, exist_ok=True)
+                    base_cf = [
+                        "-ffreestanding", "-fno-pic", "-fno-pie", "-fno-stack-protector",
+                        "-fno-asynchronous-unwind-tables", "-fno-exceptions", opt_flag,
+                        "-Wno-unused-parameter", "-Wno-sign-compare", "-Wno-implicit-fallthrough",
+                    ]
+                    if "gcc" in os.path.basename(cc32[0]).lower():
+                        base_cf += ["-mno-sse", "-mno-mmx", "-fno-builtin"]
+                    base_cf += extra_cflags
+                    rp_mtime = os.path.getmtime(rp)
+
+                    objs = []
+                    for mi, mod in enumerate(modules):
+                        mname = mod.get("name", f"mod{mi}")
+                        m_dir = os.path.join(pkg_obj_dir, f"{mi:02d}_{mname}")
+                        os.makedirs(m_dir, exist_ok=True)
+                        m_srcs = _resolve_mod_sources(mod, pkg_dir, up_dir, gen_dir)
+                        m_incs = (
+                            local_incs
+                            + [os.path.join(ROOT, "sdk", "include"), os.path.join(ROOT, "sdk")]
+                            + _resolve_mod_incs(mod, pkg_dir, up_dir, gen_dir)
+                        )
+                        m_cf = list(base_cf) + [f"-I{inc}" for inc in m_incs] + list(mod.get("cflags", []))
+                        for si, s in enumerate(m_srcs):
+                            base = os.path.splitext(os.path.basename(s))[0]
+                            o = os.path.join(m_dir, f"{si:03d}_{base}.o")
+                            if not os.path.exists(o) or os.path.getmtime(o) < max(os.path.getmtime(s), rp_mtime):
+                                run(cc32 + m_cf + ["-c", s, "-o", o])
+                            objs.append(os.path.relpath(o, ROOT))
+
+                    link_objs = objs + [os.path.relpath(x, ROOT) for x in sdk_objs_base]
+                    entry = recipe.get("entry", "app_main" if recipe.get("type") == "cli" else "app_init")
+                    if recipe.get("crt") == "cli":
+                        link_objs.append(os.path.relpath(sdk_crt0_cli, ROOT))
+                        entry = "app_main"
+
+                    out_hpk = os.path.join(REPO, f"{name}.hpk")
+                    cmd = [py, MKHPK, "--elf-obj"] + link_objs + [
+                        "--entry", entry,
+                        "--name", name, "--title", recipe.get("title", name),
+                        "--version", recipe.get("version", "1.0.0"),
+                        "--type", recipe.get("type", "gui"),
+                        "-o", out_hpk,
+                    ]
+                    if "abi" in recipe:
+                        cmd += ["--abi", str(recipe["abi"])]
+                    if recipe.get("kmod"):
+                        cmd.append("--kmod")
+                    for k, flag in (("def_w", "--def-w"), ("def_h", "--def-h"), ("min_w", "--min-w"), ("min_h", "--min-h")):
+                        if k in recipe:
+                            cmd += [flag, str(recipe[k])]
+                    run(cmd)
+                elif args.host_test:
+                    h_obj_root = os.path.join(ROOT, "build", "pkg_obj_host", name)
+                    os.makedirs(h_obj_root, exist_ok=True)
+                    base_cf = [
+                        "-DHACKLIBC_HOST_TEST", "-nostdinc", "-fno-builtin",
+                        "-fno-stack-protector", "-fno-asynchronous-unwind-tables",
+                        "-mno-stack-arg-probe",
+                        "-U_WIN32", "-U_WIN64", "-UWIN32", "-U__WIN32", "-U__WIN32__", "-U__WIN64__",
+                        "-U__MINGW32__", "-U__MINGW64__",
+                        opt_flag,
+                        "-Wno-unused-parameter", "-Wno-sign-compare", "-Wno-implicit-fallthrough",
+                    ] + extra_cflags + list(recipe.get("host_cflags", []))
+                    shim_inc = f"-I{os.path.join(ROOT, 'sdk', 'host_shim')}"
+                    rp_mtime = os.path.getmtime(rp)
+
+                    h_objs = []
+                    for mi, mod in enumerate(modules):
+                        mname = mod.get("name", f"mod{mi}")
+                        m_dir = os.path.join(h_obj_root, f"{mi:02d}_{mname}")
+                        os.makedirs(m_dir, exist_ok=True)
+                        m_srcs = _resolve_mod_sources(mod, pkg_dir, up_dir, gen_dir)
+                        m_incs = (
+                            local_incs
+                            + [os.path.join(ROOT, "sdk", "include"), os.path.join(ROOT, "sdk")]
+                            + _resolve_mod_incs(mod, pkg_dir, up_dir, gen_dir)
+                        )
+                        m_cf = list(base_cf) + [f"-I{inc}" for inc in m_incs] + [shim_inc] + list(mod.get("cflags", []))
+                        for si, s in enumerate(m_srcs):
+                            base = os.path.splitext(os.path.basename(s))[0]
+                            o = os.path.join(m_dir, f"{si:03d}_{base}.o")
+                            if not os.path.exists(o) or os.path.getmtime(o) < max(os.path.getmtime(s), rp_mtime):
+                                run([host_cc] + m_cf + ["-c", s, "-o", o])
+                            h_objs.append(o)
+
+                    # Compile hacklibc.c (+ optional crt0_cli.c)
+                    sdk_cf = (
+                        list(base_cf)
+                        + [f"-I{inc}" for inc in local_incs]
+                        + [
+                            f"-I{os.path.join(ROOT, 'sdk', 'include')}",
+                            f"-I{os.path.join(ROOT, 'sdk')}",
+                            shim_inc,
+                        ]
+                    )
+                    libc_h_o = os.path.join(h_obj_root, "hacklibc.o")
+                    libc_s = os.path.join(ROOT, "sdk", "hacklibc.c")
+                    if not os.path.exists(libc_h_o) or os.path.getmtime(libc_h_o) < os.path.getmtime(libc_s):
+                        run([host_cc] + sdk_cf + ["-c", libc_s, "-o", libc_h_o])
+                    h_objs.append(libc_h_o)
+                    if recipe.get("crt") == "cli":
+                        crt_h_o = os.path.join(h_obj_root, "crt0_cli.o")
+                        crt_s = os.path.join(ROOT, "sdk", "crt0_cli.c")
+                        if not os.path.exists(crt_h_o) or os.path.getmtime(crt_h_o) < os.path.getmtime(crt_s):
+                            run([host_cc] + sdk_cf + ["-c", crt_s, "-o", crt_h_o])
+                        h_objs.append(crt_h_o)
+
+                    rsp_path = os.path.join(h_obj_root, "objs.rsp")
+                    with open(rsp_path, "w", encoding="utf-8", newline="\n") as rf:
+                        for o in h_objs:
+                            rf.write('"' + o.replace("\\", "/") + '"\n')
+                    dll_out = os.path.join(HOST_DLLS, f"{name}.dll")
+                    run([host_cc, "-shared", "-nostdlib", "-Wl,--entry=0,--export-all-symbols",
+                         f"@{rsp_path}", "-o", dll_out])
+                    print(f"    [host-dll] {dll_out} ({os.path.getsize(dll_out):,} B)")
+                else:
+                    print(f"    [skip] C package (no 32-bit CC on host; built automatically on GitHub Actions)")
+                continue
 
             if cc32:
                 pkg_obj_dir = os.path.join(OBJ, name)
@@ -408,6 +598,10 @@ def main():
                     "--type", recipe.get("type", "gui"),
                     "-o", out_hpk,
                 ]
+                if "abi" in recipe:
+                    cmd += ["--abi", str(recipe["abi"])]
+                if recipe.get("kmod"):
+                    cmd.append("--kmod")
                 for k, flag in (("def_w", "--def-w"), ("def_h", "--def-h"), ("min_w", "--min-w"), ("min_h", "--min-h")):
                     if k in recipe:
                         cmd += [flag, str(recipe[k])]

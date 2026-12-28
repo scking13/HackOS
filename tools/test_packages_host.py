@@ -119,6 +119,47 @@ F_AUDIO_POLL = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32)
 F_AUDIO_SINK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint32, F_AUDIO_POLL, ctypes.c_void_p)
 F_AUDIO_PULL = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
 F_AUDIO_CTL = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
+# HackABI v2 function pointer types
+F_FS_PATH = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p)
+F_FS_GETCWD = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
+F_NET_RESOLVE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32))
+F_SOCK_CONN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32)
+F_SOCK_SEND = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+F_SOCK_RECV = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32)
+F_SOCK_CLOSE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)
+F_HTTP_REQ = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+F_PROG_BEGIN = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32)
+F_PROG_UPD = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_char_p)
+F_PROG_END = ctypes.CFUNCTYPE(None)
+F_UI_PROG = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_char_p)
+F_YIELD = ctypes.CFUNCTYPE(None)
+F_CURSOR = ctypes.CFUNCTYPE(None, ctypes.c_uint32)
+F_KEY_DOWN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint32)
+
+
+class HackHttpReq(ctypes.Structure):
+    _fields_ = [
+        ("method", ctypes.c_char_p),
+        ("url", ctypes.c_char_p),
+        ("req_headers", ctypes.c_char_p),
+        ("req_body", ctypes.c_void_p),
+        ("req_body_len", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+    ]
+
+
+class HackHttpResp(ctypes.Structure):
+    _fields_ = [
+        ("status", ctypes.c_int),
+        ("body_buf", ctypes.c_void_p),
+        ("body_cap", ctypes.c_uint32),
+        ("body_len", ctypes.c_uint32),
+        ("content_type", ctypes.c_char * 64),
+        ("location", ctypes.c_char * 256),
+        ("resp_headers_buf", ctypes.c_void_p),
+        ("resp_headers_cap", ctypes.c_uint32),
+        ("resp_headers_len", ctypes.c_uint32),
+    ]
 
 
 class HackAudioStreamReq(ctypes.Structure):
@@ -176,6 +217,24 @@ class HackABI(ctypes.Structure):
         ("audio_set_sink", F_AUDIO_SINK),
         ("audio_pull_pcm", F_AUDIO_PULL),
         ("audio_ctl", F_AUDIO_CTL),
+        # HackABI v2 (43..59)
+        ("fs_chdir", F_FS_PATH),
+        ("fs_mkdir", F_FS_PATH),
+        ("fs_getcwd", F_FS_GETCWD),
+        ("fs_rmdir", F_FS_PATH),
+        ("net_resolve", F_NET_RESOLVE),
+        ("sock_connect", F_SOCK_CONN),
+        ("sock_send", F_SOCK_SEND),
+        ("sock_recv", F_SOCK_RECV),
+        ("sock_close", F_SOCK_CLOSE),
+        ("http_request", F_HTTP_REQ),
+        ("progress_begin", F_PROG_BEGIN),
+        ("progress_update", F_PROG_UPD),
+        ("progress_end", F_PROG_END),
+        ("ui_draw_progress", F_UI_PROG),
+        ("sched_yield", F_YIELD),
+        ("ui_set_cursor", F_CURSOR),
+        ("key_is_down", F_KEY_DOWN),
     ]
 
 
@@ -207,8 +266,12 @@ class MockOS:
         self.stream_reqs = []
         self.abi = HackABI()
         self.abi.magic = 0x49424148
-        self.abi.version = 1
-        self.abi.count = 43
+        self.abi.version = 2
+        self.abi.count = 60
+        self.cwd = "/"
+        self.cursor_id = 0
+        self.progress_events = []
+        self.win_titles = []
         self._bind()
 
     def _k(self, fn):
@@ -242,7 +305,7 @@ class MockOS:
         a.ui_draw_panel = self._k(F_PANEL(lambda *args: None))
         a.ui_draw_status_bar = self._k(F_STATUS(lambda *args: None))
         a.win_get_client = self._k(F_WCLIENT(lambda slot, cx, cy, cw, ch: 0))
-        a.win_set_title = self._k(F_WTITLE(lambda slot, t: None))
+        a.win_set_title = self._k(F_WTITLE(lambda slot, t: self.win_titles.append(t.decode("latin1", "replace")) if t else None))
         a.win_close = self._k(F_WCLOSE(lambda slot: None))
         a.term_print = self._k(F_TPRINT(self._term_print))
         a.term_flush = self._k(F_TFLUSH(lambda: None))
@@ -260,6 +323,63 @@ class MockOS:
         a.audio_set_sink = self._k(F_AUDIO_SINK(self._audio_set_sink))
         a.audio_pull_pcm = self._k(F_AUDIO_PULL(self._audio_pull_pcm))
         a.audio_ctl = self._k(F_AUDIO_CTL(self._audio_ctl))
+        # HackABI v2 mocks
+        a.fs_chdir = self._k(F_FS_PATH(self._fs_chdir))
+        a.fs_mkdir = self._k(F_FS_PATH(lambda p: 0))
+        a.fs_getcwd = self._k(F_FS_GETCWD(self._fs_getcwd))
+        a.fs_rmdir = self._k(F_FS_PATH(lambda p: 0))
+        a.net_resolve = self._k(F_NET_RESOLVE(lambda h, out: -1))
+        a.sock_connect = self._k(F_SOCK_CONN(lambda ip, p: -1))
+        a.sock_send = self._k(F_SOCK_SEND(lambda fd, b, l: -1))
+        a.sock_recv = self._k(F_SOCK_RECV(lambda fd, b, m, t: -1))
+        a.sock_close = self._k(F_SOCK_CLOSE(lambda fd: 0))
+        a.http_request = self._k(F_HTTP_REQ(self._http_request))
+        a.progress_begin = self._k(F_PROG_BEGIN(lambda t, d, tot: self.progress_events.append(("begin", t, d, tot))))
+        a.progress_update = self._k(F_PROG_UPD(lambda cur, tot, d: self.progress_events.append(("update", cur, tot, d))))
+        a.progress_end = self._k(F_PROG_END(lambda: self.progress_events.append(("end",))))
+        a.ui_draw_progress = self._k(F_UI_PROG(lambda *args: None))
+        a.sched_yield = self._k(F_YIELD(lambda: None))
+        a.ui_set_cursor = self._k(F_CURSOR(lambda cid: setattr(self, "cursor_id", int(cid))))
+        a.key_is_down = self._k(F_KEY_DOWN(lambda sc: 0))
+
+    def _fs_chdir(self, path):
+        if path:
+            self.cwd = path.decode("latin1", "replace")
+            return 0
+        return -1
+
+    def _fs_getcwd(self, buf, mx):
+        b = self.cwd.encode("latin1", "replace")[:max(0, mx - 1)]
+        if buf and mx > 0:
+            ctypes.memmove(buf, b + b"\x00", len(b) + 1)
+        return len(b)
+
+    def _http_request(self, req_p, resp_p):
+        if not req_p or not resp_p or not self.http_handler:
+            return -1
+        req = ctypes.cast(req_p, ctypes.POINTER(HackHttpReq)).contents
+        resp = ctypes.cast(resp_p, ctypes.POINTER(HackHttpResp)).contents
+        u = req.url.decode("latin1", "replace") if req.url else ""
+        res = self.http_handler(u)
+        if len(res) == 3:
+            code, data, ctype = res
+            ctype_b = ctype.encode("latin1", "replace") if isinstance(ctype, str) else ctype
+        else:
+            code, data = res
+            if data and data[:8] == b"\x89PNG\r\n\x1a\n":
+                ctype_b = b"image/png"
+            else:
+                ctype_b = b"text/html"
+        resp.status = code
+        resp.content_type = ctype_b
+        if data is None:
+            resp.body_len = 0
+            return -1
+        n = min(len(data), resp.body_cap)
+        if resp.body_buf and n > 0:
+            ctypes.memmove(resp.body_buf, data[:n], n)
+        resp.body_len = n
+        return n
 
     def _http_get(self, url, buf, max_len, out_status):
         if not self.http_handler:
@@ -850,6 +970,72 @@ def main():
         assert len(m.allocs) == 0, f"leaked {len(m.allocs)} alloc(s)"
         return f"art+chunk+connect OK (blits={len(m.blits)} mp3={len(fake_mp3)}B leaked=0)"
 
+    def t_netsurf():
+        m = MockOS()
+        fetched_urls = []
+        tiny_png = make_tiny_png(4, 3)
+        page_html = (
+            b"<!DOCTYPE html><html><head><title>HackOS Test</title>"
+            b"<style>body{background:#102030;color:#ffffff;} h1{color:#38bdf8;}</style>"
+            b"</head><body><h1>Hello NetSurf 3.11</h1>"
+            b"<p><a href=\"http://example.test/page2\">Go Page 2</a></p>"
+            b"<img src=\"http://example.test/logo.png\" width=\"4\" height=\"3\">"
+            b"</body></html>"
+        )
+        page2_html = b"<html><head><title>Page Two</title></head><body><p>Navigated!</p></body></html>"
+
+        def router(url):
+            fetched_urls.append(url)
+            if url == "http://example.test/":
+                return 200, page_html, "text/html"
+            if url == "http://example.test/logo.png":
+                return 200, tiny_png, "image/png"
+            if url == "http://example.test/page2":
+                return 200, page2_html, "text/html"
+            return 404, b"Not found", "text/plain"
+
+        m.http_handler = router
+        lib = ctypes.CDLL(os.path.join(DLL_DIR, "netsurf.dll"))
+        fn = lib.app_init
+        fn.argtypes = [ctypes.POINTER(HackABI), ctypes.POINTER(HackAppVTable), ctypes.c_uint32]
+        fn.restype = ctypes.c_int
+
+        # Pass 1: init -> about:welcome -> navigate http://example.test/ -> hover/scroll -> close
+        vt = HackAppVTable()
+        rc = fn(ctypes.byref(m.abi), ctypes.byref(vt), 0)
+        assert rc == 0, f"netsurf app_init returned {rc}"
+        for _ in range(4):
+            m.ticks += 50
+            vt.on_poll(0, m.ticks)
+        vt.on_draw(0, 0, 0, 760, 520)
+        assert m.blits, "expected initial about:welcome blit"
+
+        # Click URL bar, backspace existing URL, type http://example.test/ + Enter
+        vt.on_click(0, 200, 14, 1)
+        for _ in range(24):
+            vt.on_key(0, 0x08, 0)
+        for ch in "http://example.test/":
+            vt.on_key(0, ord(ch), 0)
+        vt.on_key(0, 0x0A, 0)
+        for _ in range(20):
+            m.ticks += 50
+            vt.on_poll(0, m.ticks)
+        m.blits.clear()
+        vt.on_draw(0, 0, 0, 760, 520)
+
+        assert "http://example.test/" in fetched_urls, f"missing main fetch: {fetched_urls}"
+        assert "http://example.test/logo.png" in fetched_urls, f"missing PNG subresource fetch: {fetched_urls}"
+        ev_kinds = [e[0] for e in m.progress_events]
+        assert "begin" in ev_kinds and "end" in ev_kinds, f"missing progress events: {m.progress_events}"
+        assert m.blits, "expected viewport blit after navigation"
+        assert any("HackOS Test" in t for t in m.win_titles), f"expected title update, got {m.win_titles}"
+
+        # Hover (BTN_MOVE=16), scroll, and clean close
+        vt.on_click(0, 40, 120, 16)
+        vt.on_wheel(0, -1)
+        vt.on_close(0)
+        return f"HTML5+CSS+PNG OK (urls={len(fetched_urls)} title={m.win_titles[-1]!r} prog={len(m.progress_events)} leaked={len(m.allocs)})"
+
     print(f"Testing HackOS host DLLs in {DLL_DIR}...")
     for name, fn in [
         ("lua", t_lua),
@@ -868,6 +1054,7 @@ def main():
         ("peanutgb", t_peanutgb),
         ("btprobe", t_btprobe),
         ("spotify", t_spotify),
+        ("netsurf", t_netsurf),
     ]:
         test(name, fn)
 

@@ -19,6 +19,8 @@ extern int errno;
 #define ENOSPC  28
 #define EDOM    33
 #define ERANGE  34
-#define ENOTSUP 95
+#define ENOTSUP      95
+#define EAFNOSUPPORT 97
+#define ECONNREFUSED 111
 
 #endif /* _HACKOS_ERRNO_H */

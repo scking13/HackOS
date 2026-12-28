@@ -2088,6 +2088,16 @@ files_open_ordinal:
     call files_get_nth_entry
     jnc fow_open_err
     mov esi, edi
+    ; Local FAT32 directory? Navigate into it via fs_cd!
+    cmp byte [edi + FSE_FLAGS], FSE_FLAG_DIR
+    jne .not_fat_dir
+    call fs_cd
+    mov dword [files_sel_idx], 0
+    mov dword [files_scroll], 0
+    mov byte [gui_full_dirty], 1
+    popad
+    ret
+.not_fat_dir:
     ; Check user-configured default program (assoc.cfg) first!
     push esi
     call assoc_extract_ext
@@ -4068,7 +4078,7 @@ str_fm_opened_gb:   db "Launched Peanut-GB.", 0
 str_fm_opened_pkg_h: db "Launched package.", 0
 str_fm_need_pgb:    db "Run: hpkg install peanutgb", 0
 str_fm_gb_smb:      db "Click ->HackFS to play .gb", 0
-str_fn_assoc:       db "assoc.cfg", 0
+str_fn_assoc:       db "/assoc.cfg", 0
 str_ow_h_notepad:   db "notepad", 0
 str_ow_h_browser:   db "browser", 0
 str_ow_h_paint:     db "paint", 0

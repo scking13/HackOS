@@ -13,6 +13,7 @@ HPK_F_CLI           equ 0x0002
 HPK_F_HLZ4          equ 0x0004
 HPK_F_ELF32         equ 0x0008
 HPK_F_HXA1          equ 0x0010
+HPK_F_KMOD          equ 0x0020
 
 HPK_OFF_MAGIC       equ 0x00            ; "HPK1"
 HPK_OFF_VER         equ 0x04            ; u16 = 1
@@ -28,6 +29,9 @@ HPK_OFF_MIN_W       equ 0x78            ; u16
 HPK_OFF_MIN_H       equ 0x7A            ; u16
 HPK_OFF_DEF_W       equ 0x7C            ; u16
 HPK_OFF_DEF_H       equ 0x7E            ; u16
+
+PKG_DL_DYN_SZ       equ 0x00400000      ; 4 MB dynamic download / .hpk read buffer
+PKG_DEC_DYN_SZ      equ 0x00800000      ; 8 MB dynamic HLZ4 decompress staging cap
 
 ; Work buffers inside PKG_WORK_BUF (4 KB)
 PKW_URL             equ (PKG_WORK_BUF + 0x000) ; 512 B
@@ -183,16 +187,18 @@ pkg_get_slot_title_ptr:
     add edi, PKM_SLOTS + PSL_TITLE
     ret
 
-; Helper: ESI = pkg name -> writes "pkg_<name>.hpk" into PKW_FN (max 31 chars)
+; Helper: ESI = pkg name -> writes "/pkg_<name>.hpk" into PKW_FN (max 31 chars)
 pkg_build_hpk_fname:
     push eax
     push ecx
     push esi
     push edi
     mov edi, PKW_FN
+    mov byte [edi], '/'
+    inc edi
     mov dword [edi], "pkg_"
     add edi, 4
-    mov ecx, 23
+    mov ecx, 22
 .cp:
     lodsb
     test al, al
@@ -665,16 +671,163 @@ pkg_load_elf32:
     ret
 
 ; ============================================================================
-; Direct HTTP/HTTPS Fetcher (512 B URLs, 4 redirects, PKG_DL_RAW/BODY)
+; Dynamic KVMM Staging Buffer Helpers (4 MB HTTP/FAT32, 8 MB HLZ4 Decompress)
+; ============================================================================
+pkg_dl_alloc_http:
+    pushad
+    call pkg_dl_free_bufs
+    mov eax, PKG_DL_DYN_SZ
+    call vmm_kalloc
+    jnc .fb
+    mov esi, eax                        ; raw_ptr
+    mov eax, PKG_DL_DYN_SZ
+    call vmm_kalloc
+    jnc .rollback
+    mov [pkg_dl_raw_ptr], esi
+    mov dword [pkg_dl_raw_sz], PKG_DL_DYN_SZ
+    mov [pkg_dl_body_ptr], eax
+    mov dword [pkg_dl_body_sz], PKG_DL_DYN_SZ
+    mov dword [pkg_dl_cap], PKG_DL_DYN_SZ
+    popad
+    ret
+.rollback:
+    mov eax, esi
+    mov ecx, PKG_DL_DYN_SZ
+    call vmm_kfree
+.fb:
+    mov dword [pkg_dl_raw_ptr], PKG_DL_RAW
+    mov dword [pkg_dl_raw_sz], 0
+    mov dword [pkg_dl_body_ptr], PKG_DL_BODY
+    mov dword [pkg_dl_body_sz], 0
+    mov dword [pkg_dl_cap], PKG_DL_RAW_MAX
+    popad
+    ret
+
+pkg_dl_alloc_body:
+    pushad
+    call pkg_dl_free_bufs
+    mov eax, PKG_DL_DYN_SZ
+    call vmm_kalloc
+    jnc .fb
+    mov dword [pkg_dl_raw_ptr], 0
+    mov dword [pkg_dl_raw_sz], 0
+    mov [pkg_dl_body_ptr], eax
+    mov dword [pkg_dl_body_sz], PKG_DL_DYN_SZ
+    mov dword [pkg_dl_cap], PKG_DL_DYN_SZ
+    popad
+    ret
+.fb:
+    mov dword [pkg_dl_raw_ptr], 0
+    mov dword [pkg_dl_raw_sz], 0
+    mov dword [pkg_dl_body_ptr], PKG_DL_BODY
+    mov dword [pkg_dl_body_sz], 0
+    mov dword [pkg_dl_cap], PKG_DL_BODY_MAX
+    popad
+    ret
+
+; Preserves EFLAGS and all GPRs so callers can free immediately before jnc/jc
+pkg_dl_free_bufs:
+    pushfd
+    pushad
+    mov ecx, [pkg_dl_raw_sz]
+    test ecx, ecx
+    jz .no_raw
+    mov eax, [pkg_dl_raw_ptr]
+    call vmm_kfree
+.no_raw:
+    mov ecx, [pkg_dl_body_sz]
+    test ecx, ecx
+    jz .no_body
+    mov eax, [pkg_dl_body_ptr]
+    call vmm_kfree
+.no_body:
+    xor eax, eax
+    mov [pkg_dl_raw_ptr], eax
+    mov [pkg_dl_raw_sz], eax
+    mov [pkg_dl_body_ptr], eax
+    mov [pkg_dl_body_sz], eax
+    mov [pkg_dl_cap], eax
+    popad
+    popfd
+    ret
+
+; pkg_dec_alloc: EAX = raw_sz -> CF=1, EAX = ptr, EDX = alloc_sz
+pkg_dec_alloc:
+    push ebx
+    push ecx
+    test eax, eax
+    jz .fail
+    cmp eax, PKG_DEC_DYN_SZ
+    ja .fail
+    mov ebx, eax                        ; save raw_sz
+    add eax, 4096 + 4095
+    and eax, 0xFFFFF000
+    cmp eax, 65536
+    jae .sz_min
+    mov eax, 65536
+.sz_min:
+    cmp eax, PKG_DEC_DYN_SZ
+    jbe .sz_max
+    mov eax, PKG_DEC_DYN_SZ
+.sz_max:
+    mov ecx, eax                        ; save alloc_sz
+    call vmm_kalloc
+    jc .ok
+    ; Fallback to static PKG_CLI_SLOT when <= 1.5 MB
+    cmp ebx, 0x00180000
+    ja .fail
+    mov eax, PKG_CLI_SLOT
+    mov edx, 0x00180000
+    pop ecx
+    pop ebx
+    stc
+    ret
+.ok:
+    mov edx, ecx
+    pop ecx
+    pop ebx
+    stc
+    ret
+.fail:
+    pop ecx
+    pop ebx
+    xor eax, eax
+    xor edx, edx
+    clc
+    ret
+
+; pkg_dec_free: EAX = ptr, ECX = sz (preserves EFLAGS and all GPRs)
+pkg_dec_free:
+    pushfd
+    pushad
+    test ecx, ecx
+    jz .done
+    cmp eax, KVMM_BASE
+    jb .done
+    call vmm_kfree
+.done:
+    popad
+    popfd
+    ret
+
+; ============================================================================
+; Direct HTTP/HTTPS Fetcher (512 B URLs, 4 redirects, dynamic 4 MB KVMM bufs)
 ;   ESI = URL string (http://... or https://...)
-;   Output: CF=1, EAX = body_len (in PKG_DL_BODY), [http_status_code] set
+;   Output: CF=1, EAX = body_len (in [pkg_dl_body_ptr]), [http_status_code] set
+;           Caller MUST call pkg_dl_free_bufs after consuming [pkg_dl_body_ptr].
 ; ============================================================================
 pkg_http_fetch:
     pushad
+    call pkg_dl_alloc_http
     mov edi, PKW_URL
     mov ecx, 511
     call sys_copy_bounded
     mov dword [pkg_dl_hops], 0
+
+    mov esi, str_prog_pkg_dl
+    mov edi, PKW_URL
+    xor eax, eax
+    call ui_progress_begin
 
 .fetch_loop:
     call pkg_parse_url
@@ -688,9 +841,13 @@ pkg_http_fetch:
 .ip_ok:
     mov [http_req_ip], eax
 
-    mov dword [http_raw_dst], PKG_DL_RAW
-    mov dword [http_body_dst], PKG_DL_BODY
-    mov dword [http_max_len], PKG_DL_BODY_MAX - 1
+    mov eax, [pkg_dl_raw_ptr]
+    mov [http_raw_dst], eax
+    mov eax, [pkg_dl_body_ptr]
+    mov [http_body_dst], eax
+    mov eax, [pkg_dl_cap]
+    dec eax
+    mov [http_max_len], eax
     mov dword [http_req_method], str_http_m_get
     mov dword [http_req_host], PKW_HOST
     mov dword [http_req_path], PKW_PATH
@@ -718,22 +875,32 @@ pkg_http_fetch:
     mov eax, [http_last_body_len]
     cmp eax, 18
     jb .body_ok
-    cmp word [PKG_DL_BODY], 0x8B1F
+    mov esi, [pkg_dl_body_ptr]
+    cmp word [esi], 0x8B1F
     jne .body_ok
-    mov esi, PKG_DL_BODY
     mov ecx, eax
-    mov edi, PKG_DL_RAW
-    mov edx, PKG_DL_RAW_MAX - 1
+    mov edi, [pkg_dl_raw_ptr]
+    mov edx, [pkg_dl_cap]
+    dec edx
     call img_gunzip
     jnc .err_rst
     push eax
-    mov esi, PKG_DL_RAW
-    mov edi, PKG_DL_BODY
+    mov esi, [pkg_dl_raw_ptr]
+    mov edi, [pkg_dl_body_ptr]
     mov ecx, eax
     rep movsb
     mov byte [edi], 0
     pop eax
 .body_ok:
+    mov dword [http_raw_dst], HTML_BUF_ADDR
+    mov dword [http_body_dst], HTML_BODY_BUF
+    mov dword [http_max_len], 0
+    push eax
+    mov ebx, eax
+    xor esi, esi
+    call ui_progress_update
+    call ui_progress_end
+    pop eax
     mov [esp + 28], eax
     popad
     stc
@@ -752,10 +919,14 @@ pkg_http_fetch:
     mov dword [http_body_dst], HTML_BODY_BUF
     mov dword [http_max_len], 0
 .err:
+    call pkg_dl_free_bufs
+    call ui_progress_end
     popad
     xor eax, eax
     clc
     ret
+
+str_prog_pkg_dl: db "Downloading Package...", 0
 
 ; Parse PKW_URL -> http_req_use_tls, http_req_port, PKW_HOST, PKW_PATH
 pkg_parse_url:
@@ -844,10 +1015,12 @@ pkg_parse_url:
     clc
     ret
 
-; Extract Location header from PKG_DL_RAW -> PKW_URL
+; Extract Location header from [pkg_dl_raw_ptr] -> PKW_URL
 pkg_extract_location:
     pushad
-    mov esi, PKG_DL_RAW
+    mov esi, [pkg_dl_raw_ptr]
+    test esi, esi
+    jz .fail
     mov ecx, [html_raw_len]
     cmp ecx, 4096
     jbe .s0
@@ -1520,6 +1693,8 @@ pkg_install_from_mem:
     mov [pi_buf], esi
     mov [pi_len], ecx
     mov [pi_exp_sha], edx
+    mov dword [pi_dec_ptr], 0
+    mov dword [pi_dec_sz], 0
 
     cmp byte [fs_mounted], 1
     jne .e_nofs
@@ -1529,14 +1704,14 @@ pkg_install_from_mem:
     jne .e_badhdr
     cmp word [esi + HPK_OFF_VER], 1
     jne .e_badhdr
-    cmp word [esi + HPK_OFF_ABI], 1
+    cmp word [esi + HPK_OFF_ABI], 2
     ja .e_abi
 
     mov eax, [esi + HPK_OFF_RAW_SZ]
     mov ebx, [esi + HPK_OFF_COMP_SZ]
     test eax, eax
     jz .e_badhdr
-    cmp eax, 0x00180000                 ; max 1.5 MB uncompressed payload
+    cmp eax, PKG_DEC_DYN_SZ             ; max 8 MB uncompressed payload
     ja .e_badhdr
     lea edx, [ebx + HPK_HDR_SZ]
     cmp edx, ecx
@@ -1556,22 +1731,28 @@ pkg_install_from_mem:
     jnc .e_sha
 
 .chk_payload:
-    ; Verify internal uncompressed payload SHA-256 (decompress to PKG_CLI_SLOT if HLZ4)
+    ; Verify internal uncompressed payload SHA-256 (dynamic KVMM buf if HLZ4)
     mov esi, [pi_buf]
     mov eax, [esi + HPK_OFF_RAW_SZ]
     mov ebx, [esi + HPK_OFF_COMP_SZ]
     test dword [esi + HPK_OFF_FLAGS], HPK_F_HLZ4
     jz .pay_raw
+    call pkg_dec_alloc
+    jnc .e_lz4
+    mov [pi_dec_ptr], eax
+    mov [pi_dec_sz], edx
+    mov esi, [pi_buf]
+    mov ebx, [esi + HPK_OFF_COMP_SZ]
     lea esi, [esi + HPK_HDR_SZ]
     mov ecx, ebx
-    mov edi, PKG_CLI_SLOT
-    mov edx, 0x00180000
+    mov edi, [pi_dec_ptr]
+    mov edx, [pi_dec_sz]
     call pkg_lz4_decompress
     jnc .e_lz4
     mov esi, [pi_buf]
     cmp eax, [esi + HPK_OFF_RAW_SZ]
     jne .e_lz4
-    mov esi, PKG_CLI_SLOT
+    mov esi, [pi_dec_ptr]
     mov ecx, eax
     jmp .do_psha
 .pay_raw:
@@ -1580,6 +1761,12 @@ pkg_install_from_mem:
 .do_psha:
     mov edi, PKW_SHA_CALC
     call sha256_hash
+    ; Free temporary decompress buffer immediately after hashing
+    mov eax, [pi_dec_ptr]
+    mov ecx, [pi_dec_sz]
+    call pkg_dec_free
+    mov dword [pi_dec_ptr], 0
+    mov dword [pi_dec_sz], 0
     mov esi, PKW_SHA_CALC
     mov edi, [pi_buf]
     add edi, HPK_OFF_SHA256
@@ -1696,6 +1883,11 @@ pkg_install_from_mem:
            jmp .fail
 .e_dbfull: mov dword [pkg_err_ptr], str_pe_dbfull
 .fail:
+    mov eax, [pi_dec_ptr]
+    mov ecx, [pi_dec_sz]
+    call pkg_dec_free
+    mov dword [pi_dec_ptr], 0
+    mov dword [pi_dec_sz], 0
     popad
     clc
     ret
@@ -1759,39 +1951,49 @@ pkg_load_db_to_slot:
     pushad
     mov [pl_db_idx], eax
     mov [pl_slot_base], edi
+    mov dword [pl_dec_ptr], 0
+    mov dword [pl_dec_sz], 0
     imul ebx, eax, PKG_DB_SZ
     add ebx, PKG_DB_BUF
     cmp byte [ebx + PDB_USED], 1
     jne .fail
 
+    call pkg_dl_alloc_body
     lea esi, [ebx + PDB_NAME]
     call pkg_build_hpk_fname
     mov esi, PKW_FN
-    mov edi, PKG_DL_BODY
-    mov ecx, PKG_DL_BODY_MAX
+    mov edi, [pkg_dl_body_ptr]
+    mov ecx, [pkg_dl_cap]
     call fs_read_large
     jnc .fail
     mov ecx, eax                        ; hpk_len
-    mov esi, PKG_DL_BODY
+    mov esi, [pkg_dl_body_ptr]
     cmp dword [esi + HPK_OFF_MAGIC], "HPK1"
     jne .fail
+    cmp word [esi + HPK_OFF_ABI], 2
+    ja .fail
     mov eax, [esi + HPK_OFF_RAW_SZ]
+    cmp eax, PKG_DEC_DYN_SZ
+    ja .fail
     mov ebx, [esi + HPK_OFF_COMP_SZ]
     test dword [esi + HPK_OFF_FLAGS], HPK_F_HLZ4
     jz .raw_pay
-    ; Decompress into upper half of PKG_DL_RAW (64 KB..896 KB -> safe if <= 832 KB)
-    ; Better: if slot is GUI (not PKG_CLI_SLOT), use PKG_CLI_SLOT as staging!
-    mov edx, [pl_slot_base]
-    cmp edx, PKG_CLI_SLOT
-    je .use_dl_raw
-    mov edi, PKG_CLI_SLOT
-    mov edx, 0x00180000
-    jmp .do_dec
-.use_dl_raw:
-    mov edi, PKG_DL_RAW
+    call pkg_dec_alloc
+    jnc .fail
+    ; If fallback returned PKG_CLI_SLOT while loading into PKG_CLI_SLOT, use PKG_DL_RAW
+    cmp eax, PKG_CLI_SLOT
+    jne .dec_ok
+    cmp dword [pl_slot_base], PKG_CLI_SLOT
+    jne .dec_ok
+    mov eax, PKG_DL_RAW
     mov edx, PKG_DL_RAW_MAX
-.do_dec:
-    mov [pl_pay_ptr], edi
+.dec_ok:
+    mov [pl_dec_ptr], eax
+    mov [pl_dec_sz], edx
+    mov [pl_pay_ptr], eax
+    mov edi, eax
+    mov esi, [pkg_dl_body_ptr]
+    mov ebx, [esi + HPK_OFF_COMP_SZ]
     add esi, HPK_HDR_SZ
     mov ecx, ebx
     call pkg_lz4_decompress
@@ -1819,15 +2021,319 @@ pkg_load_db_to_slot:
     jnc .fail
 .ok:
     mov [esp + 28], eax
+    mov eax, [pl_dec_ptr]
+    mov ecx, [pl_dec_sz]
+    call pkg_dec_free
+    mov dword [pl_dec_ptr], 0
+    mov dword [pl_dec_sz], 0
+    call pkg_dl_free_bufs
     popad
     stc
     ret
 .fail:
+    mov eax, [pl_dec_ptr]
+    mov ecx, [pl_dec_sz]
+    call pkg_dec_free
+    mov dword [pl_dec_ptr], 0
+    mov dword [pl_dec_sz], 0
+    call pkg_dl_free_bufs
     popad
     clc
     ret
 
-; pkg_launch_by_db_idx: EAX = db_idx -> launches GUI or prints error
+; ============================================================================
+; Ring-3 Image Loader & Fault Reporting Helpers (v0.19)
+; ============================================================================
+; pkg_report_r3_fault: ESI = pkg name -> prints red fault banner to Terminal
+pkg_report_r3_fault:
+    pushad
+    mov edi, PKW_LINE
+    push esi
+    mov esi, str_r3_flt_pre
+    call copy_z_adv
+    pop esi
+    call copy_z_adv
+    mov esi, str_r3_flt_vec
+    call copy_z_adv
+    mov eax, [r3_fault_vec]
+    call pkg_hex32_out
+    mov esi, str_r3_flt_eip
+    call copy_z_adv
+    mov eax, [r3_fault_eip]
+    call pkg_hex32_out
+    mov esi, str_r3_flt_cr2
+    call copy_z_adv
+    mov eax, [r3_fault_cr2]
+    call pkg_hex32_out
+    mov byte [edi], 0
+    mov esi, PKW_LINE
+    mov al, 4
+    call term_print
+    popad
+    ret
+
+pkg_hex32_out:
+    push ecx
+    push eax
+    mov ecx, 8
+.h_l:
+    rol eax, 4
+    push eax
+    and eax, 0x0F
+    mov al, [pkg_hexc + eax]
+    mov [edi], al
+    inc edi
+    pop eax
+    dec ecx
+    jnz .h_l
+    pop eax
+    pop ecx
+    ret
+
+pkg_hexc:       db "0123456789ABCDEF"
+str_r3_flt_pre: db "[RING3 FAULT] ", 0
+str_r3_flt_vec: db " killed VEC=", 0
+str_r3_flt_eip: db " EIP=", 0
+str_r3_flt_cr2: db " CR2=", 0
+
+; pkg_load_db_to_ring3: EAX = db_idx, EBX = ProcCtx*
+;   Creates fresh Page Directory, maps exact PMM pages for ELF32/HXA1 at
+;   USER_VIRT_BASE (0x40000000) + 64 KB stack at USER_STACK_INIT, relocates
+;   image straight into USER_VIRT_BASE.
+;   Output: CF=1, EAX = entry_va; CF=0 on error
+pkg_load_db_to_ring3:
+    pushad
+    mov [plr_db_idx], eax
+    mov [plr_proc], ebx
+    mov dword [plr_dec_ptr], 0
+    mov dword [plr_dec_sz], 0
+    imul edx, eax, PKG_DB_SZ
+    add edx, PKG_DB_BUF
+    cmp byte [edx + PDB_USED], 1
+    jne .fail
+
+    ; 1. Read & decompress .hpk into dynamic KVMM staging
+    mov byte [plr_stage], '1'
+    call pkg_dl_alloc_body
+    lea esi, [edx + PDB_NAME]
+    call pkg_build_hpk_fname
+    mov esi, PKW_FN
+    mov edi, [pkg_dl_body_ptr]
+    mov ecx, [pkg_dl_cap]
+    call fs_read_large
+    jnc .fail
+    mov byte [plr_stage], '2'
+    mov esi, [pkg_dl_body_ptr]
+    cmp dword [esi + HPK_OFF_MAGIC], "HPK1"
+    jne .fail
+    cmp word [esi + HPK_OFF_ABI], 2
+    ja .fail
+    mov eax, [esi + HPK_OFF_RAW_SZ]
+    cmp eax, PKG_DEC_DYN_SZ
+    ja .fail
+    mov ebx, [esi + HPK_OFF_COMP_SZ]
+    test dword [esi + HPK_OFF_FLAGS], HPK_F_HLZ4
+    jz .raw_p
+    mov byte [plr_stage], '3'
+    call pkg_dec_alloc
+    jnc .fail
+    mov [plr_dec_ptr], eax
+    mov [plr_dec_sz], edx
+    mov [plr_pay_ptr], eax
+    mov edi, eax
+    mov esi, [pkg_dl_body_ptr]
+    mov ebx, [esi + HPK_OFF_COMP_SZ]
+    lea esi, [esi + HPK_HDR_SZ]
+    mov ecx, ebx
+    call pkg_lz4_decompress
+    jnc .fail
+    mov [plr_pay_len], eax
+    jmp .span
+.raw_p:
+    lea eax, [esi + HPK_HDR_SZ]
+    mov [plr_pay_ptr], eax
+    mov eax, [esi + HPK_OFF_RAW_SZ]
+    mov [plr_pay_len], eax
+
+.span:
+    ; 2. Compute image byte span to map at USER_VIRT_BASE
+    mov esi, [plr_pay_ptr]
+    cmp dword [esi + 0], 0x464C457F     ; ELF32?
+    jne .span_hxa
+    ; ELF32: scan PT_LOAD for max(vaddr+memsz) - min(vaddr)
+    mov eax, [esi + 28]                 ; e_phoff
+    movzx edx, word [esi + 42]          ; e_phentsize
+    movzx ecx, word [esi + 44]          ; e_phnum
+    test ecx, ecx
+    jz .fail
+    add esi, eax
+    mov dword [plr_min_va], 0xFFFFFFFF
+    mov dword [plr_max_va], 0
+.sp_l:
+    cmp dword [esi + 0], 1              ; PT_LOAD
+    jne .sp_nx
+    mov eax, [esi + 8]                  ; p_vaddr
+    cmp eax, [plr_min_va]
+    jae .sp_mn
+    mov [plr_min_va], eax
+.sp_mn:
+    add eax, [esi + 20]                 ; p_vaddr + p_memsz
+    cmp eax, [plr_max_va]
+    jbe .sp_nx
+    mov [plr_max_va], eax
+.sp_nx:
+    add esi, edx
+    dec ecx
+    jnz .sp_l
+    mov eax, [plr_max_va]
+    sub eax, [plr_min_va]
+    jmp .span_ok
+.span_hxa:
+    ; HXA1 header: +8 = code_data_sz, +12 = bss_sz
+    mov eax, [esi + 8]
+    add eax, [esi + 12]
+    add eax, 4096
+.span_ok:
+    cmp eax, 0x01000000                 ; max 16 MB image (0x40000000..0x40FFFFFF)
+    ja .fail
+    add eax, 4095
+    shr eax, 12                         ; page count
+    test eax, eax
+    jz .fail
+    mov [plr_img_pages], eax
+
+    ; 3. Create fresh user Page Directory
+    mov byte [plr_stage], '4'
+    call vmm_create_user_pd
+    jnc .fail
+    mov ebx, [plr_proc]
+    mov [ebx + PC_PD_PHYS], eax
+    mov byte [ebx + PC_ACTIVE], 1
+    mov byte [ebx + PC_IS_RING3], 1
+    mov byte [ebx + PC_FAULTED], 0
+    mov byte [ebx + PC_CLOSE_PEND], 0
+    mov dword [ebx + PC_HEAP_HEAD], 0
+    mov dword [ebx + PC_HEAP_BASE], USER_HEAP_BASE
+    mov dword [ebx + PC_HEAP_BRK], USER_HEAP_BASE
+    mov dword [ebx + PC_STACK_LOW], USER_STACK_INIT
+
+    ; 4. Map image pages at USER_VIRT_BASE (P | RW | US = 0x007)
+    mov byte [plr_stage], '5'
+    mov ecx, [plr_img_pages]
+    mov edx, USER_VIRT_BASE
+.mi_l:
+    push ecx
+    push edx
+    call pmm_alloc_page
+    pop edx
+    pop ecx
+    jnc .fail_pd
+    mov esi, eax
+    mov eax, [ebx + PC_PD_PHYS]
+    push ecx
+    push edx
+    mov ecx, (PTE_P | PTE_RW | PTE_US)
+    call vmm_map_user_page
+    pop edx
+    pop ecx
+    jnc .fail_pd
+    add edx, 4096
+    dec ecx
+    jnz .mi_l
+
+    ; 5. Map initial 64 KB stack (16 pages: USER_STACK_INIT..USER_STACK_TOP)
+    mov ecx, 16
+    mov edx, USER_STACK_INIT
+.ms_l:
+    push ecx
+    push edx
+    call pmm_alloc_page
+    pop edx
+    pop ecx
+    jnc .fail_pd
+    mov esi, eax
+    mov eax, [ebx + PC_PD_PHYS]
+    push ecx
+    push edx
+    mov ecx, (PTE_P | PTE_RW | PTE_US)
+    call vmm_map_user_page
+    pop edx
+    pop ecx
+    jnc .fail_pd
+    add edx, 4096
+    dec ecx
+    jnz .ms_l
+
+    ; 6. Temporarily load user CR3 & relocate image directly into USER_VIRT_BASE
+    mov byte [plr_stage], '6'
+    mov eax, [ebx + PC_PD_PHYS]
+    mov cr3, eax
+
+    mov esi, [plr_pay_ptr]
+    mov ecx, [plr_pay_len]
+    mov edi, USER_VIRT_BASE
+    mov edx, 0x01000000
+    cmp dword [esi + 0], 0x464C457F
+    jne .ld_hxa
+    call pkg_load_elf32
+    jmp .ld_done
+.ld_hxa:
+    call pkg_load_hxa1
+.ld_done:
+    pushfd
+    push eax
+    mov eax, VMM_KPD_ADDR
+    mov cr3, eax
+    pop eax
+    popfd
+    jnc .fail_pd
+
+    mov [esp + 28], eax                 ; return entry_va
+    mov eax, [plr_dec_ptr]
+    mov ecx, [plr_dec_sz]
+    call pkg_dec_free
+    mov dword [plr_dec_ptr], 0
+    mov dword [plr_dec_sz], 0
+    call pkg_dl_free_bufs
+    popad
+    stc
+    ret
+
+.fail_pd:
+    mov ebx, [plr_proc]
+    mov eax, [ebx + PC_PD_PHYS]
+    call vmm_destroy_user_pd
+    mov dword [ebx + PC_PD_PHYS], 0
+    mov byte [ebx + PC_ACTIVE], 0
+.fail:
+    mov eax, [plr_dec_ptr]
+    mov ecx, [plr_dec_sz]
+    call pkg_dec_free
+    mov dword [plr_dec_ptr], 0
+    mov dword [plr_dec_sz], 0
+    call pkg_dl_free_bufs
+    mov al, [plr_stage]
+    mov [str_plr_err + 12], al
+    mov esi, str_plr_err
+    mov al, 4
+    call term_print
+    popad
+    xor eax, eax
+    clc
+    ret
+
+plr_stage:      db '0'
+str_plr_err:    db "[R3 LOAD] S=0 failed", 0
+
+plr_db_idx:     dd 0
+plr_proc:       dd 0
+plr_pay_ptr:    dd 0
+plr_pay_len:    dd 0
+plr_min_va:     dd 0
+plr_max_va:     dd 0
+plr_img_pages:  dd 0
+
+; pkg_launch_by_db_idx: EAX = db_idx -> launches GUI (Ring 3 or KMOD)
 pkg_launch_by_db_idx:
     pushad
     mov ebx, eax
@@ -1885,8 +2391,95 @@ pkg_launch_by_db_idx:
     mov [edi + PSL_ON_POLL], eax
     mov [edi + PSL_ON_CLOSE], eax
 
-    ; Load package binary into slot's 2 MB physical arena
-    mov eax, ebx
+    ; Load package binary: Ring-0 KMOD vs isolated Ring-3 Page Directory
+    mov ecx, [plg_slot_id]
+    imul edx, ecx, PROC_SZ
+    add edx, PROC_TABLE_BASE
+    mov [plg_proc_ptr], edx
+
+    mov esi, [plg_db_ptr]
+    test byte [esi + PDB_FLAGS], HPK_F_KMOD
+    jnz .load_kmod
+    cmp byte [r3_ready], 1
+    jne .load_kmod
+
+    ; --- Ring-3 GUI Package Launch ---
+    mov eax, [plg_db_idx]
+    mov ebx, [plg_proc_ptr]
+    call pkg_load_db_to_ring3
+    jnc .fail_msg
+    mov [plg_entry], eax
+
+    ; Copy initial title
+    mov esi, [plg_db_ptr]
+    add esi, PDB_TITLE
+    mov edi, [plg_slot_ptr]
+    add edi, PSL_TITLE
+    mov ecx, 39
+    call sys_copy_bounded
+
+    ; Zero HackAppVTable (24 B) on user stack at USER_STACK_TOP - 256
+    mov ebx, [plg_proc_ptr]
+    mov eax, [ebx + PC_PD_PHYS]
+    mov cr3, eax
+    mov edi, USER_STACK_TOP - 256
+    xor eax, eax
+    mov ecx, 6
+    rep stosd
+    mov eax, VMM_KPD_ADDR
+    mov cr3, eax
+
+    ; Invoke app_init(USER_ABI_ADDR, USER_STACK_TOP - 256, slot_id) in Ring 3
+    mov dword [plg_r3_args + 0], USER_ABI_ADDR
+    mov dword [plg_r3_args + 4], USER_STACK_TOP - 256
+    mov eax, [plg_slot_id]
+    mov [plg_r3_args + 8], eax
+    mov eax, [plg_proc_ptr]
+    mov ebx, [plg_entry]
+    mov ecx, 3
+    mov esi, plg_r3_args
+    call ring3_call
+    jnc .r3_init_fault
+    test eax, eax
+    jnz .r3_init_fail
+
+    ; Read HackAppVTable back from user stack into PKM_SLOTS[slot]
+    mov ebx, [plg_proc_ptr]
+    mov eax, [ebx + PC_PD_PHYS]
+    mov cr3, eax
+    mov esi, USER_STACK_TOP - 256
+    mov edi, [plg_slot_ptr]
+    add edi, PSL_ON_DRAW
+    mov ecx, 6
+    rep movsd
+    mov eax, VMM_KPD_ADDR
+    mov cr3, eax
+
+    mov edi, [plg_slot_ptr]
+    cmp dword [edi + PSL_ON_DRAW], 0
+    je .r3_init_fail
+    jmp .slot_ready
+
+.r3_init_fault:
+    mov esi, [plg_db_ptr]
+    add esi, PDB_NAME
+    call pkg_report_r3_fault
+.r3_init_fail:
+    mov ebx, [plg_proc_ptr]
+    mov eax, [ebx + PC_PD_PHYS]
+    call vmm_destroy_user_pd
+    mov dword [ebx + PC_PD_PHYS], 0
+    mov byte [ebx + PC_ACTIVE], 0
+    jmp .fail_msg
+
+.load_kmod:
+    mov eax, [plg_proc_ptr]
+    mov byte [eax + PC_ACTIVE], 1
+    mov byte [eax + PC_IS_RING3], 0
+    mov dword [eax + PC_PD_PHYS], 0
+
+    ; Load package binary into slot's 2 MB physical arena (Ring-0 KMOD)
+    mov eax, [plg_db_idx]
     mov edi, [edi + PSL_BASE]
     call pkg_load_db_to_slot
     jnc .fail_msg
@@ -1913,6 +2506,8 @@ pkg_launch_by_db_idx:
     mov edi, [plg_slot_ptr]
     cmp dword [edi + PSL_ON_DRAW], 0
     je .fail_msg
+
+.slot_ready:
 
     ; Mark slot active
     mov byte [edi + PSL_ACTIVE], 1
@@ -2003,6 +2598,7 @@ str_hp_e_launch: db "Error: package launch failed.", 0
 pkg_run_cli:
     pushad
     mov ebx, eax
+    mov [prc_db_save], eax
     mov [prc_arg_ptr], esi
     imul edi, eax, PKG_DB_SZ
     add edi, PKG_DB_BUF
@@ -2047,7 +2643,70 @@ pkg_run_cli:
     jmp .tok_l
 .tok_done:
 
+    ; Check if package is Ring-0 KMOD or Ring-3 isolated CLI
+    imul edi, ebx, PKG_DB_SZ
+    add edi, PKG_DB_BUF
+    test byte [edi + PDB_FLAGS], HPK_F_KMOD
+    jnz .cli_kmod
+    cmp byte [r3_ready], 1
+    jne .cli_kmod
+
+    ; --- Ring-3 CLI Execution ---
+    mov ebp, PROC_TABLE_BASE + (APP_SLOT_CNT * PROC_SZ)
     mov eax, ebx
+    mov ebx, ebp
+    call pkg_load_db_to_ring3
+    jnc .fail_clr
+    mov [prc_entry], eax
+
+    ; Copy argv strings + pointer array to user stack at USER_STACK_TOP - 512
+    mov eax, [ebp + PC_PD_PHYS]
+    mov cr3, eax
+    mov edi, USER_STACK_TOP - 448       ; string area
+    mov edx, USER_STACK_TOP - 512       ; argv[] pointer array (max 16 ptrs)
+    xor ecx, ecx
+.r3_av:
+    cmp ecx, [prc_argc]
+    jae .r3_av_d
+    mov [edx + ecx*4], edi              ; user VA of argv[ecx]
+    mov esi, [PKW_ARGV + ecx*4]
+.r3_ac:
+    lodsb
+    stosb
+    test al, al
+    jnz .r3_ac
+    inc ecx
+    jmp .r3_av
+.r3_av_d:
+    mov eax, VMM_KPD_ADDR
+    mov cr3, eax
+
+    mov dword [prc_r3_args + 0], USER_ABI_ADDR
+    mov eax, [prc_argc]
+    mov [prc_r3_args + 4], eax
+    mov dword [prc_r3_args + 8], USER_STACK_TOP - 512
+    mov eax, ebp
+    mov ebx, [prc_entry]
+    mov ecx, 3
+    mov esi, prc_r3_args
+    call ring3_call
+    jc .r3_cli_ok
+    ; Report Ring-3 fault!
+    imul esi, [prc_db_save], PKG_DB_SZ
+    add esi, PKG_DB_BUF + PDB_NAME
+    call pkg_report_r3_fault
+.r3_cli_ok:
+    mov eax, [ebp + PC_PD_PHYS]
+    call vmm_destroy_user_pd
+    mov dword [ebp + PC_PD_PHYS], 0
+    mov byte [ebp + PC_ACTIVE], 0
+    mov byte [pkg_cli_busy], 0
+    popad
+    stc
+    ret
+
+.cli_kmod:
+    mov eax, [prc_db_save]
     mov edi, PKG_CLI_SLOT
     call pkg_load_db_to_slot
     jnc .fail_clr
@@ -2072,8 +2731,45 @@ pkg_run_cli:
 pkg_try_exec_cmd:
     pushad
     mov ebx, edi
+    push esi
     call pkg_find_db
+    jc .found_db
+    pop esi
+    ; Fallback: try launching bundled /APPS/<cmd>.hpk
+    mov edi, psa_cmd_path
+    mov dword [edi], "/APP"
+    mov word [edi + 4], "S/"
+    add edi, 6
+    xor ecx, ecx
+.sa_cp:
+    lodsb
+    test al, al
+    jz .sa_end
+    cmp al, '/'
+    je .no
+    cmp al, '\'
+    je .no
+    cmp al, '.'
+    je .no
+    cmp ecx, 20
+    jae .no
+    mov [edi], al
+    inc edi
+    inc ecx
+    jmp .sa_cp
+.sa_end:
+    test ecx, ecx
+    jz .no
+    mov dword [edi], ".hpk"
+    mov byte [edi + 4], 0
+    mov esi, psa_cmd_path
+    call pkg_launch_sysapp
     jnc .no
+    popad
+    stc
+    ret
+.found_db:
+    add esp, 4
     test byte [edi + PDB_FLAGS], HPK_F_GUI
     jz .do_cli
     call pkg_launch_by_db_idx
@@ -2094,14 +2790,16 @@ pkg_try_exec_cmd:
 ; pkg_install_and_launch_fs: ESI = HackFS filename (.hpk) -> CF=1 ok
 pkg_install_and_launch_fs:
     pushad
-    mov edi, PKG_DL_BODY
-    mov ecx, PKG_DL_BODY_MAX
+    call pkg_dl_alloc_body
+    mov edi, [pkg_dl_body_ptr]
+    mov ecx, [pkg_dl_cap]
     call fs_read_large
     jnc .fail
     mov ecx, eax
-    mov esi, PKG_DL_BODY
+    mov esi, [pkg_dl_body_ptr]
     xor edx, edx
     call pkg_install_from_mem
+    call pkg_dl_free_bufs
     jnc .fail
     imul edi, eax, PKG_DB_SZ
     add edi, PKG_DB_BUF
@@ -2113,6 +2811,7 @@ pkg_install_and_launch_fs:
     stc
     ret
 .fail:
+    call pkg_dl_free_bufs
     popad
     clc
     ret
@@ -2135,17 +2834,81 @@ pkg_slot_draw_common:
     add esi, PKM_SLOTS
     cmp byte [esi + PSL_ACTIVE], 1
     jne .d
-    mov edi, [esi + PSL_ON_DRAW]
-    test edi, edi
+    mov ebp, [esi + PSL_ON_DRAW]
+    test ebp, ebp
     jz .d
+    imul ebx, edi, PROC_SZ
+    add ebx, PROC_TABLE_BASE
+    cmp byte [ebx + PC_IS_RING3], 1
+    jne .d_r0
+    mov dword [pkg_cb_args + 0], edi
+    mov [pkg_cb_args + 4], eax
+    mov eax, [cli_y]
+    mov [pkg_cb_args + 8], eax
+    mov [pkg_cb_args + 12], ecx
+    mov [pkg_cb_args + 16], edx
+    push edi
+    push esi
+    push ebx
+    mov eax, ebx
+    mov ebx, ebp
+    mov ecx, 5
+    mov esi, pkg_cb_args
+    call ring3_call
+    pop ebx
+    pop esi
+    pop edi
+    jnc .d_fault
+    cmp byte [ebx + PC_CLOSE_PEND], 1
+    jne .d
+    mov byte [ebx + PC_CLOSE_PEND], 0
+    lea edx, [edi + WIN_PKG_0]
+    call gui_close_window
+    jmp .d
+.d_fault:
+    call pkg_kill_r3_slot
+    jmp .d
+.d_r0:
     push edx
     push ecx
     push ebx
     push eax
     push dword [esi + PSL_CTX]
-    call edi
+    call ebp
     add esp, 20
 .d:
+    popad
+    ret
+
+; pkg_kill_r3_slot: EDI = slot_id -> logs fault, frees PD, closes window
+pkg_kill_r3_slot:
+    pushad
+    imul esi, edi, PKM_SLOT_SZ
+    add esi, PKM_SLOTS
+    mov eax, [esi + PSL_DB_IDX]
+    imul eax, PKG_DB_SZ
+    add eax, PKG_DB_BUF + PDB_NAME
+    push esi
+    mov esi, eax
+    call pkg_report_r3_fault
+    pop esi
+    imul ebx, edi, PROC_SZ
+    add ebx, PROC_TABLE_BASE
+    mov eax, [ebx + PC_PD_PHYS]
+    test eax, eax
+    jz .no_pd
+    call vmm_destroy_user_pd
+    mov dword [ebx + PC_PD_PHYS], 0
+.no_pd:
+    mov byte [ebx + PC_ACTIVE], 0
+    mov byte [ebx + PC_IS_RING3], 0
+    mov byte [esi + PSL_ACTIVE], 0
+    mov dword [esi + PSL_ON_DRAW], 0
+    mov dword [esi + PSL_ON_POLL], 0
+    mov dword [esi + PSL_ON_CLOSE], 0
+    lea edx, [edi + WIN_PKG_0]
+    call gui_close_window
+    mov byte [gui_full_dirty], 1
     popad
     ret
 
@@ -2157,6 +2920,14 @@ pkg_slot_draw_2:  mov edi, 2
                   jmp pkg_slot_draw_common
 pkg_slot_draw_3:  mov edi, 3
                   jmp pkg_slot_draw_common
+pkg_slot_draw_4:  mov edi, 4
+                  jmp pkg_slot_draw_common
+pkg_slot_draw_5:  mov edi, 5
+                  jmp pkg_slot_draw_common
+pkg_slot_draw_6:  mov edi, 6
+                  jmp pkg_slot_draw_common
+pkg_slot_draw_7:  mov edi, 7
+                  jmp pkg_slot_draw_common
 
 pkg_slot_key_common:
     pushad
@@ -2166,13 +2937,40 @@ pkg_slot_key_common:
     add esi, PKM_SLOTS
     cmp byte [esi + PSL_ACTIVE], 1
     jne .d
-    mov edi, [esi + PSL_ON_KEY]
-    test edi, edi
+    mov ebp, [esi + PSL_ON_KEY]
+    test ebp, ebp
     jz .d
+    imul ebx, edi, PROC_SZ
+    add ebx, PROC_TABLE_BASE
+    cmp byte [ebx + PC_IS_RING3], 1
+    jne .k_r0
+    mov [pkg_cb_args + 0], edi
+    mov [pkg_cb_args + 4], eax
+    mov [pkg_cb_args + 8], edx
+    push edi
+    push ebx
+    mov eax, ebx
+    mov ebx, ebp
+    mov ecx, 3
+    mov esi, pkg_cb_args
+    call ring3_call
+    pop ebx
+    pop edi
+    jnc .k_flt
+    cmp byte [ebx + PC_CLOSE_PEND], 1
+    jne .d
+    mov byte [ebx + PC_CLOSE_PEND], 0
+    lea edx, [edi + WIN_PKG_0]
+    call gui_close_window
+    jmp .d
+.k_flt:
+    call pkg_kill_r3_slot
+    jmp .d
+.k_r0:
     push edx
     push eax
     push dword [esi + PSL_CTX]
-    call edi
+    call ebp
     add esp, 12
 .d:
     popad
@@ -2198,6 +2996,26 @@ pkg_slot_key_3:   push edi
                   call pkg_slot_key_common
                   pop edi
                   ret
+pkg_slot_key_4:   push edi
+                  mov edi, 4
+                  call pkg_slot_key_common
+                  pop edi
+                  ret
+pkg_slot_key_5:   push edi
+                  mov edi, 5
+                  call pkg_slot_key_common
+                  pop edi
+                  ret
+pkg_slot_key_6:   push edi
+                  mov edi, 6
+                  call pkg_slot_key_common
+                  pop edi
+                  ret
+pkg_slot_key_7:   push edi
+                  mov edi, 7
+                  call pkg_slot_key_common
+                  pop edi
+                  ret
 
 pkg_slot_click_common:
     pushad
@@ -2205,14 +3023,42 @@ pkg_slot_click_common:
     add esi, PKM_SLOTS
     cmp byte [esi + PSL_ACTIVE], 1
     jne .d
-    mov edi, [esi + PSL_ON_CLICK]
-    test edi, edi
+    mov ebp, [esi + PSL_ON_CLICK]
+    test ebp, ebp
     jz .d
+    imul ecx, edi, PROC_SZ
+    add ecx, PROC_TABLE_BASE
+    cmp byte [ecx + PC_IS_RING3], 1
+    jne .c_r0
+    mov [pkg_cb_args + 0], edi
+    mov [pkg_cb_args + 4], eax
+    mov [pkg_cb_args + 8], ebx
+    mov dword [pkg_cb_args + 12], 1
+    push edi
+    push ecx
+    mov eax, ecx
+    mov ebx, ebp
+    mov ecx, 4
+    mov esi, pkg_cb_args
+    call ring3_call
+    pop ecx
+    pop edi
+    jnc .c_flt
+    cmp byte [ecx + PC_CLOSE_PEND], 1
+    jne .d
+    mov byte [ecx + PC_CLOSE_PEND], 0
+    lea edx, [edi + WIN_PKG_0]
+    call gui_close_window
+    jmp .d
+.c_flt:
+    call pkg_kill_r3_slot
+    jmp .d
+.c_r0:
     push 1
     push ebx
     push eax
     push dword [esi + PSL_CTX]
-    call edi
+    call ebp
     add esp, 16
 .d:
     popad
@@ -2238,6 +3084,74 @@ pkg_slot_click_3: push edi
                   call pkg_slot_click_common
                   pop edi
                   ret
+pkg_slot_click_4: push edi
+                  mov edi, 4
+                  call pkg_slot_click_common
+                  pop edi
+                  ret
+pkg_slot_click_5: push edi
+                  mov edi, 5
+                  call pkg_slot_click_common
+                  pop edi
+                  ret
+pkg_slot_click_6: push edi
+                  mov edi, 6
+                  call pkg_slot_click_common
+                  pop edi
+                  ret
+pkg_slot_click_7: push edi
+                  mov edi, 7
+                  call pkg_slot_click_common
+                  pop edi
+                  ret
+
+; Forward arbitrary HackABI v2 pointer flags (EDX = BTN_*) to Ring-3 GUI slot EDI
+pkg_slot_ptr_event:
+    pushad
+    imul esi, edi, PKM_SLOT_SZ
+    add esi, PKM_SLOTS
+    cmp byte [esi + PSL_ACTIVE], 1
+    jne .d
+    mov ebp, [esi + PSL_ON_CLICK]
+    test ebp, ebp
+    jz .d
+    imul ecx, edi, PROC_SZ
+    add ecx, PROC_TABLE_BASE
+    cmp byte [ecx + PC_IS_RING3], 1
+    jne .p_r0
+    mov [pkg_cb_args + 0], edi
+    mov [pkg_cb_args + 4], eax
+    mov [pkg_cb_args + 8], ebx
+    mov [pkg_cb_args + 12], edx
+    push edi
+    push ecx
+    mov eax, ecx
+    mov ebx, ebp
+    mov ecx, 4
+    mov esi, pkg_cb_args
+    call ring3_call
+    pop ecx
+    pop edi
+    jnc .p_flt
+    cmp byte [ecx + PC_CLOSE_PEND], 1
+    jne .d
+    mov byte [ecx + PC_CLOSE_PEND], 0
+    lea edx, [edi + WIN_PKG_0]
+    call gui_close_window
+    jmp .d
+.p_flt:
+    call pkg_kill_r3_slot
+    jmp .d
+.p_r0:
+    push edx
+    push ebx
+    push eax
+    push dword [esi + PSL_CTX]
+    call ebp
+    add esp, 16
+.d:
+    popad
+    ret
 
 pkg_slot_wheel_common:
     pushad
@@ -2245,12 +3159,38 @@ pkg_slot_wheel_common:
     add esi, PKM_SLOTS
     cmp byte [esi + PSL_ACTIVE], 1
     jne .d
-    mov edi, [esi + PSL_ON_WHEEL]
-    test edi, edi
+    mov ebp, [esi + PSL_ON_WHEEL]
+    test ebp, ebp
     jz .d
+    imul ebx, edi, PROC_SZ
+    add ebx, PROC_TABLE_BASE
+    cmp byte [ebx + PC_IS_RING3], 1
+    jne .w_r0
+    mov [pkg_cb_args + 0], edi
+    mov [pkg_cb_args + 4], eax
+    push edi
+    push ebx
+    mov eax, ebx
+    mov ebx, ebp
+    mov ecx, 2
+    mov esi, pkg_cb_args
+    call ring3_call
+    pop ebx
+    pop edi
+    jnc .w_flt
+    cmp byte [ebx + PC_CLOSE_PEND], 1
+    jne .d
+    mov byte [ebx + PC_CLOSE_PEND], 0
+    lea edx, [edi + WIN_PKG_0]
+    call gui_close_window
+    jmp .d
+.w_flt:
+    call pkg_kill_r3_slot
+    jmp .d
+.w_r0:
     push eax
     push dword [esi + PSL_CTX]
-    call edi
+    call ebp
     add esp, 8
 .d:
     popad
@@ -2276,6 +3216,26 @@ pkg_slot_wheel_3: push edi
                   call pkg_slot_wheel_common
                   pop edi
                   ret
+pkg_slot_wheel_4: push edi
+                  mov edi, 4
+                  call pkg_slot_wheel_common
+                  pop edi
+                  ret
+pkg_slot_wheel_5: push edi
+                  mov edi, 5
+                  call pkg_slot_wheel_common
+                  pop edi
+                  ret
+pkg_slot_wheel_6: push edi
+                  mov edi, 6
+                  call pkg_slot_wheel_common
+                  pop edi
+                  ret
+pkg_slot_wheel_7: push edi
+                  mov edi, 7
+                  call pkg_slot_wheel_common
+                  pop edi
+                  ret
 
 pkg_slot_close_common:
     pushad
@@ -2283,13 +3243,45 @@ pkg_slot_close_common:
     add esi, PKM_SLOTS
     cmp byte [esi + PSL_ACTIVE], 1
     jne .d
-    mov edi, [esi + PSL_ON_CLOSE]
-    test edi, edi
+    imul ebx, edi, PROC_SZ
+    add ebx, PROC_TABLE_BASE
+    mov ebp, [esi + PSL_ON_CLOSE]
+    test ebp, ebp
     jz .clr
+    cmp byte [ebx + PC_IS_RING3], 1
+    jne .cl_r0
+    mov [pkg_cb_args + 0], edi
+    push edi
+    push esi
+    push ebx
+    mov eax, ebx
+    mov ebx, ebp
+    mov ecx, 1
+    mov esi, pkg_cb_args
+    call ring3_call
+    pop ebx
+    pop esi
+    pop edi
+    jmp .clr
+.cl_r0:
     push dword [esi + PSL_CTX]
-    call edi
+    call ebp
     add esp, 4
 .clr:
+    ; Destroy Ring-3 Page Directory & reclaim all PMM pages
+    cmp byte [ebx + PC_IS_RING3], 1
+    jne .cl_kmod
+    mov eax, [ebx + PC_PD_PHYS]
+    test eax, eax
+    jz .cl_pclr
+    call vmm_destroy_user_pd
+    mov dword [ebx + PC_PD_PHYS], 0
+.cl_pclr:
+    mov byte [ebx + PC_ACTIVE], 0
+    mov byte [ebx + PC_IS_RING3], 0
+    jmp .no_sink_clr
+.cl_kmod:
+    mov byte [ebx + PC_ACTIVE], 0
     ; Safety belt: unregister external audio sink if its callback lived in this slot
     mov eax, [ac97_ext_poll_fn]
     sub eax, [esi + PSL_BASE]
@@ -2330,6 +3322,371 @@ pkg_slot_close_3: push edi
                   call pkg_slot_close_common
                   pop edi
                   ret
+pkg_slot_close_4: push edi
+                  mov edi, 4
+                  call pkg_slot_close_common
+                  pop edi
+                  ret
+pkg_slot_close_5: push edi
+                  mov edi, 5
+                  call pkg_slot_close_common
+                  pop edi
+                  ret
+pkg_slot_close_6: push edi
+                  mov edi, 6
+                  call pkg_slot_close_common
+                  pop edi
+                  ret
+pkg_slot_close_7: push edi
+                  mov edi, 7
+                  call pkg_slot_close_common
+                  pop edi
+                  ret
+
+; ============================================================================
+; pkg_launch_sysapp: launches any /APPS/<name>.hpk directly from FAT32
+;   Input: ESI = FAT32 path (e.g. "/APPS/hackdoom.hpk")
+;   Output: CF=1 on success (focuses existing window if same title already open)
+; ============================================================================
+pkg_launch_sysapp:
+    pushad
+    mov dword [plr_dec_ptr], 0
+    mov dword [plr_dec_sz], 0
+    cmp byte [fs_mounted], 1
+    jne .fail
+    cmp byte [r3_ready], 1
+    jne .fail
+
+    ; 1. Read .hpk into dynamic KVMM staging buffer
+    call pkg_dl_alloc_body
+    mov edi, [pkg_dl_body_ptr]
+    mov ecx, [pkg_dl_cap]
+    call fs_read_large
+    jnc .fail
+    mov esi, [pkg_dl_body_ptr]
+    cmp dword [esi + HPK_OFF_MAGIC], "HPK1"
+    jne .fail
+    cmp word [esi + HPK_OFF_ABI], 2
+    ja .fail
+    mov eax, [esi + HPK_OFF_RAW_SZ]
+    cmp eax, PKG_DEC_DYN_SZ
+    ja .fail
+
+    ; 2. Already open? Match title against active slots
+    xor ecx, ecx
+.dup_l:
+    cmp ecx, APP_SLOT_CNT
+    jae .find_free
+    imul edi, ecx, PKM_SLOT_SZ
+    add edi, PKM_SLOTS
+    cmp byte [edi + PSL_ACTIVE], 1
+    jne .dup_nx
+    push esi
+    push edi
+    add esi, HPK_OFF_TITLE
+    add edi, PSL_TITLE
+    call sys_str_eq_ci
+    pop edi
+    pop esi
+    jnc .dup_nx
+    call pkg_dl_free_bufs
+    lea edi, [ecx + WIN_PKG_0]
+    call win_restore_and_focus
+    popad
+    stc
+    ret
+.dup_nx:
+    inc ecx
+    jmp .dup_l
+
+.find_free:
+    xor ecx, ecx
+.ff_l:
+    cmp ecx, APP_SLOT_CNT
+    jae .fail
+    imul edi, ecx, PKM_SLOT_SZ
+    add edi, PKM_SLOTS
+    cmp byte [edi + PSL_ACTIVE], 0
+    je .got_slot
+    inc ecx
+    jmp .ff_l
+
+.got_slot:
+    mov [psa_slot], ecx
+    mov [psa_slot_ptr], edi
+    imul edx, ecx, PROC_SZ
+    add edx, PROC_TABLE_BASE
+    mov [psa_proc], edx
+
+    ; Zero callbacks
+    xor eax, eax
+    mov [edi + PSL_ON_DRAW], eax
+    mov [edi + PSL_ON_KEY], eax
+    mov [edi + PSL_ON_CLICK], eax
+    mov [edi + PSL_ON_WHEEL], eax
+    mov [edi + PSL_ON_POLL], eax
+    mov [edi + PSL_ON_CLOSE], eax
+
+    ; Save title + window size hints from HPK header
+    mov esi, [pkg_dl_body_ptr]
+    movzx eax, word [esi + HPK_OFF_DEF_W]
+    test eax, eax
+    jnz .dw_ok
+    mov eax, 500
+.dw_ok:
+    mov [psa_w], eax
+    movzx eax, word [esi + HPK_OFF_DEF_H]
+    test eax, eax
+    jnz .dh_ok
+    mov eax, 360
+.dh_ok:
+    mov [psa_h], eax
+    add esi, HPK_OFF_TITLE
+    add edi, PSL_TITLE
+    mov ecx, 31
+    call sys_copy_bounded
+
+    ; 3. Decompress payload if HLZ4
+    mov esi, [pkg_dl_body_ptr]
+    mov eax, [esi + HPK_OFF_RAW_SZ]
+    mov ebx, [esi + HPK_OFF_COMP_SZ]
+    test dword [esi + HPK_OFF_FLAGS], HPK_F_HLZ4
+    jz .raw_p
+    call pkg_dec_alloc
+    jnc .fail
+    mov [plr_dec_ptr], eax
+    mov [plr_dec_sz], edx
+    mov [plr_pay_ptr], eax
+    mov edi, eax
+    mov esi, [pkg_dl_body_ptr]
+    mov ebx, [esi + HPK_OFF_COMP_SZ]
+    lea esi, [esi + HPK_HDR_SZ]
+    mov ecx, ebx
+    call pkg_lz4_decompress
+    jnc .fail
+    mov [plr_pay_len], eax
+    jmp .load_img
+.raw_p:
+    lea eax, [esi + HPK_HDR_SZ]
+    mov [plr_pay_ptr], eax
+    mov eax, [esi + HPK_OFF_RAW_SZ]
+    mov [plr_pay_len], eax
+
+.load_img:
+    mov esi, [plr_pay_ptr]
+    cmp dword [esi + 0], 0x464C457F
+    jne .fail
+    ; Scan PT_LOAD span
+    mov eax, [esi + 28]
+    movzx edx, word [esi + 42]
+    movzx ecx, word [esi + 44]
+    test ecx, ecx
+    jz .fail
+    add esi, eax
+    mov dword [plr_min_va], 0xFFFFFFFF
+    mov dword [plr_max_va], 0
+.sp_l:
+    cmp dword [esi + 0], 1
+    jne .sp_nx
+    mov eax, [esi + 8]
+    cmp eax, [plr_min_va]
+    jae .sp_m1
+    mov [plr_min_va], eax
+.sp_m1:
+    add eax, [esi + 20]
+    cmp eax, [plr_max_va]
+    jbe .sp_nx
+    mov [plr_max_va], eax
+.sp_nx:
+    add esi, edx
+    dec ecx
+    jnz .sp_l
+    mov eax, [plr_max_va]
+    sub eax, [plr_min_va]
+    add eax, 4096
+    cmp eax, 0x01000000
+    ja .fail
+    add eax, 4095
+    shr eax, 12
+    mov [plr_img_pages], eax
+
+    ; Create user Page Directory
+    call vmm_create_user_pd
+    jnc .fail
+    mov ebx, [psa_proc]
+    mov [ebx + PC_PD_PHYS], eax
+    mov byte [ebx + PC_ACTIVE], 1
+    mov byte [ebx + PC_IS_RING3], 1
+    mov byte [ebx + PC_FAULTED], 0
+    mov byte [ebx + PC_CLOSE_PEND], 0
+    mov dword [ebx + PC_HEAP_HEAD], 0
+    mov dword [ebx + PC_HEAP_BASE], USER_HEAP_BASE
+    mov dword [ebx + PC_HEAP_BRK], USER_HEAP_BASE
+    mov dword [ebx + PC_STACK_LOW], USER_STACK_INIT
+
+    ; Map image pages
+    mov ecx, [plr_img_pages]
+    mov edx, USER_VIRT_BASE
+.mi_l:
+    push ecx
+    push edx
+    call pmm_alloc_page
+    pop edx
+    pop ecx
+    jnc .fail_pd
+    mov esi, eax
+    mov eax, [ebx + PC_PD_PHYS]
+    push ecx
+    push edx
+    mov ecx, (PTE_P | PTE_RW | PTE_US)
+    call vmm_map_user_page
+    pop edx
+    pop ecx
+    jnc .fail_pd
+    add edx, 4096
+    dec ecx
+    jnz .mi_l
+
+    ; Map initial 64 KB stack
+    mov ecx, 16
+    mov edx, USER_STACK_INIT
+.ms_l:
+    push ecx
+    push edx
+    call pmm_alloc_page
+    pop edx
+    pop ecx
+    jnc .fail_pd
+    mov esi, eax
+    mov eax, [ebx + PC_PD_PHYS]
+    push ecx
+    push edx
+    mov ecx, (PTE_P | PTE_RW | PTE_US)
+    call vmm_map_user_page
+    pop edx
+    pop ecx
+    jnc .fail_pd
+    add edx, 4096
+    dec ecx
+    jnz .ms_l
+
+    ; Load ELF32 into USER_VIRT_BASE
+    mov eax, [ebx + PC_PD_PHYS]
+    mov cr3, eax
+    mov esi, [plr_pay_ptr]
+    mov ecx, [plr_pay_len]
+    mov edi, USER_VIRT_BASE
+    mov edx, 0x01000000
+    call pkg_load_elf32
+    pushfd
+    push eax
+    mov eax, VMM_KPD_ADDR
+    mov cr3, eax
+    pop eax
+    popfd
+    jnc .fail_pd
+    mov [psa_entry], eax
+
+    ; Free staging buffers BEFORE running app_init in Ring 3
+    mov eax, [plr_dec_ptr]
+    mov ecx, [plr_dec_sz]
+    call pkg_dec_free
+    mov dword [plr_dec_ptr], 0
+    mov dword [plr_dec_sz], 0
+    call pkg_dl_free_bufs
+
+    ; Zero HackAppVTable on user stack at USER_STACK_TOP - 256
+    mov ebx, [psa_proc]
+    mov eax, [ebx + PC_PD_PHYS]
+    mov cr3, eax
+    mov edi, USER_STACK_TOP - 256
+    xor eax, eax
+    mov ecx, 6
+    rep stosd
+    mov eax, VMM_KPD_ADDR
+    mov cr3, eax
+
+    ; Call app_init(USER_ABI_ADDR, USER_STACK_TOP - 256, slot_id) in Ring 3
+    mov dword [plg_r3_args + 0], USER_ABI_ADDR
+    mov dword [plg_r3_args + 4], USER_STACK_TOP - 256
+    mov eax, [psa_slot]
+    mov [plg_r3_args + 8], eax
+    mov eax, [psa_proc]
+    mov ebx, [psa_entry]
+    mov ecx, 3
+    mov esi, plg_r3_args
+    call ring3_call
+    jnc .fail_pd
+    test eax, eax
+    jnz .fail_pd
+
+    ; Copy HackAppVTable back into PKM_SLOTS[slot]
+    mov ebx, [psa_proc]
+    mov eax, [ebx + PC_PD_PHYS]
+    mov cr3, eax
+    mov esi, USER_STACK_TOP - 256
+    mov edi, psa_vt_tmp
+    mov ecx, 6
+    rep movsd
+    mov eax, VMM_KPD_ADDR
+    mov cr3, eax
+
+    mov edi, [psa_slot_ptr]
+    mov eax, [psa_vt_tmp + 0]
+    mov [edi + PSL_ON_DRAW], eax
+    mov eax, [psa_vt_tmp + 4]
+    mov [edi + PSL_ON_KEY], eax
+    mov eax, [psa_vt_tmp + 8]
+    mov [edi + PSL_ON_CLICK], eax
+    mov eax, [psa_vt_tmp + 12]
+    mov [edi + PSL_ON_WHEEL], eax
+    mov eax, [psa_vt_tmp + 16]
+    mov [edi + PSL_ON_POLL], eax
+    mov eax, [psa_vt_tmp + 20]
+    mov [edi + PSL_ON_CLOSE], eax
+    mov dword [edi + PSL_DB_IDX], -1
+    mov byte [edi + PSL_ACTIVE], 1
+
+    ; Open window
+    mov ecx, [psa_slot]
+    lea edi, [ecx + WIN_PKG_0]
+    imul esi, edi, WIN_STRUCT_SZ
+    add esi, win_table
+    mov eax, [psa_w]
+    mov [esi + WF_W], eax
+    mov eax, [psa_h]
+    mov [esi + WF_H], eax
+    call win_restore_and_focus
+    mov byte [gui_full_dirty], 1
+    popad
+    stc
+    ret
+
+.fail_pd:
+    mov ebx, [psa_proc]
+    mov eax, [ebx + PC_PD_PHYS]
+    call vmm_destroy_user_pd
+    mov dword [ebx + PC_PD_PHYS], 0
+    mov byte [ebx + PC_ACTIVE], 0
+    mov byte [ebx + PC_IS_RING3], 0
+.fail:
+    mov eax, [plr_dec_ptr]
+    mov ecx, [plr_dec_sz]
+    call pkg_dec_free
+    mov dword [plr_dec_ptr], 0
+    mov dword [plr_dec_sz], 0
+    call pkg_dl_free_bufs
+    popad
+    clc
+    ret
+
+psa_slot:     dd 0
+psa_slot_ptr: dd 0
+psa_proc:     dd 0
+psa_entry:    dd 0
+psa_w:        dd 0
+psa_h:        dd 0
+psa_vt_tmp:   times 6 dd 0
 
 ; Called from main_loop: tick active dynamic GUI slots
 pkg_poll_all:
@@ -2347,15 +3704,44 @@ pkg_poll_all:
     add edi, win_table
     cmp byte [edi + WF_STATE], 1
     jne .nx
-    mov edi, [esi + PSL_ON_POLL]
-    test edi, edi
+    mov ebp, [esi + PSL_ON_POLL]
+    test ebp, ebp
     jz .nx
     mov eax, [pit_ticks]
     imul eax, 10
+    imul ebx, ecx, PROC_SZ
+    add ebx, PROC_TABLE_BASE
+    cmp byte [ebx + PC_IS_RING3], 1
+    jne .p_r0
+    mov [pkg_cb_args + 0], ecx
+    mov [pkg_cb_args + 4], eax
+    push ecx
+    push ebx
+    mov eax, ebx
+    mov ebx, ebp
+    mov ecx, 2
+    mov esi, pkg_cb_args
+    call ring3_call
+    pop ebx
+    pop ecx
+    jnc .p_flt
+    cmp byte [ebx + PC_CLOSE_PEND], 1
+    jne .nx
+    mov byte [ebx + PC_CLOSE_PEND], 0
+    lea edx, [ecx + WIN_PKG_0]
+    call gui_close_window
+    jmp .nx
+.p_flt:
+    push ecx
+    mov edi, ecx
+    call pkg_kill_r3_slot
+    pop ecx
+    jmp .nx
+.p_r0:
     push ecx
     push eax
     push dword [esi + PSL_CTX]
-    call edi
+    call ebp
     add esp, 8
     pop ecx
 .nx:
@@ -2500,17 +3886,21 @@ cmd_hpkg:
     call pkg_http_fetch
     jnc .e_net
     cmp dword [http_status_code], 200
-    jne .e_http
+    je .u_200
+    call pkg_dl_free_bufs
+    jmp .e_http
+.u_200:
     cmp eax, 65500
     jbe .u_cp
     mov eax, 65500
 .u_cp:
     push eax
-    mov esi, PKG_DL_BODY
+    mov esi, [pkg_dl_body_ptr]
     mov edi, PKG_REPO_RAW
     mov ecx, eax
     rep movsb
     pop eax
+    call pkg_dl_free_bufs
     mov byte [PKG_REPO_RAW + eax], 0
     cmp byte [fs_mounted], 1
     jne .u_parse
@@ -2665,11 +4055,15 @@ cmd_hpkg:
     call pkg_http_fetch
     jnc .e_net
     cmp dword [http_status_code], 200
-    jne .e_http
+    je .i_200
+    call pkg_dl_free_bufs
+    jmp .e_http
+.i_200:
     mov ecx, eax
-    mov esi, PKG_DL_BODY
+    mov esi, [pkg_dl_body_ptr]
     mov edx, [pi_exp_sha]
     call pkg_install_from_mem
+    call pkg_dl_free_bufs
     jnc .e_pkgerr
     mov esi, str_hp_inst_ok
     mov al, 2
@@ -2681,14 +4075,19 @@ cmd_hpkg:
     mov esi, [prc_arg_ptr]
     cmp byte [esi], 0
     je .help
-    mov edi, PKG_DL_BODY
-    mov ecx, PKG_DL_BODY_MAX
+    call pkg_dl_alloc_body
+    mov edi, [pkg_dl_body_ptr]
+    mov ecx, [pkg_dl_cap]
     call fs_read_large
-    jnc .e_notfound
+    jc .if_ok
+    call pkg_dl_free_bufs
+    jmp .e_notfound
+.if_ok:
     mov ecx, eax
-    mov esi, PKG_DL_BODY
+    mov esi, [pkg_dl_body_ptr]
     xor edx, edx
     call pkg_install_from_mem
+    call pkg_dl_free_bufs
     jnc .e_pkgerr
     mov esi, str_hp_inst_ok
     mov al, 2
@@ -2765,6 +4164,18 @@ pkg_repo_cnt:   dd 0
 pkg_cli_busy:   db 0
 pkg_err_ptr:    dd str_pe_badhdr
 pkg_dl_hops:    dd 0
+pkg_dl_raw_ptr: dd 0
+pkg_dl_raw_sz:  dd 0
+pkg_dl_body_ptr: dd 0
+pkg_dl_body_sz: dd 0
+pkg_dl_cap:     dd 0
+pi_dec_ptr:     dd 0
+pi_dec_sz:      dd 0
+pl_dec_ptr:     dd 0
+pl_dec_sz:      dd 0
+plr_dec_ptr:    dd 0
+plr_dec_sz:     dd 0
+psa_cmd_path:   times 48 db 0
 
 plz_dst_start:  dd 0
 plz_dst_end:    dd 0
@@ -2806,12 +4217,18 @@ plg_slot_ptr:   dd 0
 plg_db_idx:     dd 0
 plg_db_ptr:     dd 0
 plg_entry:      dd 0
+plg_proc_ptr:   dd 0
+plg_r3_args:    times 6 dd 0
+prc_db_save:    dd 0
+prc_entry:      dd 0
+prc_r3_args:    times 6 dd 0
+pkg_cb_args:    times 6 dd 0
 prc_arg_ptr:    dd 0
 prc_argc:       dd 0
 
-str_fn_hpkg_cfg: db "hpkg.cfg", 0
-str_fn_hpkg_db:  db "hpkg_db.cfg", 0
-str_fn_hpkg_idx: db "hpkg_idx.txt", 0
+str_fn_hpkg_cfg: db "/hpkg.cfg", 0
+str_fn_hpkg_db:  db "/hpkg_db.cfg", 0
+str_fn_hpkg_idx: db "/hpkg_idx.txt", 0
 str_pkg_loc_hdr: db "location:", 0
 str_pkg_http_p:  db "http://", 0
 str_pkg_https_p: db "https://", 0

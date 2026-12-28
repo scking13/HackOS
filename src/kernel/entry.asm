@@ -3,7 +3,7 @@
 ; ============================================================================
 
 [bits 32]
-[org 0x10000]
+[org 0x00100000]
 
 %include "src/kernel/bootinfo.inc"
 
@@ -26,11 +26,18 @@ kernel_entry:
     mov ecx, (bss_end - bss_start + 3) / 4
     rep stosd
 
-    ; Initialize hardware & OS subsystems
+    ; Initialize hardware & OS subsystems (with live boot splash!)
     call gfx_init
+    call boot_splash_init
+    mov eax, 10
+    mov esi, str_bs_hw
+    call boot_splash_step
     call sound_init
     call rtc_read
     call pci_scan
+    mov eax, 25
+    mov esi, str_bs_net
+    call boot_splash_step
     call wifi_init
     call wpa2_selftest
     call tls_selftest
@@ -43,8 +50,19 @@ kernel_entry:
     call wacom_init
     call detect_cpu
     call perf_init
+    mov eax, 40
+    mov esi, str_bs_vm
+    call boot_splash_step
     call heap_init
+    call pmm_init
+    call vmm_init
+    call gdt_tss_init
+    call ring3_init
+    call vmm_selftest
     call btn_init
+    mov eax, 55
+    mov esi, str_bs_aud
+    call boot_splash_step
     call ac97_init
     call mp3_init
     call audio_selftest
@@ -62,18 +80,30 @@ kernel_entry:
     call files_init
     call note_init
     call paint_init
+    mov eax, 70
+    mov esi, str_bs_fs
+    call boot_splash_step
     call gui_init
     call gcal_init
     call gcal_selftest
     call fs_init
     call fs_load_all_state
+    mov eax, 85
+    mov esi, str_bs_pkg
+    call boot_splash_step
     call pkg_init
+    call sched_init
+    call sched_selftest
     call ssh_load_hosts
     call gem_init
     call gh_init
     call doom_init
+    mov eax, 95
+    mov esi, str_bs_gui
+    call boot_splash_step
 
     ; Initial render before enabling interrupts
+    mov byte [boot_splash_done], 1
     call gui_render_scene
     call gfx_present_full
     mov byte [gui_full_dirty], 0
@@ -252,11 +282,15 @@ main_loop:
 %include "src/kernel/app_gemini.asm"
 %include "src/kernel/app_greenhouse.asm"
 %include "src/kernel/hdd_install.asm"
-%include "src/kernel/app_paint.asm"
-%include "src/kernel/app_doom.asm"
+%include "src/kernel/sysapps_shim.asm"
 %include "src/kernel/abi.asm"
+%include "src/kernel/vmm.asm"
+%include "src/kernel/ring3.asm"
+%include "src/kernel/sched.asm"
 %include "src/kernel/pkg.asm"
 %include "src/kernel/ui_kit.asm"
+%include "src/kernel/ui_progress.asm"
+%include "src/kernel/boot_splash.asm"
 %include "src/kernel/gui.asm"
 %include "src/kernel/gui_icons.asm"
 %include "src/kernel/gui_shell.asm"
@@ -440,8 +474,8 @@ ow_names:           resd 12
 ow_labels:          resd 12
 bss_end:
 
-%if (text_end - kernel_entry) > 524288
-    %error "Kernel code+data exceeds 512 KB (524288 B) RAM ceiling!"
+%if (text_end - kernel_entry) > 1048576
+    %error "Kernel code+data exceeds 1 MB (1048576 B) RAM ceiling!"
 %endif
 %if (bss_end - bss_start) > 65536
     %error "High-RAM .bss exceeds 64 KB KERNEL_BSS_HIGH arena!"

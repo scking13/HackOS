@@ -241,6 +241,11 @@ wacom_send_query_wait:
 
 irq_wacom_serial:
     pushad
+    push ds
+    push es
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
     cld
     mov dx, [wacom_port]
     test dx, dx
@@ -277,6 +282,8 @@ WACOM_RX_MASK   equ 511
 .eoi:
     mov al, 0x20
     out 0x20, al
+    pop es
+    pop ds
     popad
     iretd
 

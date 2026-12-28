@@ -3839,8 +3839,8 @@ str_esc_home:       db 27, "[H"
 str_esc_end:        db 27, "[F"
 str_esc_del:        db 27, "[3~"
 
-str_fn_knownhosts:  db "known_hosts", 0
-str_fn_sshhosts:    db "ssh_hosts.cfg", 0
+str_fn_knownhosts:  db "/known_hosts", 0
+str_fn_sshhosts:    db "/ssh_hosts.cfg", 0
 
 str_ssh_err_tcp:    db "SSH: TCP connect failed", 0
 str_ssh_err_ver:    db "SSH: Version exchange failed", 0

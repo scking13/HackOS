@@ -39,6 +39,16 @@ heap_init:
     jae .fb_ok
     mov eax, ebx
 .fb_ok:
+    ; Reserve PMM pool above 16 MB kernel heap (or 25% of remaining RAM if <128 MB)
+    cmp eax, 0x08000000                 ; >= 128 MB?
+    jb .small_ram
+    mov eax, PMM_POOL_BASE              ; kernel heap = 0x06000000..0x06FFFFFF (16 MB)
+    jmp .cap_done
+.small_ram:
+    sub eax, SYS_HEAP_BASE
+    shr eax, 2
+    add eax, SYS_HEAP_BASE
+.cap_done:
     ; Align end down to 16 bytes
     and eax, ~15
     mov ebx, SYS_HEAP_BASE + 0x10000    ; need at least 64 KB
@@ -315,8 +325,8 @@ sys_mem_stats:
 align 4
 hack_abi_table:
     db "HABI"                           ; +0x00 magic
-    dw 1                                ; +0x04 version
-    dw 43                               ; +0x06 count
+    dw 2                                ; +0x04 version
+    dw 60                               ; +0x06 count
     dd abi_ticks_ms                     ;  0
     dd abi_uptime_sec                   ;  1
     dd abi_rtc_get                      ;  2
@@ -360,6 +370,24 @@ hack_abi_table:
     dd abi_audio_set_sink               ; 40
     dd abi_audio_pull_pcm               ; 41
     dd abi_audio_ctl                    ; 42
+    ; HackABI v2 entries (43..59)
+    dd abi_fs_chdir                     ; 43
+    dd abi_fs_mkdir                     ; 44
+    dd abi_fs_getcwd                    ; 45
+    dd abi_fs_rmdir                     ; 46
+    dd abi_net_resolve                  ; 47
+    dd abi_sock_connect                 ; 48
+    dd abi_sock_send                    ; 49
+    dd abi_sock_recv                    ; 50
+    dd abi_sock_close                   ; 51
+    dd abi_http_request                 ; 52
+    dd abi_progress_begin               ; 53
+    dd abi_progress_update              ; 54
+    dd abi_progress_end                 ; 55
+    dd abi_ui_draw_progress             ; 56
+    dd abi_sched_yield                  ; 57
+    dd abi_ui_set_cursor                ; 58
+    dd abi_key_is_down                  ; 59
 
 ; --- System ---
 abi_ticks_ms:
@@ -467,7 +495,7 @@ abi_sys_info:
 .k1:
     cmp eax, 1
     jne .k2
-    mov eax, 1                          ; HackABI v1
+    mov eax, 2                          ; HackABI v2
     ret
 .k2:
     cmp eax, 2
@@ -1061,7 +1089,7 @@ abi_http_get:
     mov esi, [ebp + 8]
     test esi, esi
     jz .err
-    call pkg_http_fetch                 ; CF=1, EAX=body_len in PKG_DL_BODY, [http_status_code]
+    call pkg_http_fetch                 ; CF=1, EAX=body_len in [pkg_dl_body_ptr], [http_status_code]
     jnc .err
 
     mov ebx, [ebp + 20]                 ; out_status
@@ -1073,16 +1101,18 @@ abi_http_get:
     mov edi, [ebp + 12]                 ; buf
     mov ecx, [ebp + 16]                 ; max_len
     test edi, edi
-    jz .done
+    jz .done_free
     cmp eax, ecx
     jbe .cp
     mov eax, ecx
 .cp:
     push eax
-    mov esi, PKG_DL_BODY
+    mov esi, [pkg_dl_body_ptr]
     mov ecx, eax
     rep movsb
     pop eax
+.done_free:
+    call pkg_dl_free_bufs
     jmp .done
 
 .err:
@@ -1467,6 +1497,232 @@ abi_audio_ctl:
     pop esi
     pop ebx
     pop ebp
+    ret
+
+; ============================================================================
+; HackABI v2 Handlers (entries 43..59)
+; ============================================================================
+abi_fs_chdir:
+    mov esi, [esp + 4]
+    test esi, esi
+    jz .err
+    call fs_cd
+    jnc .err
+    xor eax, eax
+    ret
+.err:
+    mov eax, -1
+    ret
+
+abi_fs_mkdir:
+    mov esi, [esp + 4]
+    test esi, esi
+    jz .err
+    call fs_mkdir
+    jnc .err
+    xor eax, eax
+    ret
+.err:
+    mov eax, -1
+    ret
+
+abi_fs_getcwd:
+    push ebx
+    push esi
+    push edi
+    mov edi, [esp + 16]
+    mov ecx, [esp + 20]
+    test edi, edi
+    jz .err
+    cmp ecx, 2
+    jb .err
+    call fs_get_cwd                     ; ESI = CWD string
+    dec ecx
+    call sys_copy_bounded
+    mov esi, edi
+    call str_len
+    pop edi
+    pop esi
+    pop ebx
+    ret
+.err:
+    pop edi
+    pop esi
+    pop ebx
+    mov eax, -1
+    ret
+
+abi_fs_rmdir:
+    mov esi, [esp + 4]
+    test esi, esi
+    jz .err
+    call fs_delete_file
+    jnc .err
+    xor eax, eax
+    ret
+.err:
+    mov eax, -1
+    ret
+
+abi_net_resolve:
+    push ebx
+    push esi
+    push edi
+    mov esi, [esp + 16]
+    mov edi, [esp + 20]
+    test esi, esi
+    jz .err
+    test edi, edi
+    jz .err
+    call net_parse_ipv4
+    jc .ok
+    call net_dns_resolve
+    jnc .err
+.ok:
+    mov [edi], eax
+    pop edi
+    pop esi
+    pop ebx
+    xor eax, eax
+    ret
+.err:
+    pop edi
+    pop esi
+    pop ebx
+    mov eax, -1
+    ret
+
+abi_sock_connect:
+    push ebx
+    mov eax, [esp + 8]                  ; ip_be
+    mov ebx, [esp + 12]                 ; port
+    call tcp_sock_connect
+    jc .ok
+    mov eax, -1
+.ok:
+    pop ebx
+    ret
+
+abi_sock_send:
+    push ebx
+    push esi
+    mov eax, [esp + 12]                 ; fd
+    mov esi, [esp + 16]                 ; buf
+    mov ecx, [esp + 20]                 ; len
+    call tcp_sock_send
+    jc .ok
+    mov eax, -1
+.ok:
+    pop esi
+    pop ebx
+    ret
+
+abi_sock_recv:
+    push ebx
+    push edi
+    mov eax, [esp + 12]                 ; fd
+    mov edi, [esp + 16]                 ; buf
+    mov ecx, [esp + 20]                 ; max_len
+    mov edx, [esp + 24]                 ; timeout_ms
+    call tcp_sock_recv
+    pop edi
+    pop ebx
+    ret
+
+abi_sock_close:
+    mov eax, [esp + 4]
+    call tcp_sock_close
+    xor eax, eax
+    ret
+
+abi_http_request:
+    push esi
+    push edi
+    mov esi, [esp + 12]                 ; HackHttpReq*
+    mov edi, [esp + 16]                 ; HackHttpResp*
+    test esi, esi
+    jz .err
+    test edi, edi
+    jz .err
+    call net_http_request_v2
+    pop edi
+    pop esi
+    ret
+.err:
+    pop edi
+    pop esi
+    mov eax, -1
+    ret
+
+abi_progress_begin:
+    push esi
+    push edi
+    mov esi, [esp + 12]                 ; title
+    mov edi, [esp + 16]                 ; detail
+    mov eax, [esp + 20]                 ; total
+    call ui_progress_begin
+    pop edi
+    pop esi
+    ret
+
+abi_progress_update:
+    push ebx
+    push esi
+    mov eax, [esp + 12]                 ; cur
+    mov ebx, [esp + 16]                 ; total
+    mov esi, [esp + 20]                 ; detail
+    call ui_progress_update
+    pop esi
+    pop ebx
+    ret
+
+abi_progress_end:
+    call ui_progress_end
+    ret
+
+abi_ui_draw_progress:
+    push ebx
+    push esi
+    push edi
+    mov eax, [esp + 16]                 ; x
+    mov ebx, [esp + 20]                 ; y
+    mov ecx, [esp + 24]                 ; w
+    mov edx, [esp + 28]                 ; h
+    mov esi, [esp + 32]                 ; cur
+    mov edi, [esp + 36]                 ; total
+    push eax
+    mov eax, [esp + 44]                 ; label
+    mov [ui_prog_label_arg], eax
+    pop eax
+    call ui_draw_progress
+    pop edi
+    pop esi
+    pop ebx
+    ret
+
+abi_sched_yield:
+    call sched_yield
+    ret
+
+abi_ui_set_cursor:
+    mov eax, [esp + 4]
+    cmp eax, 3
+    jbe .ok
+    xor eax, eax
+.ok:
+    mov [ui_cursor_shape], al
+    ret
+
+abi_key_is_down:
+    mov eax, [esp + 4]
+    test eax, 0x100
+    jnz .ext
+    and eax, 0x7F
+    movzx eax, byte [kbd_down + eax]
+    ret
+.ext:
+    and eax, 0x7F
+    movzx eax, byte [kbd_e0_down + eax]
     ret
 
 ; --- Heap & ABI State ---

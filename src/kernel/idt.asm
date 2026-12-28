@@ -63,6 +63,14 @@ idt_init:
     mov eax, isr_pic2_spurious
     call .set_gate
 
+    ; Ring-3 Syscall (int 0x80) and Return (int 0x81) gates (DPL=3, attr 0xEE)
+    mov edi, idt_table + (0x80 * 8)
+    mov eax, isr_syscall_80
+    call .set_gate_user
+    mov edi, idt_table + (0x81 * 8)
+    mov eax, isr_ring3_ret_81
+    call .set_gate_user
+
     ; Remap 8259 PIC: Master -> 0x20..0x27, Slave -> 0x28..0x2F
     mov al, 0x11
     out PIC1_CMD, al
@@ -127,6 +135,17 @@ idt_init:
     pop eax
     ret
 
+.set_gate_user:
+    push eax
+    mov word [edi + 0], ax
+    mov word [edi + 2], 0x0008
+    mov byte [edi + 4], 0x00
+    mov byte [edi + 5], 0xEE            ; Present, DPL=3, 32-bit interrupt gate
+    shr eax, 16
+    mov word [edi + 6], ax
+    pop eax
+    ret
+
 isr_default:
     iretd
 
@@ -160,6 +179,11 @@ isr_pic2_spurious:
 
 irq0_pit:
     pushad
+    push ds
+    push es
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
     cld
     inc dword [pit_ticks]
     inc dword [irq_pit_cnt]
@@ -187,6 +211,38 @@ irq0_pit:
 .eoi:
     mov al, 0x20
     out PIC1_CMD, al
+
+    ; Preemptive kernel thread slice (20 ms, ONLY in Ring 0 and unlocked!)
+    cmp byte [sched_enabled], 1
+    jne .no_preempt
+    cmp dword [sched_lock_depth], 0
+    jne .no_preempt
+    cmp byte [r3_in_user], 0
+    jne .no_preempt
+    dec dword [sched_slice]
+    jnz .no_preempt
+    mov dword [sched_slice], 2
+    call sched_pick_next
+    cmp eax, [sched_cur_tid]
+    je .no_preempt
+    mov ebx, [sched_cur_tid]
+    imul esi, ebx, SCHED_TCB_SZ
+    add esi, SCHED_TCB_BASE
+    mov [esi + TCB_ESP], esp
+    cmp byte [esi + TCB_STATE], TS_RUNNING
+    jne .sw_ld
+    mov byte [esi + TCB_STATE], TS_READY
+.sw_ld:
+    imul edi, eax, SCHED_TCB_SZ
+    add edi, SCHED_TCB_BASE
+    mov byte [edi + TCB_STATE], TS_RUNNING
+    inc dword [edi + TCB_SWITCHES]
+    inc dword [sched_switches]
+    mov [sched_cur_tid], eax
+    mov esp, [edi + TCB_ESP]
+.no_preempt:
+    pop es
+    pop ds
     popad
     iretd
 
@@ -260,6 +316,67 @@ isr_exception_common:
     mov es, ax
     mov fs, ax
     mov gs, ax
+
+    ; Check if fault originated in Ring 3 (saved CS RPL == 3)
+    test word [ebp + 44], 3
+    jnz .check_r3_pf
+
+    ; Ring-0 #PF: check if it hit a lazy demand-paged kernel arena!
+    cmp dword [ebp + 32], 14
+    jne .kernel_panic
+    test dword [ebp + 36], 1
+    jnz .kernel_panic
+    mov eax, cr2
+    call vmm_handle_lazy_pf
+    jnc .kernel_panic
+    popad
+    add esp, 8
+    iretd
+
+.check_r3_pf:
+
+    ; Auto-grow Ring-3 stack on not-present #PF inside [USER_STACK_MIN .. PC_STACK_LOW)
+    cmp dword [ebp + 32], 14            ; #PF
+    jne .r3_kill
+    test dword [ebp + 36], 1            ; protection violation (present=1)?
+    jnz .r3_kill
+    mov eax, cr2
+    cmp eax, USER_STACK_MIN
+    jb .r3_kill
+    mov ebx, [r3_active_proc]
+    test ebx, ebx
+    jz .r3_kill
+    cmp eax, [ebx + PC_STACK_LOW]
+    jae .r3_kill
+    and eax, 0xFFFFF000
+    push eax
+    call pmm_alloc_page
+    pop edx
+    jnc .r3_kill
+    mov esi, eax
+    mov eax, [ebx + PC_PD_PHYS]
+    mov ecx, 0x007                      ; PTE_P | PTE_RW | PTE_US
+    push edx
+    call vmm_map_user_page
+    pop edx
+    jnc .r3_kill
+    mov [ebx + PC_STACK_LOW], edx
+    ; Restore Ring-3 data segments & resume faulting instruction
+    popad
+    add esp, 8                          ; pop VEC and ERR
+    push eax
+    mov ax, 0x23
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    pop eax
+    iretd
+
+.r3_kill:
+    jmp ring3_handle_fault
+
+.kernel_panic:
     call gfx_reset_clip
 
     ; Draw panic panel directly into backbuffer and flush

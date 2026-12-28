@@ -15,6 +15,10 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/mman.h>
+#include <dirent.h>
+#include <sys/socket.h>
+#include <netdb.h>
+#include <arpa/inet.h>
 
 const HackABI *g_os = NULL;
 int errno = 0;
@@ -1148,6 +1152,12 @@ ssize_t write(int fd, const void *buf, size_t count) {
 }
 
 int close(int fd) {
+    if (fd >= 100 && fd < 108) {
+        if (g_os && g_os->count >= 52 && g_os->sock_close) {
+            return g_os->sock_close(fd - 100);
+        }
+        return -1;
+    }
     if (fd < 3 || fd >= MAX_FDS || !g_fds[fd]) { errno = EBADF; return -1; }
     int rc = fclose(g_fds[fd]);
     g_fds[fd] = NULL;
@@ -1190,8 +1200,162 @@ int fstat(int fd, struct stat *buf) {
     return 0;
 }
 
-int mkdir(const char *path, mode_t mode) { (void)path;(void)mode; return 0; }
+int mkdir(const char *path, mode_t mode) {
+    (void)mode;
+    if (!path) { errno = EINVAL; return -1; }
+    if (g_os && g_os->count >= 45 && g_os->fs_mkdir) {
+        if (g_os->fs_mkdir(path) == 0) return 0;
+        errno = EIO;
+        return -1;
+    }
+    return 0;
+}
+int rmdir(const char *path) {
+    if (!path) { errno = EINVAL; return -1; }
+    if (g_os && g_os->count >= 47 && g_os->fs_rmdir) {
+        if (g_os->fs_rmdir(path) == 0) return 0;
+        errno = ENOENT;
+        return -1;
+    }
+    return -1;
+}
 int chmod(const char *path, mode_t mode) { (void)path;(void)mode; return 0; }
+
+/* --- POSIX Directory Streams (HackABI v2) --- */
+DIR *opendir(const char *name) {
+    (void)name;
+    if (!g_os || !g_os->fs_list) { errno = ENOENT; return NULL; }
+    DIR *d = (DIR *)calloc(1, sizeof(DIR));
+    if (!d) { errno = ENOMEM; return NULL; }
+    d->index = 0;
+    d->open = 1;
+    return d;
+}
+
+struct dirent *readdir(DIR *dirp) {
+    if (!dirp || !dirp->open || !g_os || !g_os->fs_list) return NULL;
+    HackFSEntry e;
+    if (g_os->fs_list(dirp->index, &e) != 0) return NULL;
+    dirp->index++;
+    dirp->ent.d_ino = dirp->index;
+    dirp->ent.d_type = (e.flags & 0x10u) ? DT_DIR : DT_REG;
+    strncpy(dirp->ent.d_name, e.name, 31);
+    dirp->ent.d_name[31] = '\0';
+    return &dirp->ent;
+}
+
+int closedir(DIR *dirp) {
+    if (!dirp) return -1;
+    dirp->open = 0;
+    free(dirp);
+    return 0;
+}
+
+void rewinddir(DIR *dirp) {
+    if (dirp) dirp->index = 0;
+}
+
+/* --- POSIX Sockets & DNS (HackABI v2, fds mapped to 100..107) --- */
+static char     g_host_name_buf[128];
+static uint32_t g_host_addr_val;
+static char    *g_host_addr_list[2];
+static char    *g_host_aliases[1] = { NULL };
+static struct hostent g_hostent_buf;
+
+int inet_aton(const char *cp, struct in_addr *inp) {
+    if (!cp || !inp) return 0;
+    uint32_t oct[4] = {0, 0, 0, 0};
+    int idx = 0;
+    const char *p = cp;
+    while (*p && idx < 4) {
+        if (*p < '0' || *p > '9') return 0;
+        uint32_t v = 0;
+        while (*p >= '0' && *p <= '9') {
+            v = v * 10u + (uint32_t)(*p - '0');
+            if (v > 255u) return 0;
+            p++;
+        }
+        oct[idx++] = v;
+        if (*p == '.') p++;
+        else if (*p != '\0') return 0;
+    }
+    if (idx != 4 || *p != '\0') return 0;
+    inp->s_addr = oct[0] | (oct[1] << 8) | (oct[2] << 16) | (oct[3] << 24);
+    return 1;
+}
+
+uint32_t inet_addr(const char *cp) {
+    struct in_addr a;
+    if (!inet_aton(cp, &a)) return 0xFFFFFFFFu;
+    return a.s_addr;
+}
+
+struct hostent *gethostbyname(const char *name) {
+    if (!name || !g_os || g_os->count < 48 || !g_os->net_resolve) return NULL;
+    uint32_t ip_be = 0;
+    if (g_os->net_resolve(name, &ip_be) != 0) return NULL;
+    strncpy(g_host_name_buf, name, sizeof(g_host_name_buf) - 1);
+    g_host_name_buf[sizeof(g_host_name_buf) - 1] = '\0';
+    g_host_addr_val = ip_be;
+    g_host_addr_list[0] = (char *)&g_host_addr_val;
+    g_host_addr_list[1] = NULL;
+    g_hostent_buf.h_name = g_host_name_buf;
+    g_hostent_buf.h_aliases = g_host_aliases;
+    g_hostent_buf.h_addrtype = AF_INET;
+    g_hostent_buf.h_length = 4;
+    g_hostent_buf.h_addr_list = g_host_addr_list;
+    return &g_hostent_buf;
+}
+
+int socket(int domain, int type, int protocol) {
+    (void)protocol;
+    if (domain != AF_INET || type != SOCK_STREAM) { errno = EAFNOSUPPORT; return -1; }
+    if (!g_os || g_os->count < 52 || !g_os->sock_connect) { errno = ENOTSUP; return -1; }
+    return 100; /* placeholder until connect() assigns kernel fd 1..7 */
+}
+
+int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+    (void)addrlen;
+    if (!addr || !g_os || g_os->count < 52 || !g_os->sock_connect) { errno = ENOTSUP; return -1; }
+    if (sockfd < 100 || sockfd >= 108) { errno = EBADF; return -1; }
+    const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+    uint16_t port_ho = ntohs(sin->sin_port);
+    int kfd = g_os->sock_connect(sin->sin_addr.s_addr, (uint32_t)port_ho);
+    if (kfd < 0) { errno = ECONNREFUSED; return -1; }
+    return 0;
+}
+
+ssize_t send(int sockfd, const void *buf, size_t len, int flags) {
+    (void)flags;
+    if (sockfd < 100 || sockfd >= 108 || !g_os || g_os->count < 50 || !g_os->sock_send) {
+        errno = EBADF; return -1;
+    }
+    return (ssize_t)g_os->sock_send(sockfd - 100, buf, (uint32_t)len);
+}
+
+ssize_t recv(int sockfd, void *buf, size_t len, int flags) {
+    (void)flags;
+    if (sockfd < 100 || sockfd >= 108 || !g_os || g_os->count < 51 || !g_os->sock_recv) {
+        errno = EBADF; return -1;
+    }
+    return (ssize_t)g_os->sock_recv(sockfd - 100, buf, (uint32_t)len, 5000u);
+}
+
+int shutdown(int sockfd, int how) {
+    (void)how;
+    return close(sockfd);
+}
+
+int setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen) {
+    (void)sockfd; (void)level; (void)optname; (void)optval; (void)optlen;
+    return 0;
+}
+
+int getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *optlen) {
+    (void)sockfd; (void)level; (void)optname;
+    if (optval && optlen && *optlen >= 4) { *(int *)optval = 0; *optlen = 4; }
+    return 0;
+}
 
 int gettimeofday(struct timeval *tv, void *tz) {
     (void)tz;
@@ -1212,8 +1376,23 @@ int execvp(const char *file, char *const argv[]) {
     errno = ENOTSUP;
     return -1;
 }
-char *getcwd(char *buf, size_t size) { if (buf && size >= 2) { strcpy(buf, "/"); return buf; } return NULL; }
-int chdir(const char *path) { (void)path; return 0; }
+char *getcwd(char *buf, size_t size) {
+    if (!buf || size < 2) return NULL;
+    if (g_os && g_os->count >= 46 && g_os->fs_getcwd) {
+        if (g_os->fs_getcwd(buf, (uint32_t)size) >= 0) return buf;
+    }
+    strcpy(buf, "/");
+    return buf;
+}
+int chdir(const char *path) {
+    if (!path) { errno = EINVAL; return -1; }
+    if (g_os && g_os->count >= 44 && g_os->fs_chdir) {
+        if (g_os->fs_chdir(path) == 0) return 0;
+        errno = ENOENT;
+        return -1;
+    }
+    return 0;
+}
 int isatty(int fd) { return (fd >= 0 && fd <= 2) ? 1 : 0; }
 unsigned int sleep(unsigned int seconds) { if (g_os && g_os->sleep_ms) g_os->sleep_ms(seconds * 1000u); return 0; }
 int usleep(unsigned int usec) { if (g_os && g_os->sleep_ms) g_os->sleep_ms((usec + 999u) / 1000u); return 0; }

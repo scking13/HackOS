@@ -2,7 +2,7 @@
 ; HackOS 95 - Cyber 95 / Classic 95 / Neon Synth Window Manager (v0.11)
 ; ============================================================================
 
-WIN_COUNT       equ 17
+WIN_COUNT       equ 21
 WIN_PROGMGR     equ 0
 WIN_CALENDAR    equ 1
 WIN_DIAG        equ 2
@@ -20,6 +20,10 @@ WIN_PKG_0       equ 13
 WIN_PKG_1       equ 14
 WIN_PKG_2       equ 15
 WIN_PKG_3       equ 16
+WIN_PKG_4       equ 17
+WIN_PKG_5       equ 18
+WIN_PKG_6       equ 19
+WIN_PKG_7       equ 20
 
 WIN_STRUCT_SZ   equ 32
 WF_X            equ 0
@@ -823,6 +827,26 @@ gui_handle_rclick:
     popad
     ret
 .rc_edit_ctx:
+    ; Forward right-click (BTN_RIGHT = 2) to Ring-3 GUI package slots
+    cmp dl, WIN_PKG_0
+    jb .rc_chk_edit_flag
+    cmp dl, WIN_PKG_7
+    ja .rc_chk_edit_flag
+    imul esi, edx, WIN_STRUCT_SZ
+    add esi, win_table
+    sub eax, [esi + WF_X]
+    sub eax, WIN_FRAME
+    sub ebx, [esi + WF_Y]
+    sub ebx, WIN_CLIENT_DY
+    movzx edi, dl
+    sub edi, WIN_PKG_0
+    push edx
+    mov edx, 2                          ; BTN_RIGHT
+    call pkg_slot_ptr_event
+    pop edx
+    popad
+    ret
+.rc_chk_edit_flag:
     ; Apps with ADF_EDIT_CTX open Win95 Cut/Copy/Paste/Select All/Clear context menu
     imul edi, edx, AD_SZ
     test dword [app_descs + edi + AD_FLAGS], ADF_EDIT_CTX
@@ -871,6 +895,10 @@ win_bring_to_front:
 
 win_restore_and_focus:
     pushad
+    cmp edi, WIN_DOOM
+    je .wrf_doom
+    cmp edi, WIN_PAINT
+    je .wrf_paint
     cmp edi, WIN_COUNT
     jae .done
     imul esi, edi, WIN_STRUCT_SZ
@@ -879,6 +907,16 @@ win_restore_and_focus:
     mov eax, edi
     call win_bring_to_front
 .done:
+    popad
+    ret
+.wrf_doom:
+    mov esi, str_sysapp_doom
+    call pkg_launch_sysapp
+    popad
+    ret
+.wrf_paint:
+    mov esi, str_sysapp_paint
+    call pkg_launch_sysapp
     popad
     ret
 
@@ -961,7 +999,10 @@ gui_render_scene:
     ; 6. Active Modal Dialog
     call gui_draw_modal
 
-    ; 7. Full-screen 2-point Wacom calibration overlay (if active)
+    ; 7. Floating System Transfer Progress Toast (if active)
+    call ui_progress_draw_overlay
+
+    ; 8. Full-screen 2-point Wacom calibration overlay (if active)
     cmp byte [pen_cal_mode], 0
     je .scene_done
     call draw_wacom_cal_overlay
@@ -1425,6 +1466,12 @@ media_on_close_hook:
     mov byte [h264_active], 0
     mov byte [media_state], MEDIA_STOPPED
     mov dword [media_status_ptr], str_md_st_ready
+    mov eax, MEDIA_FILE_BUF
+    mov ecx, 0x01000000
+    call vmm_arena_release
+    mov eax, H264_RAM_BASE
+    mov ecx, 0x00800000
+    call vmm_arena_release
     ret
 
 diag_on_close_hook:
@@ -1444,6 +1491,9 @@ web_on_close_hook:
     mov byte [web_addr_dd_open], 0
     mov byte [web_save_dlg_open], 0
     mov byte [web_js_alert_open], 0
+    mov eax, HTML_BUF_ADDR
+    mov ecx, 0x00A00000
+    call vmm_arena_release
     ret
 
 progmgr_handle_click:
@@ -1926,7 +1976,7 @@ cli_w:            dd 0
 cli_h:            dd 0
 
 ; Frontmost window is WIN_DIAG on fresh boot (Calendar staggered behind left)
-z_order:          db WIN_PKG_3, WIN_PKG_2, WIN_PKG_1, WIN_PKG_0, WIN_DOOM, WIN_MEDIA, WIN_PERFMON, WIN_GREENHOUSE, WIN_PROGMGR, WIN_GEMINI, WIN_FILES, WIN_WEB, WIN_TERM, WIN_PAINT, WIN_NOTEPAD, WIN_CALENDAR, WIN_DIAG
+z_order:          db WIN_PKG_7, WIN_PKG_6, WIN_PKG_5, WIN_PKG_4, WIN_PKG_3, WIN_PKG_2, WIN_PKG_1, WIN_PKG_0, WIN_DOOM, WIN_MEDIA, WIN_PERFMON, WIN_GREENHOUSE, WIN_PROGMGR, WIN_GEMINI, WIN_FILES, WIN_WEB, WIN_TERM, WIN_PAINT, WIN_NOTEPAD, WIN_CALENDAR, WIN_DIAG
 
 win_table:
     ; 0: App Hub (closed by default; Desktop Icons + Start Menu replace it)
@@ -1981,7 +2031,7 @@ win_table:
     dd 180, 54, 648, 451
     db 0, 0, 0, 0
     dd str_title_doom, 0, 0
-    ; 13..16: Dynamic Package App Slots (WIN_PKG_0..WIN_PKG_3)
+    ; 13..20: Dynamic Package App Slots (WIN_PKG_0..WIN_PKG_7)
     dd 120, 64, 440, 360
     db 0, 0, 0, 0
     dd (PKM_SLOTS + 0*PKM_SLOT_SZ + PSL_TITLE), 0, 0
@@ -1994,6 +2044,18 @@ win_table:
     dd 216, 148, 440, 360
     db 0, 0, 0, 0
     dd (PKM_SLOTS + 3*PKM_SLOT_SZ + PSL_TITLE), 0, 0
+    dd 140, 76, 440, 360
+    db 0, 0, 0, 0
+    dd (PKM_SLOTS + 4*PKM_SLOT_SZ + PSL_TITLE), 0, 0
+    dd 172, 104, 440, 360
+    db 0, 0, 0, 0
+    dd (PKM_SLOTS + 5*PKM_SLOT_SZ + PSL_TITLE), 0, 0
+    dd 204, 132, 440, 360
+    db 0, 0, 0, 0
+    dd (PKM_SLOTS + 6*PKM_SLOT_SZ + PSL_TITLE), 0, 0
+    dd 236, 160, 440, 360
+    db 0, 0, 0, 0
+    dd (PKM_SLOTS + 7*PKM_SLOT_SZ + PSL_TITLE), 0, 0
 
 ; Unified App Descriptor VTable (48 bytes/entry x 12 apps)
 AD_MIN_W      equ 0
@@ -2063,6 +2125,18 @@ app_descs:
     ; 16: WIN_PKG_3
     dd 240, 180, 19, 0
     dd pkg_slot_draw_3, pkg_slot_key_3, pkg_slot_click_3, pkg_slot_wheel_3, pkg_slot_close_3, 0, 0, 0
+    ; 17: WIN_PKG_4
+    dd 240, 180, 19, 0
+    dd pkg_slot_draw_4, pkg_slot_key_4, pkg_slot_click_4, pkg_slot_wheel_4, pkg_slot_close_4, 0, 0, 0
+    ; 18: WIN_PKG_5
+    dd 240, 180, 19, 0
+    dd pkg_slot_draw_5, pkg_slot_key_5, pkg_slot_click_5, pkg_slot_wheel_5, pkg_slot_close_5, 0, 0, 0
+    ; 19: WIN_PKG_6
+    dd 240, 180, 19, 0
+    dd pkg_slot_draw_6, pkg_slot_key_6, pkg_slot_click_6, pkg_slot_wheel_6, pkg_slot_close_6, 0, 0, 0
+    ; 20: WIN_PKG_7
+    dd 240, 180, 19, 0
+    dd pkg_slot_draw_7, pkg_slot_key_7, pkg_slot_click_7, pkg_slot_wheel_7, pkg_slot_close_7, 0, 0, 0
 
 win_saved_rects:
     times (WIN_COUNT * 4) dd 0

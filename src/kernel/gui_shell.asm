@@ -2950,7 +2950,7 @@ gui_dlg_run:
 ; --- Modal 3: About HackOS 95 ---
 gui_dlg_about:
     mov ecx, 444
-    mov edx, 296
+    mov edx, 318
     mov esi, str_dlg_abt_t
     call dlg_draw_frame
 
@@ -2996,7 +2996,7 @@ gui_dlg_about:
     mov edi, [thm_btn_fg]
     call gfx_draw_string
     push eax
-    add eax, 68
+    add eax, 64
     push eax
     mov eax, [screen_w]
     mov edi, num_buf
@@ -3005,7 +3005,12 @@ gui_dlg_about:
     mov esi, num_buf
     mov edi, [thm_accent]
     call gfx_draw_string
-    add eax, 44
+    add eax, 40
+    push eax
+    mov eax, 120
+    sub eax, 120
+    pop eax
+    add eax, 16
     push eax
     mov eax, [screen_h]
     mov edi, num_buf
@@ -3014,7 +3019,7 @@ gui_dlg_about:
     mov esi, num_buf
     mov edi, [thm_accent]
     call gfx_draw_string
-    add eax, 40
+    add eax, 48
     push eax
     mov eax, [fb_bpp]
     mov edi, num_buf
@@ -3033,13 +3038,17 @@ gui_dlg_about:
     mov esi, str_abt_fs
     mov edi, [thm_btn_fg]
     call gfx_draw_string
+    add ebx, 20
+    mov esi, str_abt_kern
+    mov edi, [thm_btn_fg]
+    call gfx_draw_string
     add ebx, 22
     mov esi, str_abt_tls
     mov edi, 0x0040F090
     call gfx_draw_string
 
     mov eax, 180
-    mov ebx, 256
+    mov ebx, 278
     mov ecx, 84
     mov esi, str_btn_ok
     xor edi, edi
@@ -3650,9 +3659,9 @@ gui_modal_click:
     ret
 
 .mc_about:
-    cmp ebx, 256
+    cmp ebx, 278
     jl .mc_done
-    cmp ebx, 280
+    cmp ebx, 302
     jge .mc_done
     mov byte [active_modal], DLG_NONE
     mov byte [gui_full_dirty], 1
@@ -4098,11 +4107,11 @@ menu_edit_items:
     dd 0, 0, 0
 
 ; Shell strings
-str_hud_line1:      db "HackOS 95 // CYBER ED. v0.14", 0
+str_hud_line1:      db "HackOS 95 // CYBER ED. ", HACKOS_VERSION, 0
 str_hud_line2:      db "IBM X41T // 32-BIT x86 ASM", 0
-str_hud_classic:    db "HackOS 95 // X41 Tablet", 0
+str_hud_classic:    db "HackOS 95 ", HACKOS_VERSION, " / X41T", 0
 str_tb_start:       db "Start", 0
-str_hud_neo:        db "HackOS // NEO-CARBON", 0
+str_hud_neo:        db "HackOS ", HACKOS_VERSION, " // NEO", 0
 str_tr_neo:         db "NEO", 0
 str_tr_cyb:         db "CYB", 0
 str_tr_95:          db "95 ", 0
@@ -4138,7 +4147,7 @@ str_st_wifi:        db "Wi-Fi & Network", 0
 str_st_pen:         db "Wacom Pen Setup", 0
 str_st_cal:         db "Calibrate Stylus", 0
 
-str_mf_save:        db "Save All (HackFS)", 0
+str_mf_save:        db "Save All (FAT32)", 0
 str_mf_open:        db "Open File Manager", 0
 str_mf_run:         db "Run Command...", 0
 str_mf_close:       db "Close Window", 0
@@ -4186,12 +4195,13 @@ str_run_prompt:     db "Type an app name, URL, or command:", 0
 str_run_hint:       db "Try: http://frogfind.com, term, gemini, display", 0
 
 str_dlg_abt_t:      db "About HackOS 95", 0
-str_abt_hdr:        db "HackOS 95 // Cyber Edition", 0
+str_abt_hdr:        db "HackOS 95 ", HACKOS_VERSION, " // Cyber Edition", 0
 str_abt_sub:        db "Bare-Metal 32-Bit x86 OS for ThinkPad X41T", 0
 str_abt_cpu:        db "Processor:", 0
-str_abt_vid:        db "Video:         x      x    bpp", 0
+str_abt_vid:        db "Video:         x      x     bpp", 0
 str_abt_net:        db "Network: Intel 2915ABG WPA2 / e1000 DHCP+DNS", 0
-str_abt_fs:         db "Storage: ATA/IDE HackFS v1 Persistent Disk", 0
+str_abt_fs:         db "Storage: ATA/IDE FAT32 + VFAT LFN Disk", 0
+str_abt_kern:       db "Kernel:  ", HACKOS_VERSION, " (Paging+R3+KVMM+DMA)", 0
 str_abt_tls:        db "Security: Native TLS 1.3 + Gemini AI Link", 0
 
 str_dlg_shut_t:     db "Shut Down HackOS", 0

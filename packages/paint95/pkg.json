@@ -1,0 +1,14 @@
+{
+  "name": "paint95",
+  "title": "Paintbrush 95 (Ring 3)",
+  "version": "2.0.0",
+  "type": "gui",
+  "lang": "asm",
+  "format": "elf32",
+  "entry": "app_init",
+  "def_w": 500,
+  "def_h": 364,
+  "min_w": 360,
+  "min_h": 280,
+  "sources": ["paint95.asm"]
+}

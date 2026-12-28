@@ -304,3 +304,91 @@ ch:06 au:09 as:0C eap:4 gtk:1 dh:3 ok:04 er:00
   - **Host Verification (`tools/test_packages_host.py`):** **14/14 C packages passed** freestanding `-nostdinc -nostdlib` DLL compilation and live `ctypes` execution against a mock `HackABI v1` (`lua`→`42`, `bc`→`14`, `grep`, `diff`, `xxd`, `unzip`, `sqlite`→`99`, `tcc -v` + `hi.c→hi.o`, `imgview` PNG decode/blit, `nes`, `chess` e2-e4 + AI reply, `doom` WAD picker, `life95`, `peanutgb`), plus all 3 ASM `.hpk` packages built cleanly via `tools/build_repo.py`.
 - **Single-threaded Polling Net:** Blocking loops use `hlt` with PIT tick deadlines (`10 ms` granularity).
 - **QEMU TCG Boot Time:** Boot-time 4096-iter `PBKDF2-HMAC-SHA1` self-test takes ~8–12 s in unaccelerated QEMU TCG (fast on real Pentium M silicon).
+
+---
+
+## 10. v0.19.0 Architecture Overhaul: Bare-Metal FAT32 + Hardware Paging + Ring 3
+
+> **Rollback Archive (v0.18.4 Pre-Overhaul):** Git tag `v0.18.4-pre-arch-overhaul`; images in `archives/hackos-v0.18.4-pre-overhaul.img` (`1,474,560` B) and `archives/HackOS-v0.18.4-pre-overhaul.zip` (`1,425,804` B), SHA-256 recorded in `archives/SHA256SUMS.txt`.
+
+### Boot & Storage: Microsoft-Compliant FAT32 + Stage-2 `/BOOT/KERNEL.LZ4`
+- **MBR (`src/boot/mbr.asm`, `512` B):** Loads 32 sectors (`16` KB) of Stage 2 from `LBA 1..32`; Partition 1 active `0x0C` (FAT32 LBA) starting at `LBA 2048` (sector count dynamically patched by `build.ps1` and `hdd_install.asm`).
+- **Stage 2 (`src/boot/stage2.asm`, `2,487 / 16,384` B):** Enables A20, detects E820/E801 RAM, mounts Partition 1 read-only, streams `/BOOT/KERNEL.LZ4` → `KERNEL_CLEAN_COPY` (`0x00A80000`) and `/BOOT/IPW2200.FW` → `IWI_FW_DMA` (`0x00700000`) via BIOS-safe Unreal-Mode copies (re-priming `FS` descriptor every chunk), selects VBE mode, switches to 32-bit PM, and decompresses HLZ4 straight to **`KERNEL_LOAD = 0x00100000`**.
+- **Image Builder (`build.ps1` `HackOSFat32Builder`):** Produces a spec-compliant **36 MB** FAT32 image (`73,728` sectors, `70,536` clusters ≥ 65,525, backup BPB & FSInfo at `+6/+7`, dual FAT1/FAT2, `/BOOT/KERNEL.LZ4` + `/BOOT/IPW2200.FW`, seed files, and VFAT LFN entries for local `*.gb` ROMs).
+- **Kernel FAT32 Driver (`src/kernel/fs.asm`):** Full R/W FAT32 + VFAT LFN (`FS_MAX_FILES=256`), dual FAT1/FAT2 + FSInfo updates, dynamic cluster-chain growth for files and directories (padding trailing `0x00` slots with `0xE5` on extend), `fs_cd`/`fs_mkdir`/`fs_get_cwd`, root-anchored OS configs & packages (`/wifi.cfg`, `/hpkg.*`, `/pkg_*.hpk`, etc.), and bootable `fs_format` that writes `/BOOT/KERNEL.LZ4` & `/BOOT/IPW2200.FW`.
+- **HDD Installer (`src/kernel/hdd_install.asm`):** Patches MBR Partition 1 sector count, writes 16 KB Stage 2, formats FAT32 via `fs_format`, and verifies `/BOOT/KERNEL.LZ4` read-back.
+
+### Memory Relocation, PMM & Hardware Paging (`src/kernel/vmm.asm`, `src/kernel/bootinfo.inc`)
+- **Kernel relocated to 1 MB (`[org 0x00100000]`):** `KERNEL_STACK = 0x00CFFFF0` (256 KB), `KERNEL_CLEAN_COPY = 0x00A80000` (1 MB).
+- **Binary Budgets:** `mbr.bin = 512 / 512` B, `stage2.bin = 2,487 / 16,384` B, `kernel.bin = 489,958 / 1,048,576` B (**~558 KB free** in RAM), `kernel.lz4 = 319,339 / 786,432` B (**~467 KB free** on disk), `hackos.img = 37,748,736` B (36 MB, `34,255` KB free).
+- **Physical Memory Manager (`pmm_*`):** 32 KB bitmap at `0x00B80000` managing 4 KB pages in `[PMM_POOL_BASE (0x07000000) .. ram_end)` (Ring-0 kernel/KMOD heap capped at 16 MB `0x06000000..0x06FFFFFF`, or 25% of remaining RAM when `<128 MB`).
+- **32-bit Hardware Paging (`vmm_*`):** Kernel Page Directory (`0x00BA0000`): PDEs `0..127` (`0..512 MB`) 4 KB identity PTs (Supervisor RW), PDEs `128..255` (`0x20000000..0x3FFFFFFF`) 4 MB PSE Supervisor RW, PDEs `256..511` (`0x40000000..0x7FFFFFFF`) reserved for per-process Ring-3 virtual space, PDEs `512..1023` (`0x80000000..0xFFFFFFFF`) 4 MB PSE Supervisor RW (LFB/PCI MMIO). Enables `CR4.PSE` + `CR0.PG | CR0.WP`.
+
+### Ring 3 (`CPL=3`), TSS, `int 0x80` Syscalls & Fault Isolation (`src/kernel/ring3.asm`, `src/kernel/pkg.asm`)
+- **6-Entry GDT + 32-bit TSS (`0x00C31000`):** Ring-0 (`0x08`/`0x10`), Ring-3 (`0x1B`/`0x23`), TSS (`0x28`, `IOPB = 104` blocks all Ring-3 `in`/`out`).
+- **Read-Only User `HackABI` Trampoline (`0x7FFFF000`):** Mapped `P | US` (RO, no `RW`) in every Ring-3 PD; exposes 43 syscall stubs (`mov eax, i; lea edx, [esp+4]; int 0x80; ret`) and `USER_RET_TRAMP` (`0x7FFFF400`: `int 0x81; jmp $`).
+- **Syscall Gate (`int 0x80`, DPL=3) & Demand-Paged User Heap (`uheap_*`):** Full 43-entry `r3_ptr_mask_tbl` validates every pointer argument is `0` or inside `[0x40000000 .. 0x7FFFF000)`. Syscalls `8..11` use per-process `uheap_*` (demand-mapping PMM pages at `0x40400000+`). Syscall `26` (`abi_win_close`) defers teardown cleanly until after `ring3_call` returns; syscall `40` (`audio_set_sink`) is restricted to Ring-0 KMODs.
+- **Fault Isolation & Auto-Growing Stack:** `isr_exception_common` detects `(CS & 3) == 3`; not-present `#PF` inside `[USER_STACK_MIN .. PC_STACK_LOW)` auto-grows the 1 MB user stack, while all other Ring-3 faults (`#PF`, `#GP`, etc.) record `VEC`/`ERR`/`EIP`/`CR2`, print `[RING3 FAULT]`, destroy the faulting PD (0 leaked pages), and return cleanly to Ring 0. IRQ handlers (`idt.asm`, `ps2.asm`, `wacom.asm`) save/restore `ds`/`es` and load `0x10`.
+- **Package Integration (`pkg.asm`, `mkhpk.py`, `build_repo.py`):** Standard `.hpk` packages run in isolated Ring-3 Page Directories relocated to `USER_VIRT_BASE = 0x40000000` (with top 1 KB of stack reserved above initial `ESP`). Added `HPK_F_KMOD` (`0x0020`, `--kmod` / `"kmod": true`) for direct-hardware Ring-0 kernel modules (`packages/btprobe/pkg.json`).
+- **Terminal & Explorer Additions:** Added `cd`, `pwd`, `mkdir`, `archinfo`, `r3test`, `<DIR>` listing in `ls`, FAT32 stats in `diskinfo`, and local folder navigation in `app_files.asm`.
+
+### Verified Results (`tools/verify_v19_arch.py` & `tools/test_packages_host.py`)
+- **Offline FAT32 Check 1:** Valid 36 MB volume, `70,536` clusters, `FAT1 == FAT2`, backup BPB == BPB, `/BOOT/KERNEL.LZ4` & `/BOOT/IPW2200.FW` exact match, Zelda LFN ROM SHA-256 match.
+- **QEMU Check 2 (`build/verify_v19_arch.png`):** Booted from FAT32, `CR0.PG=1, WP=1, PSE=1`, `Ring 3: ACTIVE`, `r3test` **`3/3 PASSED (0 leaked pages)`**, `mkdir`/`cd`/`write`/`ls`/`cat` → `FAT32_OK`.
+- **QEMU Check 3 (`build/verify_v19_abibench.png`, `build/verify_v19_gui.png`):** `abi_bench` **`6/6 PASSED`** in Ring 3; dual ELF32 PIE GUI apps (`Neon Snake 95` + `HackCalc 95` computing `123+456=` → `579` / `0x243`) running simultaneously in isolated Ring-3 Page Directories.
+- **QEMU Check 4 (`build/verify_v19_postfmt.png`):** Clean reboot after `format YES` with `/BOOT/KERNEL.LZ4`, `/BOOT/IPW2200.FW`, and persisted OS configs intact.
+- **Host C Package Suite (`tools/test_packages_host.py`):** **16/16 C packages passed** (including `btprobe` and `spotify`).
+
+---
+
+## 11. v0.20.0: Modular Core, Preemptive Threads, Multi-Socket TCP, `HackABI v2`, Boot Splash, Shared Progress Bar & NetSurf 3.11
+
+### Boot Splash Screen & Shared OS Progress Bar
+- **Stage 2 Banner (`src/boot/stage2.asm`):** Displays `[ HackOS v0.20.0 ] Stage 2 (FAT32)...` before switching to VBE graphics.
+- **Boot Splash (`src/kernel/boot_splash.asm`):** Renders a custom 5×7 scaled vector-block **`— HACKOS —`** logo (glowing cyan `#38BDF8` + bright white `#EDF2F7` with drop shadow & specular highlight) on matte obsidian `#0A0E14`, version subtitle, and live progress bar across 8 boot milestones (`10%` → `95%`) using dirty-rect blits (`gfx_present_dirty`).
+- **Shared Progress Bar Module (`src/kernel/ui_progress.asm`):** Reusable across kernel subsystems (`pkg_http_fetch`, `net_http_request` RX loop, `net_http_request_v2`, `fs_format`, `boot_splash.asm`) and Ring-3/KMOD apps via `HackABI v2` entries `53..56`:
+  - `ui_draw_progress(x, y, w, h, cur, total, label)` — inline themed gradient progress bar with indeterminate shimmer (`total == 0`).
+  - `ui_progress_begin` / `ui_progress_update` (60 ms throttled dirty-rect repaint with live `KB / KB` and `KB/s`) / `ui_progress_end` / `ui_progress_draw_overlay`.
+
+### Dynamic `KVMM`, Lazy Demand-Paged Arenas & 8 GUI Slots (`src/kernel/vmm.asm`, `src/kernel/pkg.asm`)
+- **`KVMM` Dynamic Kernel Virtual Allocator:** PDEs `128..143` (`KVMM_BASE = 0x20000000..0x23FFFFFF`, 64 MB) backed by 16 × 4 KB Page Tables at `VMM_KVPT_BASE` (`0x00C40000`), cloned into every Ring-3 User PD; bitmap at `0x00C50000`. API: `vmm_kalloc` / `vmm_kfree`.
+- **48 MB Lazy Demand-Paged Kernel Arenas:** Reclaims `49,152 KB` of CPU-only static arenas (`MEDIA_FILE_BUF`, `H264_RAM_BASE`, `DOOM_RAM_BASE`, `HTML_BUF_ADDR` + Img cache, `APP_SLOTS_BASE` + `PKG_CLI_SLOT`) into PMM at boot; Ring-0 `#PF` (`idt.asm`) demand-maps pages on first touch via `vmm_handle_lazy_pf`, and close hooks call `vmm_arena_release`. DMA buffers remain strictly 1:1 identity-mapped.
+- **Expanded Ring-3 Slots & Ceiling:** `APP_SLOT_CNT` raised `4` → `8` (`WIN_PKG_0..WIN_PKG_7`, `WIN_COUNT = 21`, `PROC_MAX = 9`); Ring-3 ELF32 window expanded to **16 MB** (`0x40000000..0x40FFFFFF`, `USER_HEAP_BASE = 0x41000000`, `USER_RET_TRAMP = 0x7FFFFF00`).
+
+### Preemptive Kernel Threads & Multi-Socket TCP/IP (`src/kernel/sched.asm`, `src/kernel/net.asm`)
+- **Preemptive PIT Scheduler (`sched.asm`):** 8 TCBs at `0x00C51000`, Thread 0 = main kernel/GUI loop, worker threads get 16 KB dynamic `KVMM` stacks. PIT `irq0_pit` preempts every 20 ms when `sched_enabled == 1`, `sched_lock_depth == 0`, and `r3_in_user == 0`. Verified via `sched_selftest` and Terminal `threads` command.
+- **Multi-Socket TCP/IP (`net.asm`):** 8 TCBs at `0x00C52000` (Socket 0 preserved for legacy callers; Sockets `1..7` allocate 64 KB `KVMM` RX buffers via `tcp_sock_connect`/`send`/`recv`/`close`).
+- **`net_http_request_v2`:** Full GET/POST/HEAD, HTTP + TLS 1.3 HTTPS, up to 4 redirects, custom headers/body, dynamic 1 MB `KVMM` staging buffer, and live `ui_progress_*` toast.
+
+### `HackABI v2` (`sdk/hackos_abi.h`, `src/kernel/abi.asm`, `src/kernel/ring3.asm`)
+- Appends entries `43..59` (`HACK_ABI_VERSION = 2`, `HACK_ABI_COUNT = 60`, 100% backward-compatible with v1 `0..42`):
+  - Directories: `fs_chdir`, `fs_mkdir`, `fs_getcwd`, `fs_rmdir`
+  - Sockets/DNS: `net_resolve`, `sock_connect`, `sock_send`, `sock_recv`, `sock_close`
+  - HTTP: `http_request` (`HackHttpReq`/`HackHttpResp`)
+  - Progress Bar: `progress_begin`, `progress_update`, `progress_end`, `ui_draw_progress`
+  - System/Input: `sched_yield`, `ui_set_cursor` (`arrow`/`hand`/`ibeam`/`wait`), `key_is_down`
+- Added `BTN_LEFT`/`BTN_RIGHT`/`BTN_DRAG`/`BTN_UP`/`BTN_MOVE` flags (with `BTN_RIGHT` forwarded from `gui_handle_rclick` to `WIN_PKG_0..7`).
+- Added POSIX SDK headers (`<dirent.h>`, `<sys/socket.h>`, `<netdb.h>`, `<arpa/inet.h>`, `rmdir` in `<unistd.h>`, `EAFNOSUPPORT`/`ECONNREFUSED` in `<errno.h>`) wired in `sdk/hacklibc.c`.
+- Syscall stubs moved to `+0x200` and `USER_RET_TRAMP` to `+0xF00` (`0x7FFFFF00`) on `RING3_TRAMP_PHYS` with full 60-entry `r3_ptr_mask_tbl` pointer validation.
+
+### Evicted Ring-3 System Apps (`/APPS/*.hpk`) & Binary Reduction
+- Created standalone pure-NASM ELF32 ET_DYN PIE Ring-3 apps:
+  - `packages/hackdoom/` → `/APPS/hackdoom.hpk` (`2,000` B; dynamic 320×200 raycaster FPS, `ABI_KEY_IS_DOWN`)
+  - `packages/paint95/` → `/APPS/paint95.hpk` (`1,105` B; 16-color palette, dynamic 320×200 canvas, `BTN_RIGHT` erase)
+- Replaced static `app_doom.asm` and `app_paint.asm` in `entry.asm` with `src/kernel/sysapps_shim.asm` and intercepted `WIN_DOOM`/`WIN_PAINT` in `win_restore_and_focus` (`gui.asm`) via `pkg_launch_sysapp`.
+- `build.ps1` auto-builds `hackdoom.hpk` & `paint95.hpk` and populates `/APPS/` (plus `build/repo/netsurf.hpk` when built with 32-bit GCC / CI).
+- **Measured Shrinkage:** `kernel.bin` dropped `500,134` B → **`469,727` B** (**−30.4 KB**); `kernel.lz4` dropped `325,656` B → **`306,847` B** (**−18.8 KB**).
+
+### ThinkPad X41T Hardware I/O Polish (`src/kernel/ata.asm`, `src/kernel/gfx.asm`)
+- **ATA Bus Master DMA + LBA48:** Discovers PCI IDE BAR4 (`class=0x01, subclass=0x01`), parses IDENTIFY word 83 (LBA48) and word 49 (DMA), executes 128-sector chunked `ata_rw_dma` (`0x25`/`0x35` LBA48, `0xC8`/`0xCA` LBA28) using 64 KB-aligned `ATA_DMA_BUF` (`0x007B0000`) and `ATA_DMA_PRDT` (`0x007A0000`) with automatic PIO fallback on error/timeout.
+- **Dirty-Rect Compositor & Cursor Shapes:** Added `gfx_reset_dirty`/`gfx_mark_dirty`/`gfx_present_dirty` and 4 cursor glyphs (`arrow`, `hand`, `ibeam`, `wait`) in `gfx.asm`. Fixed `Video:` row alignment in `gui_dlg_about` (`gui_shell.asm`).
+
+### NetSurf 3.11 Package (`packages/netsurf/`, `docs/NETSURF_ABI_CONTRACT.md`)
+- Ported by parallel agent (`42fbbafe-71f4-4a4d-981d-df1a17c149a7`) against `docs/NETSURF_ABI_CONTRACT.md`: real upstream `netsurf-all-3.11.tar.gz`, zero-Perl Python codegen (`prep_netsurf.py` generating 119 `libcss` parsers, `aliases.inc`, `entities.inc`, `font-ns-sans`, embedded resources), custom `gui_table`/`plotter_table`, `abi->http_request()` fetcher with `abi->progress_*`, `stb_image.h` PNG/JPEG handler, and `ui_set_cursor()` mapping.
+- **Host Verification (`tools/test_packages_host.py`):** **17/17 C packages PASSED** (`[PASS] netsurf - HTML5+CSS+PNG OK (urls=4 title='HackOS Test' prog=12 leaked=0)`).
+
+### Dynamic `pkg.asm` & Packager Upgrade (`src/kernel/pkg.asm`, `tools/mkhpk.py`)
+- Replaced static 896 KB / 1 MB download buffers and 1.5 MB HLZ4 staging caps with dynamic `KVMM` allocations (`pkg_dl_alloc_http`/`pkg_dl_alloc_body`/`pkg_dl_free_bufs`, `pkg_dec_alloc`/`pkg_dec_free`): **4 MB** HTTP/FAT32 staging (`PKG_DL_DYN_SZ`), **8 MB** HLZ4 decompression (`PKG_DEC_DYN_SZ`), **16 MB** Ring-3 ELF32 load ceiling (`pkg_load_db_to_ring3`), and `HPK_OFF_ABI <= 2`.
+- Added `/APPS/<cmd>.hpk` fallback in `pkg_try_exec_cmd` (via dedicated `psa_cmd_path` buffer) so bundled Ring-3 system apps launch directly by command name from Terminal/Run.
+- Fixed CLI/selftest `ProcCtx` slot index (`4` → `APP_SLOT_CNT = 8`) in `pkg.asm` and `ring3.asm` to avoid colliding with GUI slots `0..7`.
+- Raised `tools/mkhpk.py` limits to 8 MB uncompressed / 4 MB compressed and added `--abi` support wired into `tools/build_repo.py` (`packages/netsurf/pkg.json` declares `"abi": 2`).

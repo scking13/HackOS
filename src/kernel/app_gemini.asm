@@ -1329,8 +1329,8 @@ gm_code_on:         dd 0
 gem_key_buf:        times GEM_KEY_MAX db 0
 gem_prompt_buf:     times GEM_PROMPT_MAX db 0
 
-str_fn_gemkey:      db "gemini.key", 0
-str_fn_gemlog:      db "gemini.log", 0
+str_fn_gemkey:      db "/gemini.key", 0
+str_fn_gemlog:      db "/gemini.log", 0
 str_gm_host:        db "generativelanguage.googleapis.com", 0
 str_gm_path:        db "/v1/interactions", 0
 str_gm_hdr_key:     db "x-goog-api-key: ", 0

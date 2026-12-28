@@ -271,24 +271,395 @@ $KernelLz4Bytes = [HackOSLz4]::WrapHlz4($KernelRawBytes)
 $KernelLz4Len = $KernelLz4Bytes.Length
 
 Write-Host "[2/4] Verifying binary sizes..." -ForegroundColor Cyan
-Write-Host ("  mbr.bin        : {0,6} /    512 bytes" -f $MbrLen)
-Write-Host ("  stage2.bin     : {0,6} /   8192 bytes" -f $Stage2Len)
-Write-Host ("  kernel.bin     : {0,6} / 524288 bytes (RAM, uncompressed)" -f $KernelLen)
-Write-Host ("  kernel.lz4     : {0,6} / 311296 bytes (Disk LBA 17..624, HLZ4)" -f $KernelLz4Len)
-Write-Host ("  ipw2200-bss.fw : {0,6} / 196608 bytes" -f $FwLen)
+Write-Host ("  mbr.bin        : {0,6} /     512 bytes" -f $MbrLen)
+Write-Host ("  stage2.bin     : {0,6} /   16384 bytes" -f $Stage2Len)
+Write-Host ("  kernel.bin     : {0,6} / 1048576 bytes (RAM, uncompressed @ 0x00100000)" -f $KernelLen)
+Write-Host ("  kernel.lz4     : {0,6} /  786432 bytes (/BOOT/KERNEL.LZ4, HLZ4)" -f $KernelLz4Len)
+Write-Host ("  ipw2200-bss.fw : {0,6} /  262144 bytes (/BOOT/IPW2200.FW)" -f $FwLen)
 
-if ($MbrLen -ne 512)          { throw "mbr.bin must be exactly 512 bytes (got $MbrLen)." }
-if ($Stage2Len -gt 8192)      { throw "stage2.bin exceeds 8192 bytes (got $Stage2Len)." }
-if ($KernelLen -gt 524288)    { throw "kernel.bin exceeds 524288 bytes (got $KernelLen)." }
-if ($KernelLz4Len -gt 311296) { throw "kernel.lz4 exceeds 311296 bytes (got $KernelLz4Len)." }
-if ($FwLen -gt 196608)        { throw "ipw2200-bss.fw exceeds 196608 bytes (got $FwLen)." }
+if ($MbrLen -ne 512)           { throw "mbr.bin must be exactly 512 bytes (got $MbrLen)." }
+if ($Stage2Len -gt 16384)      { throw "stage2.bin exceeds 16384 bytes (got $Stage2Len)." }
+if ($KernelLen -gt 1048576)    { throw "kernel.bin exceeds 1048576 bytes (got $KernelLen)." }
+if ($KernelLz4Len -gt 786432)  { throw "kernel.lz4 exceeds 786432 bytes (got $KernelLz4Len)." }
+if ($FwLen -gt 262144)         { throw "ipw2200-bss.fw exceeds 262144 bytes (got $FwLen)." }
 
-Write-Host "[3/4] Building bootable disk image ($ImagePath)..." -ForegroundColor Cyan
+Write-Host "[3/4] Building bootable FAT32 disk image ($ImagePath)..." -ForegroundColor Cyan
 $MbrBytes    = [System.IO.File]::ReadAllBytes($MbrBin)
 $Stage2Bytes = [System.IO.File]::ReadAllBytes($Stage2Bin)
 $FwBytes     = [System.IO.File]::ReadAllBytes($FwPath)
 
-# Discover local Game Boy ROMs (*.gb in repo root or roms\) — never committed to git!
+if (-not ("HackOSFat32Builder" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+public static class HackOSFat32Builder {
+    private static byte ShortChecksum(byte[] name11) {
+        int sum = 0;
+        for (int i = 0; i < 11; i++) {
+            sum = (((sum & 1) << 7) + ((sum >> 1) & 0x7F) + name11[i]) & 0xFF;
+        }
+        return (byte)sum;
+    }
+
+    private static bool IsStrict83(string name, out byte[] name11) {
+        name11 = new byte[11];
+        for (int i = 0; i < 11; i++) name11[i] = 0x20;
+        if (string.IsNullOrEmpty(name) || name.StartsWith(".") || name.EndsWith(".")) return false;
+        int dot = name.IndexOf('.');
+        string basePart = (dot >= 0) ? name.Substring(0, dot) : name;
+        string extPart = (dot >= 0) ? name.Substring(dot + 1) : "";
+        if (extPart.Contains(".") || basePart.Length == 0 || basePart.Length > 8 || extPart.Length > 3) return false;
+        string valid = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'()-@^_`{}~";
+        string bu = basePart.ToUpperInvariant();
+        string eu = extPart.ToUpperInvariant();
+        for (int i = 0; i < bu.Length; i++) {
+            if (valid.IndexOf(bu[i]) < 0) return false;
+            name11[i] = (byte)bu[i];
+        }
+        for (int i = 0; i < eu.Length; i++) {
+            if (valid.IndexOf(eu[i]) < 0) return false;
+            name11[8 + i] = (byte)eu[i];
+        }
+        return true;
+    }
+
+    private static byte[] MakeUniqueShortName(string name, HashSet<string> used) {
+        byte[] s;
+        if (IsStrict83(name, out s)) {
+            string key = Encoding.ASCII.GetString(s);
+            if (!used.Contains(key)) { used.Add(key); return s; }
+        }
+        int dot = name.LastIndexOf('.');
+        string basePart = (dot > 0) ? name.Substring(0, dot) : name;
+        string extPart = (dot > 0) ? name.Substring(dot + 1) : "";
+        StringBuilder sbBase = new StringBuilder();
+        foreach (char c in basePart.ToUpperInvariant()) {
+            if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') sbBase.Append(c);
+        }
+        StringBuilder sbExt = new StringBuilder();
+        foreach (char c in extPart.ToUpperInvariant()) {
+            if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') sbExt.Append(c);
+            if (sbExt.Length >= 3) break;
+        }
+        string cleanBase = sbBase.Length > 0 ? sbBase.ToString() : "FILE";
+        for (int n = 1; n < 9999; n++) {
+            string tail = "~" + n.ToString();
+            int take = Math.Min(cleanBase.Length, 8 - tail.Length);
+            string cand = cleanBase.Substring(0, take) + tail;
+            byte[] out11 = new byte[11];
+            for (int i = 0; i < 11; i++) out11[i] = 0x20;
+            for (int i = 0; i < cand.Length; i++) out11[i] = (byte)cand[i];
+            for (int i = 0; i < sbExt.Length; i++) out11[8 + i] = (byte)sbExt[i];
+            string key = Encoding.ASCII.GetString(out11);
+            if (!used.Contains(key)) { used.Add(key); return out11; }
+        }
+        throw new InvalidOperationException("Could not generate unique 8.3 name for " + name);
+    }
+
+    private static void WriteDirEntry(List<byte[]> entries, string name, byte attr, uint firstClus, uint fileSize, ushort fDate, ushort fTime, HashSet<string> used, bool forceNoLfn) {
+        byte[] name11;
+        bool needLfn = false;
+        if (forceNoLfn) {
+            name11 = new byte[11];
+            for (int i = 0; i < 11; i++) name11[i] = (i < name.Length) ? (byte)name[i] : (byte)0x20;
+        } else {
+            bool strict = IsStrict83(name, out name11);
+            string key = Encoding.ASCII.GetString(name11);
+            if (strict && !used.Contains(key)) {
+                used.Add(key);
+                needLfn = (name != name.ToUpperInvariant());
+            } else {
+                name11 = MakeUniqueShortName(name, used);
+                needLfn = true;
+            }
+        }
+
+        if (needLfn) {
+            byte csum = ShortChecksum(name11);
+            int lfnCount = (name.Length + 12) / 13;
+            for (int seq = lfnCount; seq >= 1; seq--) {
+                byte[] e = new byte[32];
+                e[0] = (byte)((seq == lfnCount ? 0x40 : 0x00) | seq);
+                e[11] = 0x0F;
+                e[12] = 0x00;
+                e[13] = csum;
+                e[26] = 0; e[27] = 0;
+                int[] pos = new int[] { 1,3,5,7,9,14,16,18,20,22,24,28,30 };
+                int baseIdx = (seq - 1) * 13;
+                for (int k = 0; k < 13; k++) {
+                    int idx = baseIdx + k;
+                    ushort ch;
+                    if (idx < name.Length) ch = (ushort)name[idx];
+                    else if (idx == name.Length) ch = 0x0000;
+                    else ch = 0xFFFF;
+                    e[pos[k]] = (byte)(ch & 0xFF);
+                    e[pos[k] + 1] = (byte)((ch >> 8) & 0xFF);
+                }
+                entries.Add(e);
+            }
+        }
+
+        byte[] se = new byte[32];
+        Array.Copy(name11, 0, se, 0, 11);
+        se[11] = attr;
+        BitConverter.GetBytes(fTime).CopyTo(se, 14);
+        BitConverter.GetBytes(fDate).CopyTo(se, 16);
+        BitConverter.GetBytes(fDate).CopyTo(se, 18);
+        BitConverter.GetBytes((ushort)(firstClus >> 16)).CopyTo(se, 20);
+        BitConverter.GetBytes(fTime).CopyTo(se, 22);
+        BitConverter.GetBytes(fDate).CopyTo(se, 24);
+        BitConverter.GetBytes((ushort)(firstClus & 0xFFFF)).CopyTo(se, 26);
+        BitConverter.GetBytes(fileSize).CopyTo(se, 28);
+        entries.Add(se);
+    }
+
+    public static byte[] Build(
+        byte[] mbr, byte[] stage2, byte[] kernelLz4, byte[] fw,
+        string[] extraNames, byte[][] extraBytes,
+        string[] appNames, byte[][] appBytes,
+        out uint outTotalSectors, out uint outFreeKb
+    ) {
+        const uint partLba = 2048;
+        const uint rsvdSecs = 32;
+        const uint numFats = 2;
+        const uint spc = 1; // 512 B clusters -> >=65525 clusters at 36 MB!
+
+        long dataNeededBytes = kernelLz4.Length + fw.Length + 65536;
+        for (int i = 0; i < extraBytes.Length; i++) dataNeededBytes += ((extraBytes[i].Length + 511) / 512) * 512 + 4096;
+        uint minClus = Math.Max(70536u, (uint)((dataNeededBytes + 511) / 512) + 8192u);
+        uint totalSectors = 73728u; // 36 MB default
+        while (true) {
+            uint partSectors = totalSectors - partLba;
+            uint fatSz = (uint)((partSectors - rsvdSecs + (numFats * 128) - 1) / (128 * spc + numFats));
+            // Compute exact Microsoft fatgen103 FATSz32
+            uint tmpVal1 = partSectors - rsvdSecs;
+            uint tmpVal2 = (256u * spc + numFats) / 2u;
+            fatSz = (tmpVal1 + (tmpVal2 - 1u)) / tmpVal2;
+            uint dataSectors = partSectors - rsvdSecs - (numFats * fatSz);
+            uint countClus = dataSectors / spc;
+            if (countClus >= 65525u && countClus >= minClus) break;
+            totalSectors += 8192u; // grow in 4 MB increments
+        }
+
+        uint pSectors = totalSectors - partLba;
+        uint t1 = pSectors - rsvdSecs;
+        uint t2 = (256u * spc + numFats) / 2u;
+        uint fatSz32 = (t1 + (t2 - 1u)) / t2;
+        uint fatLba = partLba + rsvdSecs;
+        uint dataLba = fatLba + numFats * fatSz32;
+        uint totalClus = (pSectors - rsvdSecs - numFats * fatSz32) / spc;
+
+        byte[] img = new byte[(long)totalSectors * 512L];
+        Array.Copy(mbr, 0, img, 0, 512);
+        // Patch MBR Partition 1 (0x1BE): active, 0x0C, start=2048, count=pSectors
+        img[0x1BE + 0] = 0x80;
+        img[0x1BE + 4] = 0x0C;
+        BitConverter.GetBytes(partLba).CopyTo(img, 0x1BE + 8);
+        BitConverter.GetBytes(pSectors).CopyTo(img, 0x1BE + 12);
+        Array.Copy(stage2, 0, img, 512, stage2.Length);
+
+        // FAT table in RAM (uint32 per cluster)
+        uint[] fat = new uint[fatSz32 * 128u];
+        fat[0] = 0x0FFFFFF8u;
+        fat[1] = 0x0FFFFFFFu;
+        uint nextFreeClus = 2u;
+
+        Func<uint, uint> allocChain = (byteLen) => {
+            uint clusCnt = (byteLen == 0) ? 1u : (uint)((byteLen + (spc * 512u) - 1u) / (spc * 512u));
+            uint first = nextFreeClus;
+            for (uint i = 0; i < clusCnt; i++) {
+                uint c = nextFreeClus++;
+                fat[c] = (i + 1 == clusCnt) ? 0x0FFFFFFFu : (c + 1);
+            }
+            return first;
+        };
+
+        Action<uint, byte[]> writeChain = (firstClus, data) => {
+            uint c = firstClus;
+            int off = 0;
+            while (off < data.Length && c >= 2 && c < 0x0FFFFFF8u) {
+                long lba = dataLba + (long)(c - 2) * spc;
+                int chunk = Math.Min((int)(spc * 512u), data.Length - off);
+                Array.Copy(data, off, img, lba * 512L, chunk);
+                off += chunk;
+                c = fat[c] & 0x0FFFFFFFu;
+            }
+        };
+
+        DateTime now = DateTime.Now;
+        ushort fDate = (ushort)((Math.Max(0, now.Year - 1980) << 9) | (now.Month << 5) | now.Day);
+        ushort fTime = (ushort)((now.Hour << 11) | (now.Minute << 5) | (now.Second / 2));
+
+        // Reserve root cluster (2), /BOOT cluster (3), and /APPS cluster (4)
+        uint rootClus = allocChain(512); // 2
+        uint bootClus = allocChain(512); // 3
+        uint appsClus = allocChain(512); // 4
+
+        // Write /BOOT/KERNEL.LZ4 and /BOOT/IPW2200.FW
+        uint kernClus = allocChain((uint)kernelLz4.Length);
+        writeChain(kernClus, kernelLz4);
+        uint fwClus = allocChain((uint)fw.Length);
+        writeChain(fwClus, fw);
+
+        // Populate /BOOT directory
+        var bootEntries = new List<byte[]>();
+        var bootUsed = new HashSet<string>();
+        WriteDirEntry(bootEntries, ".", 0x10, bootClus, 0, fDate, fTime, bootUsed, true);
+        WriteDirEntry(bootEntries, "..", 0x10, 0, 0, fDate, fTime, bootUsed, true);
+        WriteDirEntry(bootEntries, "KERNEL  LZ4", 0x20, kernClus, (uint)kernelLz4.Length, fDate, fTime, bootUsed, true);
+        WriteDirEntry(bootEntries, "IPW2200 FW ", 0x20, fwClus, (uint)fw.Length, fDate, fTime, bootUsed, true);
+        byte[] bootDirBuf = new byte[Math.Max(512, bootEntries.Count * 32)];
+        for (int i = 0; i < bootEntries.Count; i++) Array.Copy(bootEntries[i], 0, bootDirBuf, i * 32, 32);
+        writeChain(bootClus, bootDirBuf);
+
+        // Populate /APPS directory (evicted Ring-3 system apps + optional NetSurf)
+        var appEntries = new List<byte[]>();
+        var appUsed = new HashSet<string>();
+        WriteDirEntry(appEntries, ".", 0x10, appsClus, 0, fDate, fTime, appUsed, true);
+        WriteDirEntry(appEntries, "..", 0x10, 0, 0, fDate, fTime, appUsed, true);
+        for (int i = 0; i < appNames.Length; i++) {
+            byte[] data = appBytes[i];
+            uint fc = data.Length > 0 ? allocChain((uint)data.Length) : 0u;
+            if (data.Length > 0) writeChain(fc, data);
+            WriteDirEntry(appEntries, appNames[i], 0x20, fc, (uint)data.Length, fDate, fTime, appUsed, false);
+        }
+        byte[] appDirBuf = new byte[Math.Max(512, appEntries.Count * 32)];
+        for (int i = 0; i < appEntries.Count; i++) Array.Copy(appEntries[i], 0, appDirBuf, i * 32, 32);
+        uint appsNeededClus = (uint)((appDirBuf.Length + (spc * 512) - 1) / (spc * 512));
+        uint curAc = appsClus;
+        for (uint k = 1; k < appsNeededClus; k++) {
+            uint nc = nextFreeClus++;
+            fat[curAc] = nc;
+            fat[nc] = 0x0FFFFFFFu;
+            curAc = nc;
+        }
+        writeChain(appsClus, appDirBuf);
+
+        // Populate root directory
+        var rootEntries = new List<byte[]>();
+        var rootUsed = new HashSet<string>();
+        // Volume label entry
+        byte[] volEnt = new byte[32];
+        byte[] lbl = Encoding.ASCII.GetBytes("HACKOS     ");
+        Array.Copy(lbl, 0, volEnt, 0, 11);
+        volEnt[11] = 0x08;
+        rootEntries.Add(volEnt);
+        WriteDirEntry(rootEntries, "BOOT", 0x10, bootClus, 0, fDate, fTime, rootUsed, true);
+        WriteDirEntry(rootEntries, "APPS", 0x10, appsClus, 0, fDate, fTime, rootUsed, true);
+
+        for (int i = 0; i < extraNames.Length; i++) {
+            byte[] data = extraBytes[i];
+            uint fc = data.Length > 0 ? allocChain((uint)data.Length) : 0u;
+            if (data.Length > 0) writeChain(fc, data);
+            WriteDirEntry(rootEntries, extraNames[i], 0x20, fc, (uint)data.Length, fDate, fTime, rootUsed, false);
+        }
+
+        // Write root directory (allocate extra clusters if >16 entries)
+        int rootBytesLen = rootEntries.Count * 32;
+        byte[] rootBuf = new byte[rootBytesLen];
+        for (int i = 0; i < rootEntries.Count; i++) Array.Copy(rootEntries[i], 0, rootBuf, i * 32, 32);
+        uint rootNeededClus = (uint)((rootBytesLen + (spc * 512) - 1) / (spc * 512));
+        uint curRc = rootClus;
+        for (uint k = 1; k < rootNeededClus; k++) {
+            uint nc = nextFreeClus++;
+            fat[curRc] = nc;
+            fat[nc] = 0x0FFFFFFFu;
+            curRc = nc;
+        }
+        writeChain(rootClus, rootBuf);
+
+        // Build FAT32 BPB at LBA partLba (and backup at partLba + 6)
+        byte[] bpb = new byte[512];
+        bpb[0] = 0xEB; bpb[1] = 0x58; bpb[2] = 0x90;
+        Array.Copy(Encoding.ASCII.GetBytes("HACKOS19"), 0, bpb, 3, 8);
+        BitConverter.GetBytes((ushort)512).CopyTo(bpb, 11);
+        bpb[13] = (byte)spc;
+        BitConverter.GetBytes((ushort)rsvdSecs).CopyTo(bpb, 14);
+        bpb[16] = (byte)numFats;
+        bpb[21] = 0xF8;
+        BitConverter.GetBytes((ushort)63).CopyTo(bpb, 24);
+        BitConverter.GetBytes((ushort)255).CopyTo(bpb, 26);
+        BitConverter.GetBytes(partLba).CopyTo(bpb, 28);
+        BitConverter.GetBytes(pSectors).CopyTo(bpb, 32);
+        BitConverter.GetBytes(fatSz32).CopyTo(bpb, 36);
+        BitConverter.GetBytes(rootClus).CopyTo(bpb, 44);
+        BitConverter.GetBytes((ushort)1).CopyTo(bpb, 48); // FSInfo
+        BitConverter.GetBytes((ushort)6).CopyTo(bpb, 50); // Backup boot
+        bpb[64] = 0x80;
+        bpb[66] = 0x29;
+        BitConverter.GetBytes(0x4841434Bu).CopyTo(bpb, 67); // VolID
+        Array.Copy(Encoding.ASCII.GetBytes("HACKOS     "), 0, bpb, 71, 11);
+        Array.Copy(Encoding.ASCII.GetBytes("FAT32   "), 0, bpb, 82, 8);
+        bpb[510] = 0x55; bpb[511] = 0xAA;
+
+        Array.Copy(bpb, 0, img, (long)partLba * 512L, 512);
+        Array.Copy(bpb, 0, img, (long)(partLba + 6) * 512L, 512);
+
+        // FSInfo at partLba + 1 (and backup at partLba + 7)
+        uint freeClus = (totalClus >= (nextFreeClus - 2u)) ? (totalClus - (nextFreeClus - 2u)) : 0u;
+        byte[] fsi = new byte[512];
+        BitConverter.GetBytes(0x41615252u).CopyTo(fsi, 0);
+        BitConverter.GetBytes(0x61417272u).CopyTo(fsi, 484);
+        BitConverter.GetBytes(freeClus).CopyTo(fsi, 488);
+        BitConverter.GetBytes(nextFreeClus).CopyTo(fsi, 492);
+        BitConverter.GetBytes(0xAA550000u).CopyTo(fsi, 508);
+        Array.Copy(fsi, 0, img, (long)(partLba + 1) * 512L, 512);
+        Array.Copy(fsi, 0, img, (long)(partLba + 7) * 512L, 512);
+
+        // Write FAT1 & FAT2
+        int fatBytes = (int)(fatSz32 * 512u);
+        byte[] fatRaw = new byte[fatBytes];
+        Buffer.BlockCopy(fat, 0, fatRaw, 0, fatBytes);
+        Array.Copy(fatRaw, 0, img, (long)fatLba * 512L, fatBytes);
+        Array.Copy(fatRaw, 0, img, (long)(fatLba + fatSz32) * 512L, fatBytes);
+
+        outTotalSectors = totalSectors;
+        outFreeKb = (freeClus * spc) / 2u;
+        return img;
+    }
+}
+"@
+}
+
+# Collect seed files + local Game Boy ROMs (*.gb in repo root or roms\) — never committed to git!
+$SeedWelcome = "Welcome to HackOS v0.20 (FAT32 + Paging + Ring 3 + KVMM + DMA)!`nYour files, Wi-Fi config, Wacom calibration,`nCalendar events, and Notes persist across reboots.`n"
+$SeedIndex = "<html><head><title>HackOS Home</title></head><body><h1>HackOS v0.20 Local Web</h1><hr><p>Loaded directly from <b>FAT32</b>!</p></body></html>"
+$ExtraNames = New-Object System.Collections.Generic.List[string]
+$ExtraBytes = New-Object System.Collections.Generic.List[byte[]]
+$ExtraNames.Add("welcome.txt"); $ExtraBytes.Add([System.Text.Encoding]::ASCII.GetBytes($SeedWelcome))
+$ExtraNames.Add("index.htm");   $ExtraBytes.Add([System.Text.Encoding]::ASCII.GetBytes($SeedIndex))
+
+# Build/bundle evicted Ring-3 system apps (/APPS/*.hpk)
+$AppNames = New-Object System.Collections.Generic.List[string]
+$AppBytes = New-Object System.Collections.Generic.List[byte[]]
+$SysAppsDir = Join-Path $BuildDir "sysapps"
+New-Item -ItemType Directory -Force -Path $SysAppsDir | Out-Null
+$RepoDir = Join-Path $BuildDir "repo"
+$PyExe = (Get-Command python -ErrorAction SilentlyContinue).Source
+if ($PyExe) {
+    foreach ($sa in @("hackdoom", "paint95")) {
+        $saRecipe = Join-Path $RootDir "packages\$sa\pkg.json"
+        if (Test-Path $saRecipe) {
+            & $PyExe (Join-Path $RootDir "tools\build_repo.py") --only $sa | Out-Null
+            $saHpk = Join-Path $RepoDir "$sa.hpk"
+            if (Test-Path $saHpk) {
+                Copy-Item -Force $saHpk (Join-Path $SysAppsDir "$sa.hpk")
+            }
+        }
+    }
+}
+foreach ($hpk in (Get-ChildItem -Path $SysAppsDir -Filter "*.hpk" -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+    $AppNames.Add($hpk.Name)
+    $AppBytes.Add([System.IO.File]::ReadAllBytes($hpk.FullName))
+}
+$NsHpk = Join-Path $RepoDir "netsurf.hpk"
+if ((Test-Path $NsHpk) -and (-not $AppNames.Contains("netsurf.hpk"))) {
+    $AppNames.Add("netsurf.hpk")
+    $AppBytes.Add([System.IO.File]::ReadAllBytes($NsHpk))
+}
+
 $RomFiles = @()
 $RomFiles += Get-ChildItem -Path $RootDir -Filter "*.gb" -File -ErrorAction SilentlyContinue
 $RomsDir = Join-Path $RootDir "roms"
@@ -296,94 +667,29 @@ if (Test-Path $RomsDir) {
     $RomFiles += Get-ChildItem -Path $RomsDir -Filter "*.gb" -File -ErrorAction SilentlyContinue
 }
 $RomFiles = @($RomFiles | Sort-Object Name)
-
-$TotalSectors = 2880   # default 1.44 MB image
-$FsEntries = @()
-$FsNextFree = 1033
-
-if ($RomFiles.Count -gt 0) {
-    $SeedWelcome = "Welcome to HackOS v0.18 (HackFS v1)!`nYour files, Wi-Fi config, Wacom calibration,`nCalendar events, and Notes persist across reboots.`n"
-    $SeedIndex = "<html><head><title>HackFS Home</title></head><body><h1>HackOS Local Web</h1><hr><p>Loaded directly from <b>HackFS v1</b>!</p></body></html>"
-    $FsEntries += [PSCustomObject]@{ Name = "welcome.txt"; Bytes = [System.Text.Encoding]::ASCII.GetBytes($SeedWelcome); Flags = 1 }
-    $FsEntries += [PSCustomObject]@{ Name = "index.htm";   Bytes = [System.Text.Encoding]::ASCII.GetBytes($SeedIndex);   Flags = 1 }
-
-    $UsedNames = @{}
-    foreach ($rf in $RomFiles) {
-        $stem = [System.IO.Path]::GetFileNameWithoutExtension($rf.Name)
-        $stem = $stem.Replace("'", "")
-        $stem = [regex]::Replace($stem, "[^a-zA-Z0-9_-]", "_")
-        $stem = [regex]::Replace($stem, "_+", "_").Trim("_").ToLowerInvariant()
-        if ([string]::IsNullOrWhiteSpace($stem)) { $stem = "game" }
-        if ($stem.Length -gt 27) { $stem = $stem.Substring(0, 27).TrimEnd("_") }
-        $fsName = "$stem.gb"
-        $dup = 1
-        while ($UsedNames.ContainsKey($fsName)) {
-            $sfx = "_$dup"
-            $baseLen = [Math]::Min($stem.Length, 27 - $sfx.Length)
-            $fsName = $stem.Substring(0, $baseLen) + $sfx + ".gb"
-            $dup++
-        }
-        $UsedNames[$fsName] = $true
-        $FsEntries += [PSCustomObject]@{ Name = $fsName; Bytes = [System.IO.File]::ReadAllBytes($rf.FullName); Flags = 1; Src = $rf.Name }
-    }
-
-    # Compute 8-sector (4 KB) aligned allocations starting at LBA 1033
-    foreach ($ent in $FsEntries) {
-        $secs = [int][Math]::Ceiling($ent.Bytes.Length / 512.0)
-        if ($secs -lt 1) { $secs = 1 }
-        $alloc = ($secs + 7) -band (-bnot 7)
-        $ent | Add-Member -NotePropertyName StartLba -NotePropertyValue $FsNextFree
-        $ent | Add-Member -NotePropertyName AllocSects -NotePropertyValue $alloc
-        $FsNextFree += $alloc
-    }
-
-    # Guarantee at least 512 free sectors (256 KB) for .sav files & hpkg installs
-    $MinTotalSectors = $FsNextFree + 512
-    if ($MinTotalSectors -gt $TotalSectors) {
-        # Expand in 1 MB (2048-sector) increments
-        $TotalSectors = [int][Math]::Ceiling($MinTotalSectors / 2048.0) * 2048
-    }
+foreach ($rf in $RomFiles) {
+    $ExtraNames.Add($rf.Name)
+    $ExtraBytes.Add([System.IO.File]::ReadAllBytes($rf.FullName))
 }
 
-$TotalSize = $TotalSectors * 512
-$ImgBytes  = New-Object byte[] $TotalSize
+[uint32]$TotalSectors = 0
+[uint32]$FreeKb = 0
+$ImgBytes = [HackOSFat32Builder]::Build(
+    $MbrBytes, $Stage2Bytes, $KernelLz4Bytes, $FwBytes,
+    $ExtraNames.ToArray(), $ExtraBytes.ToArray(),
+    $AppNames.ToArray(), $AppBytes.ToArray(),
+    [ref]$TotalSectors, [ref]$FreeKb
+)
+$TotalSize = $ImgBytes.LongLength
 
-# LBA 0: MBR (512B), LBA 1..16: Stage 2 (8KB), LBA 17..624: HLZ4 Kernel (304KB), LBA 625..1008: FW (192KB)
-[Array]::Copy($MbrBytes,       0, $ImgBytes, 0,             $MbrBytes.Length)
-[Array]::Copy($Stage2Bytes,    0, $ImgBytes, 512,           $Stage2Bytes.Length)
-[Array]::Copy($KernelLz4Bytes, 0, $ImgBytes, 17 * 512,      $KernelLz4Bytes.Length)
-[Array]::Copy($FwBytes,        0, $ImgBytes, 625 * 512,     $FwBytes.Length)
-
-if ($FsEntries.Count -gt 0) {
-    $SbOff = 1024 * 512
-    [Array]::Copy([System.Text.Encoding]::ASCII.GetBytes("HACKFS01"), 0, $ImgBytes, $SbOff + 0, 8)
-    [Array]::Copy([BitConverter]::GetBytes([uint32]1),               0, $ImgBytes, $SbOff + 8, 4)
-    [Array]::Copy([BitConverter]::GetBytes([uint32]$TotalSectors),   0, $ImgBytes, $SbOff + 12, 4)
-    [Array]::Copy([BitConverter]::GetBytes([uint32]$FsNextFree),     0, $ImgBytes, $SbOff + 16, 4)
-    [Array]::Copy([BitConverter]::GetBytes([uint32]$FsEntries.Count),0, $ImgBytes, $SbOff + 20, 4)
-
-    $Now = Get-Date
-    $PackedDate = ([uint32]$Now.Year -shl 16) -bor ([uint32]$Now.Month -shl 8) -bor [uint32]$Now.Day
-    $DirOff = 1025 * 512
-    for ($i = 0; $i -lt $FsEntries.Count; $i++) {
-        $ent = $FsEntries[$i]
-        $eOff = $DirOff + ($i * 64)
-        $nameBytes = [System.Text.Encoding]::ASCII.GetBytes($ent.Name)
-        [Array]::Copy($nameBytes, 0, $ImgBytes, $eOff + 0, [Math]::Min($nameBytes.Length, 31))
-        $ImgBytes[$eOff + 32] = [byte]$ent.Flags
-        [Array]::Copy([BitConverter]::GetBytes([uint32]$ent.Bytes.Length), 0, $ImgBytes, $eOff + 36, 4)
-        [Array]::Copy([BitConverter]::GetBytes([uint32]$ent.StartLba),     0, $ImgBytes, $eOff + 40, 4)
-        [Array]::Copy([BitConverter]::GetBytes([uint32]$ent.AllocSects),   0, $ImgBytes, $eOff + 44, 4)
-        [Array]::Copy([BitConverter]::GetBytes($PackedDate),               0, $ImgBytes, $eOff + 48, 4)
-        [Array]::Copy($ent.Bytes, 0, $ImgBytes, $ent.StartLba * 512, $ent.Bytes.Length)
-    }
-
-    $FreeKb = [int](($TotalSectors - $FsNextFree) / 2)
-    Write-Host "  HackFS v1 pre-populated with $($RomFiles.Count) local .gb ROM(s) ($FreeKb KB free):" -ForegroundColor Yellow
-    foreach ($ent in $FsEntries) {
-        if ($ent.Name.EndsWith(".gb")) {
-            Write-Host ("    - {0,-31} {1,7} B  @ LBA {2}" -f $ent.Name, $ent.Bytes.Length, $ent.StartLba) -ForegroundColor Yellow
-        }
+Write-Host "  FAT32 volume: $([Math]::Round($TotalSize / 1MB, 1)) MB ($FreeKb KB free), Partition 1 @ LBA 2048" -ForegroundColor Yellow
+if ($AppNames.Count -gt 0) {
+    Write-Host "  Pre-populated /APPS/ with $($AppNames.Count) Ring-3 system app(s): $($AppNames -join ', ')" -ForegroundColor Yellow
+}
+if ($RomFiles.Count -gt 0) {
+    Write-Host "  Pre-populated with $($RomFiles.Count) local .gb ROM(s) (with VFAT LFN):" -ForegroundColor Yellow
+    foreach ($rf in $RomFiles) {
+        Write-Host ("    - {0,-44} {1,7} B" -f $rf.Name, $rf.Length) -ForegroundColor Yellow
     }
 }
 

@@ -1,6 +1,7 @@
 /*
- * HackOS 95 - HackABI v1 C SDK Header
+ * HackOS 95 - HackABI v2 C SDK Header
  * Compatible with 32-bit cdecl compilers (i686-elf-gcc / gcc -m32 / clang).
+ * Backward-compatible superset of HackABI v1 (entries 0..42 unchanged).
  */
 #ifndef HACKOS_ABI_H
 #define HACKOS_ABI_H
@@ -8,8 +9,46 @@
 #include <stdint.h>
 
 #define HACK_ABI_MAGIC   0x49424148u  /* "HABI" */
-#define HACK_ABI_VERSION 1u
-#define HACK_ABI_COUNT   43u
+#define HACK_ABI_VERSION 2u
+#define HACK_ABI_COUNT   60u
+
+/* Mouse/button flags passed in HackAppVTable.on_click(..., buttons) */
+#define BTN_LEFT         1u
+#define BTN_RIGHT        2u
+#define BTN_DRAG         4u
+#define BTN_UP           8u
+#define BTN_MOVE         16u
+
+/* Cursor shapes for abi->ui_set_cursor(cursor_id) */
+#define CURSOR_ARROW     0u
+#define CURSOR_HAND      1u
+#define CURSOR_IBEAM     2u
+#define CURSOR_WAIT      3u
+
+/* HackHttpReq / HackHttpResp for abi->http_request (entry 52) */
+#define HTTP_F_NO_REDIRECT  1u
+#define HTTP_F_NO_PROGRESS  2u
+
+typedef struct {
+    const char *method;             /* "GET", "POST", "HEAD" (NULL -> "GET") */
+    const char *url;                /* http:// or https:// URL */
+    const char *req_headers;        /* optional extra "Key: Val\r\n" lines */
+    const void *req_body;           /* optional request body (POST/PUT) */
+    uint32_t    req_body_len;
+    uint32_t    flags;              /* HTTP_F_* */
+} HackHttpReq;
+
+typedef struct {
+    int         status;             /* HTTP status code (e.g. 200, 404) */
+    void       *body_buf;           /* caller-provided body buffer */
+    uint32_t    body_cap;           /* capacity of body_buf */
+    uint32_t    body_len;           /* actual bytes written into body_buf */
+    char        content_type[64];   /* parsed Content-Type (NUL-terminated) */
+    char        location[256];      /* parsed Location header if present */
+    char       *resp_headers_buf;   /* optional raw response headers buffer */
+    uint32_t    resp_headers_cap;
+    uint32_t    resp_headers_len;
+} HackHttpResp;
 
 /* audio_ctl commands (HackABI entry 42) */
 #define AUDIO_CTL_STOP          0u
@@ -179,6 +218,38 @@ typedef struct {
                                void *ctx);                                   /* 40 */
     int      (*audio_pull_pcm)(int16_t *dst_stereo, uint32_t frames);        /* 41 */
     int      (*audio_ctl)(uint32_t cmd, uint32_t arg1, void *arg2);          /* 42 */
+
+    /* --- HackABI v2 (entries 43..59, appended) --- */
+    /* Directories */
+    int      (*fs_chdir)(const char *path);                                  /* 43 */
+    int      (*fs_mkdir)(const char *path);                                  /* 44 */
+    int      (*fs_getcwd)(char *buf, uint32_t max_len);                      /* 45 */
+    int      (*fs_rmdir)(const char *path);                                  /* 46 */
+
+    /* Multi-Socket TCP/IP & DNS */
+    int      (*net_resolve)(const char *host, uint32_t *out_ip_be);          /* 47 */
+    int      (*sock_connect)(uint32_t ip_be, uint32_t port);                 /* 48 */
+    int      (*sock_send)(int fd, const void *buf, uint32_t len);            /* 49 */
+    int      (*sock_recv)(int fd, void *buf, uint32_t max_len,
+                          uint32_t timeout_ms);                              /* 50 */
+    int      (*sock_close)(int fd);                                          /* 51 */
+
+    /* Full HTTP/HTTPS (GET/POST/HEAD, headers, redirects) */
+    int      (*http_request)(const HackHttpReq *req, HackHttpResp *resp);    /* 52 */
+
+    /* Shared OS Progress Bar Module */
+    void     (*progress_begin)(const char *title, const char *detail,
+                               uint32_t total);                              /* 53 */
+    void     (*progress_update)(uint32_t current, uint32_t total,
+                                const char *detail);                         /* 54 */
+    void     (*progress_end)(void);                                          /* 55 */
+    void     (*ui_draw_progress)(int x, int y, int w, int h, uint32_t cur,
+                                 uint32_t total, const char *label);         /* 56 */
+
+    /* Scheduler, Cursor & Raw Keyboard State */
+    void     (*sched_yield)(void);                                           /* 57 */
+    void     (*ui_set_cursor)(uint32_t cursor_id);                           /* 58 */
+    int      (*key_is_down)(uint32_t scancode);                              /* 59 */
 } HackABI;
 
 /* Package entry points */

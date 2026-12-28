@@ -45,12 +45,12 @@ app_main:
     add esp, 8
 
 .t1:
-    ; Test 1: HABI header / version / count
+    ; Test 1: HABI header / version / count (accepts v1+ and v2+)
     cmp dword [esi + ABI_MAGIC], HABI_MAGIC
     jne .t1_fail
-    cmp word [esi + ABI_VER], HABI_VERSION
-    jne .t1_fail
-    cmp word [esi + ABI_CNT], HABI_COUNT
+    cmp word [esi + ABI_VER], 1
+    jb .t1_fail
+    cmp word [esi + ABI_CNT], 43
     jb .t1_fail
     inc edi
     lea eax, [ebx + str_t1_ok]
@@ -276,7 +276,7 @@ app_main:
     push eax
     call [esi + ABI_TERM_PRINT]
     add esp, 8
-    jmp .summary
+    jmp .t7
 .t6_fail:
     lea eax, [ebx + str_t6_fail]
     push TCOL_RED
@@ -284,8 +284,74 @@ app_main:
     call [esi + ABI_TERM_PRINT]
     add esp, 8
 
+.t7:
+    ; Test 7: HackABI v2 features (dirs, progress bar, yield, cursor, key_is_down)
+    cmp word [esi + ABI_VER], 2
+    jb .t7_fail
+    cmp word [esi + ABI_CNT], 60
+    jb .t7_fail
+    lea eax, [ebx + str_v2_dir]
+    push eax
+    call [esi + ABI_FS_MKDIR]
+    add esp, 4
+    lea eax, [ebx + str_v2_dir]
+    push eax
+    call [esi + ABI_FS_CHDIR]
+    add esp, 4
+    test eax, eax
+    jnz .t7_fail
+    lea eax, [esp + 32]
+    push 32
+    push eax
+    call [esi + ABI_FS_GETCWD]
+    add esp, 8
+    test eax, eax
+    jle .t7_fail
+    lea eax, [ebx + str_v2_root]
+    push eax
+    call [esi + ABI_FS_CHDIR]
+    add esp, 4
+    lea eax, [ebx + str_v2_dir]
+    push eax
+    call [esi + ABI_FS_RMDIR]
+    add esp, 4
+    ; Progress bar + yield + cursor + key_is_down smoke test
+    push 100
+    lea eax, [ebx + str_v2_pd]
+    push eax
+    lea eax, [ebx + str_v2_pt]
+    push eax
+    call [esi + ABI_PROGRESS_BEGIN]
+    add esp, 12
+    push 0
+    push 100
+    push 50
+    call [esi + ABI_PROGRESS_UPDATE]
+    add esp, 12
+    call [esi + ABI_PROGRESS_END]
+    call [esi + ABI_SCHED_YIELD]
+    push CURSOR_ARROW
+    call [esi + ABI_UI_SET_CURSOR]
+    add esp, 4
+    push 0x1E
+    call [esi + ABI_KEY_IS_DOWN]
+    add esp, 4
+    inc edi
+    lea eax, [ebx + str_t7_ok]
+    push TCOL_GREEN
+    push eax
+    call [esi + ABI_TERM_PRINT]
+    add esp, 8
+    jmp .summary
+.t7_fail:
+    lea eax, [ebx + str_t7_fail]
+    push TCOL_RED
+    push eax
+    call [esi + ABI_TERM_PRINT]
+    add esp, 8
+
 .summary:
-    cmp edi, 6
+    cmp edi, 7
     jne .sum_fail
     lea eax, [ebx + str_pass]
     push TCOL_GREEN
@@ -310,21 +376,27 @@ app_main:
     pop ebp
     ret
 
-str_banner:   db "=== HackOS abi_bench v1.0 (HXA1) ===", 0
-str_t1_ok:    db "[PASS] 1/6 HackABI header & version", 0
-str_t1_fail:  db "[FAIL] 1/6 HackABI header & version", 0
-str_t2_ok:    db "[PASS] 2/6 Heap alloc/realloc/free (0 leak)", 0
-str_t2_fail:  db "[FAIL] 2/6 Heap alloc/realloc/free", 0
-str_t3_ok:    db "[PASS] 3/6 HackFS write/stat/read/delete", 0
-str_t3_fail:  db "[FAIL] 3/6 HackFS write/stat/read/delete", 0
-str_t4_ok:    db "[PASS] 4/6 SHA-256('abc') NIST vector", 0
-str_t4_fail:  db "[FAIL] 4/6 SHA-256('abc') NIST vector", 0
-str_t5_ok:    db "[PASS] 5/6 RTC & monotonic ticks_ms", 0
-str_t5_fail:  db "[FAIL] 5/6 RTC & monotonic ticks_ms", 0
-str_t6_ok:    db "[PASS] 6/6 OS clipboard round-trip", 0
-str_t6_fail:  db "[FAIL] 6/6 OS clipboard round-trip", 0
-str_pass:     db "ABI_BENCH: 6/6 PASSED", 0
+str_banner:   db "=== HackOS abi_bench v2.0 (HXA1) ===", 0
+str_t1_ok:    db "[PASS] 1/7 HackABI header & version", 0
+str_t1_fail:  db "[FAIL] 1/7 HackABI header & version", 0
+str_t2_ok:    db "[PASS] 2/7 Heap alloc/realloc/free (0 leak)", 0
+str_t2_fail:  db "[FAIL] 2/7 Heap alloc/realloc/free", 0
+str_t3_ok:    db "[PASS] 3/7 HackFS write/stat/read/delete", 0
+str_t3_fail:  db "[FAIL] 3/7 HackFS write/stat/read/delete", 0
+str_t4_ok:    db "[PASS] 4/7 SHA-256('abc') NIST vector", 0
+str_t4_fail:  db "[FAIL] 4/7 SHA-256('abc') NIST vector", 0
+str_t5_ok:    db "[PASS] 5/7 RTC & monotonic ticks_ms", 0
+str_t5_fail:  db "[FAIL] 5/7 RTC & monotonic ticks_ms", 0
+str_t6_ok:    db "[PASS] 6/7 OS clipboard round-trip", 0
+str_t6_fail:  db "[FAIL] 6/7 OS clipboard round-trip", 0
+str_t7_ok:    db "[PASS] 7/7 HackABI v2 dirs/progress/yield/kbd", 0
+str_t7_fail:  db "[FAIL] 7/7 HackABI v2 dirs/progress/yield/kbd", 0
+str_pass:     db "ABI_BENCH: 7/7 PASSED", 0
 str_fail:     db "ABI_BENCH: FAILED", 0
+str_v2_dir:   db "_abiv2", 0
+str_v2_root:  db "/", 0
+str_v2_pt:    db "ABI v2 Progress Test", 0
+str_v2_pd:    db "Verifying shared transfer progress card...", 0
 str_fs_name:  db "_bench.tmp", 0
 str_fs_data:  db "HackOS-ABI-Test!", 0
 str_abc:      db "abc", 0

@@ -1,0 +1,111 @@
+/*
+ * HackOS 95 - NetSurf 3.11 Frontend Internal Header
+ */
+#ifndef HACKOS_NETSURF_H
+#define HACKOS_NETSURF_H
+
+#include "hacklibc.h"
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+
+#include "utils/errors.h"
+#include "utils/nsurl.h"
+#include "netsurf/types.h"
+#include "netsurf/plotters.h"
+#include "netsurf/plot_style.h"
+#include "netsurf/bitmap.h"
+#include "netsurf/layout.h"
+#include "netsurf/window.h"
+#include "netsurf/mouse.h"
+#include "netsurf/keypress.h"
+#include "netsurf/misc.h"
+#include "netsurf/fetch.h"
+#include "netsurf/clipboard.h"
+#include "netsurf/browser_window.h"
+
+/* UI chrome geometry */
+#define NS_TOPBAR_H     32
+#define NS_STATUS_H     22
+#define NS_SCROLLBAR_W  14
+
+#define NS_URL_MAX      512
+#define NS_TITLE_MAX    128
+#define NS_STATUS_MAX   128
+
+/* Software ARGB32 canvas with clip rectangle */
+typedef struct {
+    uint32_t *pixels;
+    int       width;
+    int       height;
+    int       stride; /* in uint32_t pixels */
+    struct rect clip;
+} HackCanvas;
+
+/* Native NetSurf bitmap (BITMAP_LAYOUT_B8G8R8A8 -> LE uint32_t 0xAARRGGBB) */
+typedef struct HackBitmap {
+    int       width;
+    int       height;
+    bool      opaque;
+    uint32_t *pixels;
+} HackBitmap;
+
+/* Per-window state for NetSurf */
+struct gui_window {
+    struct browser_window *bw;
+    int  scroll_x;
+    int  scroll_y;
+    int  content_w;
+    int  content_h;
+    int  view_w;
+    int  view_h;
+    bool dirty;
+    bool throbber;
+    char title[NS_TITLE_MAX];
+    char url[NS_URL_MAX];
+    char status[NS_STATUS_MAX];
+};
+
+typedef struct {
+    uint32_t slot_id;
+    struct gui_window *gw;
+    uint32_t *fb;
+    int fb_w;
+    int fb_h;
+    int last_cw;
+    int last_ch;
+
+    /* URL bar editing state */
+    char url_edit[NS_URL_MAX];
+    int  url_len;
+    bool url_focused;
+
+    /* Scrollbar drag state */
+    bool sb_dragging;
+    int  sb_drag_off_y;
+
+    /* Pointer tracking */
+    int  last_vx;
+    int  last_vy;
+    bool mouse_down;
+} HackNSApp;
+
+extern HackNSApp *g_ns_app;
+
+/* Plotters, bitmap & font layout tables (hackos_plotters.c) */
+extern const struct plotter_table hackos_plotters;
+extern struct gui_bitmap_table hackos_bitmap_table;
+extern struct gui_layout_table hackos_layout_table;
+
+/* Custom HackABI v2 HTTP/HTTPS fetcher (hackos_fetcher.c) */
+nserror hackos_http_fetcher_register(void);
+
+/* stb_image PNG/JPEG content handlers (hackos_stb_image.c) */
+nserror hackos_stb_image_register(void);
+
+/* Inline color helper: NetSurf colour is 0x00BBGGRR -> HackOS 0xAARRGGBB */
+static inline uint32_t ns_col_to_argb(colour c) {
+    return 0xFF000000u | colour_rb_swap(c & 0x00FFFFFFu);
+}
+
+#endif /* HACKOS_NETSURF_H */

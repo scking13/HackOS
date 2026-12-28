@@ -8,6 +8,12 @@
 
 ATA_CMD_READ_PIO    equ 0x20
 ATA_CMD_WRITE_PIO   equ 0x30
+ATA_CMD_READ_EXT    equ 0x24
+ATA_CMD_WRITE_EXT   equ 0x34
+ATA_CMD_READ_DMA    equ 0xC8
+ATA_CMD_WRITE_DMA   equ 0xCA
+ATA_CMD_READ_DMA_EX equ 0x25
+ATA_CMD_WRITE_DMA_EX equ 0x35
 ATA_CMD_CACHE_FLUSH equ 0xE7
 ATA_CMD_IDENTIFY    equ 0xEC
 
@@ -62,7 +68,61 @@ ata_init:
     je .done
     xor eax, eax
     call ata_select_drive
+    call ata_dma_init
 
+.done:
+    popad
+    ret
+
+; ata_dma_init: discovers PCI IDE Bus Master BAR4 (class=0x01, subclass=0x01)
+ata_dma_init:
+    pushad
+    mov word [ata_bm_base], 0
+    mov byte [ata_dma_active], 0
+    mov ecx, [pci_count]
+    test ecx, ecx
+    jz .done
+    mov esi, PCI_TABLE_ADDR
+.pl:
+    cmp byte [esi + PE_CLASS], 0x01
+    jne .nx
+    cmp byte [esi + PE_SUBCLASS], 0x01
+    jne .nx
+    ; Read PCI BAR4 (offset 0x20)
+    mov bl, [esi + PE_BUS]
+    mov bh, [esi + PE_SLOT]
+    push ecx
+    mov cl, [esi + PE_FUNC]
+    mov ch, 0x20
+    call pci_read_dword
+    pop ecx
+    test al, 1                          ; I/O space BAR?
+    jz .nx
+    and eax, 0xFFFC
+    test ax, ax
+    jz .nx
+    push eax
+    push ecx
+    mov bl, [esi + PE_BUS]
+    mov bh, [esi + PE_SLOT]
+    mov cl, [esi + PE_FUNC]
+    call pci_enable_io_mem_bm
+    pop ecx
+    pop eax
+    ; Secondary channel uses BAR4 + 8
+    cmp word [ata_base], 0x0170
+    jne .bm_ok
+    add ax, 8
+.bm_ok:
+    mov [ata_bm_base], ax
+    cmp byte [ata_dma_cap], 1
+    jne .done
+    mov byte [ata_dma_active], 1
+    jmp .done
+.nx:
+    add esi, PCI_ENTRY_SZ
+    dec ecx
+    jnz .pl
 .done:
     popad
     ret
@@ -247,6 +307,29 @@ ata_try_drive:
     test eax, eax
     jz .fail
     mov [ata_sectors], eax
+
+    ; Check LBA48 support (word 83 bit 10 = byte offset 166)
+    mov byte [ata_lba48_active], 0
+    test word [ata_id_buf + 166], 0x0400
+    jz .no_lba48
+    mov eax, [ata_id_buf + 200]         ; words 100..101 (low 32 bits)
+    mov edx, [ata_id_buf + 204]         ; words 102..103 (high 32 bits)
+    test edx, edx
+    jz .l48_ok
+    mov eax, 0xFFFFFFFF                 ; clamp >2 TB to 32-bit sector count
+.l48_ok:
+    test eax, eax
+    jz .no_lba48
+    mov [ata_sectors], eax
+    mov byte [ata_lba48_active], 1
+.no_lba48:
+    ; Check DMA support (word 49 bit 8 = byte offset 98)
+    mov byte [ata_dma_cap], 0
+    test word [ata_id_buf + 98], 0x0100
+    jz .no_dma_cap
+    mov byte [ata_dma_cap], 1
+.no_dma_cap:
+    mov eax, [ata_sectors]
     shr eax, 11                         ; / 2048 -> MB
     mov [ata_size_mb], eax
 
@@ -377,8 +460,212 @@ ata_wait_bsy:
     ret
 
 ; ----------------------------------------------------------------------------
-; ata_read_sectors: reads ECX sectors starting at LBA28 EAX -> EDI
-; Output: CF=1 on success, CF=0 on error/no drive
+; ata_rw_dma: PCI Bus Master DMA chunked transfer (<= 128 sectors / 64 KB)
+;   EAX = LBA, ECX = count (1..128), ESI/EDI = caller buf, DL = 0 read / 1 write
+;   Output: CF=1 ok, CF=0 fallback to PIO
+; ----------------------------------------------------------------------------
+ata_rw_dma:
+    pushad
+    cmp byte [ata_dma_active], 1
+    jne .fail
+    cmp word [ata_bm_base], 0
+    je .fail
+    test ecx, ecx
+    jz .ok
+    cmp ecx, 128
+    ja .fail
+
+    mov [adma_lba], eax
+    mov [adma_cnt], ecx
+    mov [adma_buf], edi
+    mov [adma_dir], dl
+    test dl, dl
+    jz .no_cp_in
+    ; Write: copy caller ESI -> ATA_DMA_BUF (64 KB aligned physical)
+    push ecx
+    push esi
+    mov edi, ATA_DMA_BUF
+    shl ecx, 7                          ; dwords = sectors * 128
+    rep movsd
+    pop esi
+    pop ecx
+.no_cp_in:
+    ; Build 1-entry PRDT at ATA_DMA_PRDT (phys=ATA_DMA_BUF, bytes, EOT=0x8000)
+    mov dword [ATA_DMA_PRDT + 0], ATA_DMA_BUF
+    mov eax, [adma_cnt]
+    shl eax, 9                          ; bytes = sectors * 512 (0x10000 -> 0)
+    cmp eax, 0x10000
+    jne .sz_ok
+    xor eax, eax
+.sz_ok:
+    mov word [ATA_DMA_PRDT + 4], ax
+    mov word [ATA_DMA_PRDT + 6], 0x8000
+
+    ; Stop Bus Master, clear Interrupt/Error flags (0x06), load PRDT
+    mov dx, [ata_bm_base]
+    xor al, al
+    out dx, al                          ; BM Command = stop
+    add dx, 2
+    mov al, 0x06                        ; clear IRQ + ERR
+    out dx, al
+    add dx, 2
+    mov eax, ATA_DMA_PRDT
+    out dx, eax                         ; BM PRDT addr
+
+    ; Set direction (bit 3 = 1 for read-into-RAM, 0 for write-to-disk)
+    mov dx, [ata_bm_base]
+    mov al, 0x08
+    cmp byte [adma_dir], 1
+    jne .dir_ok
+    xor al, al
+.dir_ok:
+    out dx, al
+
+    ; Wait for drive not busy
+    call ata_wait_bsy
+    jnc .fail
+
+    ; Program ATA registers (LBA48 or LBA28)
+    mov eax, [adma_lba]
+    mov ecx, [adma_cnt]
+    cmp byte [ata_lba48_active], 1
+    jne .prog28
+
+    mov dx, [ata_base]
+    add dx, 6
+    mov al, [ata_lba_sel]
+    and al, 0xF0                        ; LBA mode, top 4 bits unused
+    out dx, al
+    call ata_io_delay
+    ; High bytes first (count_hi=0, lba 24..47)
+    mov dx, [ata_base]
+    add dx, 2
+    xor al, al
+    out dx, al                          ; count_hi
+    inc dx
+    mov eax, [adma_lba]
+    shr eax, 24
+    out dx, al                          ; lba 24..31
+    inc dx
+    xor al, al
+    out dx, al                          ; lba 32..39
+    inc dx
+    out dx, al                          ; lba 40..47
+    ; Low bytes (count_lo, lba 0..23)
+    mov dx, [ata_base]
+    add dx, 2
+    mov al, [adma_cnt]
+    out dx, al
+    inc dx
+    mov eax, [adma_lba]
+    out dx, al
+    inc dx
+    shr eax, 8
+    out dx, al
+    inc dx
+    shr eax, 8
+    out dx, al
+    mov al, ATA_CMD_READ_DMA_EX
+    cmp byte [adma_dir], 1
+    jne .cmd_go
+    mov al, ATA_CMD_WRITE_DMA_EX
+    jmp .cmd_go
+
+.prog28:
+    mov dx, [ata_base]
+    add dx, 6
+    mov ebx, eax
+    shr ebx, 24
+    and bl, 0x0F
+    or bl, [ata_lba_sel]
+    mov al, bl
+    out dx, al
+    call ata_io_delay
+    mov dx, [ata_base]
+    add dx, 2
+    mov al, [adma_cnt]
+    out dx, al
+    inc dx
+    mov eax, [adma_lba]
+    out dx, al
+    inc dx
+    shr eax, 8
+    out dx, al
+    inc dx
+    shr eax, 8
+    out dx, al
+    mov al, ATA_CMD_READ_DMA
+    cmp byte [adma_dir], 1
+    jne .cmd_go
+    mov al, ATA_CMD_WRITE_DMA
+
+.cmd_go:
+    mov dx, [ata_base]
+    add dx, 7
+    out dx, al
+
+    ; Start Bus Master DMA engine (bit 0 = 1)
+    mov dx, [ata_bm_base]
+    in al, dx
+    or al, 0x01
+    out dx, al
+
+    ; Poll BM status for IRQ (bit 2) or active=0 (bit 0), bounded timeout
+    add dx, 2
+    mov ecx, 2000000
+.poll:
+    in al, dx
+    test al, 0x02                       ; DMA error?
+    jnz .stop_fail
+    test al, 0x04                       ; IRQ set?
+    jnz .chk_done
+    test al, 0x01                       ; still active?
+    jz .chk_done
+    dec ecx
+    jnz .poll
+.stop_fail:
+    mov dx, [ata_bm_base]
+    in al, dx
+    and al, 0xFE
+    out dx, al
+    jmp .fail
+
+.chk_done:
+    mov dx, [ata_bm_base]
+    in al, dx
+    and al, 0xFE                        ; clear Start bit
+    out dx, al
+    add dx, 2
+    mov al, 0x06                        ; clear IRQ + ERR
+    out dx, al
+
+    ; Read ATA status register to ack drive
+    mov dx, [ata_base]
+    add dx, 7
+    in al, dx
+    test al, ATA_SR_ERR | ATA_SR_DF
+    jnz .fail
+
+    cmp byte [adma_dir], 1
+    je .ok
+    ; Read: copy ATA_DMA_BUF -> caller EDI
+    mov esi, ATA_DMA_BUF
+    mov edi, [adma_buf]
+    mov ecx, [adma_cnt]
+    shl ecx, 7
+    rep movsd
+.ok:
+    popad
+    stc
+    ret
+.fail:
+    popad
+    clc
+    ret
+
+; ----------------------------------------------------------------------------
+; ata_read_sectors: reads ECX sectors starting at LBA EAX -> EDI
+; Uses PCI Bus Master DMA (LBA48/LBA28) when available, else PIO fallback.
 ; ----------------------------------------------------------------------------
 ata_read_sectors:
     pushad
@@ -386,6 +673,32 @@ ata_read_sectors:
     jne .fail
     test ecx, ecx
     jz .ok
+
+    ; Try fast Bus Master DMA path first (in <=128-sector chunks)
+    cmp byte [ata_dma_active], 1
+    jne .sec_loop
+    mov ebx, eax
+    mov ebp, ecx
+.dma_rl:
+    test ebp, ebp
+    jz .ok
+    mov ecx, ebp
+    cmp ecx, 128
+    jbe .dma_r1
+    mov ecx, 128
+.dma_r1:
+    mov eax, ebx
+    xor dl, dl
+    call ata_rw_dma
+    jnc .pio_fallback_r
+    add ebx, ecx
+    sub ebp, ecx
+    shl ecx, 9
+    add edi, ecx
+    jmp .dma_rl
+.pio_fallback_r:
+    mov eax, ebx
+    mov ecx, ebp
 
 .sec_loop:
     push eax
@@ -474,6 +787,32 @@ ata_write_sectors:
     test ecx, ecx
     jz .ok
 
+    ; Try fast Bus Master DMA write path first (in <=128-sector chunks)
+    cmp byte [ata_dma_active], 1
+    jne .sec_loop
+    mov ebx, eax
+    mov ebp, ecx
+.dma_wl:
+    test ebp, ebp
+    jz .dma_w_flush
+    mov ecx, ebp
+    cmp ecx, 128
+    jbe .dma_w1
+    mov ecx, 128
+.dma_w1:
+    mov eax, ebx
+    mov dl, 1
+    call ata_rw_dma
+    jnc .pio_fallback_w
+    add ebx, ecx
+    sub ebp, ecx
+    shl ecx, 9
+    add esi, ecx
+    jmp .dma_wl
+.pio_fallback_w:
+    mov eax, ebx
+    mov ecx, ebp
+
 .sec_loop:
     push eax
     push ecx
@@ -532,6 +871,7 @@ ata_write_sectors:
     dec ecx
     jnz .sec_loop
 
+.dma_w_flush:
     ; Flush write cache (0xE7)
     call ata_wait_bsy
     jnc .fail
@@ -563,14 +903,22 @@ ata_write_sectors:
 ; ----------------------------------------------------------------------------
 ; ATA State
 ; ----------------------------------------------------------------------------
-ata_present:    db 0
-ata_drive_count: db 0
-ata_drive_table: times (3 * 56) db 0
-ata_id_sel:     db 0
-ata_lba_sel:    db 0
-ata_base:       dw 0
-ata_ctrl:       dw 0
-ata_sectors:    dd 0
+ata_present:      db 0
+ata_drive_count:  db 0
+ata_drive_table:  times (3 * 56) db 0
+ata_id_sel:       db 0
+ata_lba_sel:      db 0
+ata_base:         dw 0
+ata_ctrl:         dw 0
+ata_bm_base:      dw 0
+ata_dma_cap:      db 0
+ata_dma_active:   db 0
+ata_lba48_active: db 0
+adma_lba:         dd 0
+adma_cnt:         dd 0
+adma_buf:         dd 0
+adma_dir:         db 0
+ata_sectors:      dd 0
 ata_size_mb:    dd 0
 ata_try_base:   dw 0
 ata_try_ctrl:   dw 0

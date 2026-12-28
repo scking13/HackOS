@@ -156,6 +156,11 @@ ps2_mouse_write:
 ; ----------------------------------------------------------------------------
 irq12_mouse:
     pushad
+    push ds
+    push es
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
     cld
     inc dword [irq_ps2_cnt]
 
@@ -314,6 +319,8 @@ irq12_mouse:
     mov al, 0x20
     out PIC2_CMD, al
     out PIC1_CMD, al
+    pop es
+    pop ds
     popad
     iretd
 
@@ -322,6 +329,11 @@ irq12_mouse:
 ; ----------------------------------------------------------------------------
 irq1_keyboard:
     pushad
+    push ds
+    push es
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
     cld
     inc dword [irq_kbd_cnt]
 
@@ -659,6 +671,8 @@ irq1_keyboard:
 .eoi:
     mov al, 0x20
     out PIC1_CMD, al
+    pop es
+    pop ds
     popad
     iretd
 

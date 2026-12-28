@@ -29,3 +29,10 @@ Thumbs.db
 build/upstream_cache/
 build/upstream_src/
 build/host_dlls/
+
+# Python bytecode & intermediate object builds
+__pycache__/
+*.pyc
+build/pkg_obj/
+build/pkg_obj_host/
+build/sysapps/

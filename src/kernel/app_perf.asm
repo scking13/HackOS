@@ -1260,9 +1260,9 @@ str_pf_mb:       db "MB", 0
 str_pf_kb:       db "KB", 0
 str_pf_graph_hdr: db "CPU UTILIZATION HISTORY (60s LIVE RDTSC)", 0
 str_pf_mem_hdr:  db "PHYSICAL MEMORY ALLOCATION MAP", 0
-str_pf_m1:       db "Kernel + BSS (0x10000):     304 KB max", 0
+str_pf_m1:       db "Kernel (0x100000) + Paging: 1 MB max", 0
 str_pf_m2:       db "32-bit Video Backbuffer:   4096 KB", 0
-str_pf_m3:       db "Net/WiFi/TLS1.3/SSH/FS:    2560 KB", 0
+str_pf_m3:       db "Net/WiFi/TLS1.3/SSH/FAT32: 2560 KB", 0
 str_pf_m4:       db "Image Cache (8 slots):     2048 KB", 0
 str_pf_m5:       db "Free Usable RAM:", 0
 

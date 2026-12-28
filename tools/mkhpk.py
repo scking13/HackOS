@@ -31,6 +31,7 @@ HPK_F_CLI   = 0x0002
 HPK_F_HLZ4  = 0x0004
 HPK_F_ELF32 = 0x0008
 HPK_F_HXA1  = 0x0010
+HPK_F_KMOD  = 0x0020
 
 # ELF constants
 ET_REL  = 1
@@ -484,14 +485,16 @@ def wrap_hxa1(raw_bin: bytes, entry_off: int, bss_sz: int, relocs=None) -> bytes
 
 
 def build_hpk(payload: bytes, args) -> bytes:
-    # Enforce HackOS runtime limits
-    max_raw = 1572864 if args.type == "gui" else 917504  # 1.5 MB GUI / 896 KB CLI
+    # Enforce HackOS runtime limits (dynamic KVMM: 8 MB raw, 4 MB compressed .hpk)
+    max_raw = 8388608
     if len(payload) > max_raw:
         raise ValueError(f"{args.name}: uncompressed payload {len(payload)} B exceeds {args.type.upper()} limit {max_raw} B")
 
     raw_sha = hashlib.sha256(payload).digest()
     flags = HPK_F_GUI if args.type == "gui" else HPK_F_CLI
     flags |= HPK_F_ELF32 if (args.elf or args.elf_obj) else HPK_F_HXA1
+    if getattr(args, "kmod", False):
+        flags |= HPK_F_KMOD
 
     comp = lz4_compress(payload)
     if lz4_decompress(comp, len(payload)) != payload:
@@ -503,8 +506,8 @@ def build_hpk(payload: bytes, args) -> bytes:
     else:
         body = payload
 
-    if len(body) + 128 > 1048576:
-        raise ValueError(f"{args.name}: compressed .hpk {len(body) + 128} B exceeds 1 MB limit (PKG_DL_BODY_MAX)")
+    if len(body) + 128 > 4194304:
+        raise ValueError(f"{args.name}: compressed .hpk {len(body) + 128} B exceeds 4 MB limit (PKG_DL_DYN_SZ)")
 
     name_b = args.name.encode("ascii")[:23].ljust(24, b"\x00")
     title_b = (args.title or args.name).encode("ascii")[:31].ljust(32, b"\x00")
@@ -512,7 +515,7 @@ def build_hpk(payload: bytes, args) -> bytes:
 
     hdr = struct.pack(
         "<4sHHI24s32s12sII32sHHHH",
-        b"HPK1", 1, 1, flags,
+        b"HPK1", 1, int(getattr(args, "abi", 1)), flags,
         name_b, title_b, ver_b,
         len(payload), len(body), raw_sha,
         args.min_w, args.min_h, args.def_w, args.def_h,
@@ -624,6 +627,8 @@ def main():
     p.add_argument("--title", default="")
     p.add_argument("--version", default="1.0.0")
     p.add_argument("--type", choices=["gui", "cli"], default="gui")
+    p.add_argument("--abi", type=int, default=1, help="Minimum HackABI version required (default 1)")
+    p.add_argument("--kmod", action="store_true", help="Mark package as Ring-0 kernel module (HPK_F_KMOD)")
     p.add_argument("--min-w", type=int, default=280)
     p.add_argument("--min-h", type=int, default=200)
     p.add_argument("--def-w", type=int, default=400)

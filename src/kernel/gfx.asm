@@ -1670,6 +1670,103 @@ gfx_present_rect:
     ret
 
 ; ----------------------------------------------------------------------------
+; Dirty-Rect Compositor Tracking (v0.20)
+; ----------------------------------------------------------------------------
+gfx_reset_dirty:
+    mov byte [gfx_dirty_valid], 0
+    mov dword [gfx_dirty_x1], 0x7FFFFFFF
+    mov dword [gfx_dirty_y1], 0x7FFFFFFF
+    mov dword [gfx_dirty_x2], 0
+    mov dword [gfx_dirty_y2], 0
+    ret
+
+; gfx_mark_dirty: EAX=x, EBX=y, ECX=w, EDX=h
+gfx_mark_dirty:
+    pushad
+    test ecx, ecx
+    jle .md_done
+    test edx, edx
+    jle .md_done
+    add ecx, eax                        ; x2
+    add edx, ebx                        ; y2
+    test eax, eax
+    jge .x1_ok
+    xor eax, eax
+.x1_ok:
+    test ebx, ebx
+    jge .y1_ok
+    xor ebx, ebx
+.y1_ok:
+    cmp ecx, [screen_w]
+    jle .x2_ok
+    mov ecx, [screen_w]
+.x2_ok:
+    cmp edx, [screen_h]
+    jle .y2_ok
+    mov edx, [screen_h]
+.y2_ok:
+    cmp eax, ecx
+    jge .md_done
+    cmp ebx, edx
+    jge .md_done
+    cmp byte [gfx_dirty_valid], 1
+    je .union
+    mov [gfx_dirty_x1], eax
+    mov [gfx_dirty_y1], ebx
+    mov [gfx_dirty_x2], ecx
+    mov [gfx_dirty_y2], edx
+    mov byte [gfx_dirty_valid], 1
+    jmp .md_done
+.union:
+    cmp eax, [gfx_dirty_x1]
+    jge .u1
+    mov [gfx_dirty_x1], eax
+.u1:
+    cmp ebx, [gfx_dirty_y1]
+    jge .u2
+    mov [gfx_dirty_y1], ebx
+.u2:
+    cmp ecx, [gfx_dirty_x2]
+    jle .u3
+    mov [gfx_dirty_x2], ecx
+.u3:
+    cmp edx, [gfx_dirty_y2]
+    jle .md_done
+    mov [gfx_dirty_y2], edx
+.md_done:
+    popad
+    ret
+
+; gfx_present_dirty: blits only the accumulated dirty rect to fb_addr
+gfx_present_dirty:
+    pushad
+    cmp byte [gfx_dirty_valid], 1
+    jne .pd_done
+    mov eax, [gfx_dirty_x1]
+    mov ebx, [gfx_dirty_y1]
+    mov ecx, [gfx_dirty_x2]
+    sub ecx, eax
+    mov edx, [gfx_dirty_y2]
+    sub edx, ebx
+    cmp ecx, 0
+    jle .pd_rst
+    cmp edx, 0
+    jle .pd_rst
+    mov esi, ebx
+    imul esi, [bb_pitch]
+    lea esi, [esi + eax*4 + BACKBUF_ADDR]
+    mov edi, [bb_pitch]
+    call gfx_present_rect
+    cmp byte [boot_splash_done], 1
+    jne .pd_rst
+    call gfx_cursor_draw_fb
+.pd_rst:
+    call gfx_reset_dirty
+.pd_done:
+    popad
+    ret
+
+; ----------------------------------------------------------------------------
 ; gfx_present_full: blit full cursor-free backbuffer then overlay cursor
 ; ----------------------------------------------------------------------------
 gfx_present_full:
@@ -1681,11 +1778,15 @@ gfx_present_full:
     mov esi, BACKBUF_ADDR
     mov edi, [bb_pitch]
     call gfx_present_rect
+    cmp byte [boot_splash_done], 1
+    jne .pf_noc
     call gfx_cursor_draw_fb
+.pf_noc:
     mov eax, [mouse_x]
     mov [prev_cur_x], eax
     mov eax, [mouse_y]
     mov [prev_cur_y], eax
+    call gfx_reset_dirty
     popad
     ret
 
@@ -1782,7 +1883,24 @@ gfx_cursor_draw_fb:
     cmp byte [pen_in_prox], 1
     je .draw_pen_reticle
 
+    movzx eax, byte [ui_cursor_shape]
+    cmp eax, 1
+    je .cur_hand
+    cmp eax, 2
+    je .cur_ibeam
+    cmp eax, 3
+    je .cur_wait
     mov esi, cursor_bitmap
+    jmp .cur_draw_bmp
+.cur_hand:
+    mov esi, cursor_hand_bmp
+    jmp .cur_draw_bmp
+.cur_ibeam:
+    mov esi, cursor_ibeam_bmp
+    jmp .cur_draw_bmp
+.cur_wait:
+    mov esi, cursor_wait_bmp
+.cur_draw_bmp:
     xor ecx, ecx                        ; row 0..18
 .ov_r:
     mov edi, ecx
@@ -2204,3 +2322,77 @@ cursor_bitmap:
     db 1,0,0,0,0,0,1,2,2,1,0,0
     db 0,0,0,0,0,0,0,1,2,1,0,0
     db 0,0,0,0,0,0,0,1,1,0,0,0
+
+; Hand link cursor (12x19)
+cursor_hand_bmp:
+    db 0,0,0,1,1,0,0,0,0,0,0,0
+    db 0,0,1,2,2,1,0,0,0,0,0,0
+    db 0,0,1,2,2,1,0,0,0,0,0,0
+    db 0,0,1,2,2,1,0,0,0,0,0,0
+    db 0,0,1,2,2,1,1,1,0,0,0,0
+    db 0,0,1,2,2,1,2,2,1,1,0,0
+    db 0,0,1,2,2,2,2,2,1,2,1,0
+    db 1,1,1,2,2,2,2,2,2,2,1,0
+    db 1,2,2,2,2,2,2,2,2,2,2,1
+    db 1,2,2,2,2,2,2,2,2,2,2,1
+    db 0,1,2,2,2,2,2,2,2,2,2,1
+    db 0,1,2,2,2,2,2,2,2,2,2,1
+    db 0,0,1,2,2,2,2,2,2,2,1,0
+    db 0,0,1,2,2,2,2,2,2,2,1,0
+    db 0,0,0,1,2,2,2,2,2,1,0,0
+    db 0,0,0,1,2,2,2,2,2,1,0,0
+    db 0,0,0,0,1,1,1,1,1,0,0,0
+    db 0,0,0,0,0,0,0,0,0,0,0,0
+    db 0,0,0,0,0,0,0,0,0,0,0,0
+
+; I-beam text cursor (12x19)
+cursor_ibeam_bmp:
+    db 0,1,1,1,0,0,0,1,1,1,0,0
+    db 0,0,0,0,1,0,1,0,0,0,0,0
+    db 0,0,0,0,0,1,0,0,0,0,0,0
+    db 0,0,0,0,0,2,0,0,0,0,0,0
+    db 0,0,0,0,0,1,0,0,0,0,0,0
+    db 0,0,0,0,0,2,0,0,0,0,0,0
+    db 0,0,0,0,0,1,0,0,0,0,0,0
+    db 0,0,0,0,0,2,0,0,0,0,0,0
+    db 0,0,0,0,0,1,0,0,0,0,0,0
+    db 0,0,0,0,0,2,0,0,0,0,0,0
+    db 0,0,0,0,0,1,0,0,0,0,0,0
+    db 0,0,0,0,0,2,0,0,0,0,0,0
+    db 0,0,0,0,0,1,0,0,0,0,0,0
+    db 0,0,0,0,0,2,0,0,0,0,0,0
+    db 0,0,0,0,0,1,0,0,0,0,0,0
+    db 0,0,0,0,0,2,0,0,0,0,0,0
+    db 0,0,0,0,0,1,0,0,0,0,0,0
+    db 0,0,0,0,1,0,1,0,0,0,0,0
+    db 0,1,1,1,0,0,0,1,1,1,0,0
+
+; Hourglass wait cursor (12x19)
+cursor_wait_bmp:
+    db 1,1,1,1,1,1,1,1,1,1,1,0
+    db 1,2,2,2,2,2,2,2,2,2,1,0
+    db 0,1,2,2,2,2,2,2,2,1,0,0
+    db 0,1,2,1,2,1,2,1,2,1,0,0
+    db 0,0,1,2,1,2,1,2,1,0,0,0
+    db 0,0,1,2,2,1,2,2,1,0,0,0
+    db 0,0,0,1,2,2,2,1,0,0,0,0
+    db 0,0,0,0,1,2,1,0,0,0,0,0
+    db 0,0,0,0,1,1,1,0,0,0,0,0
+    db 0,0,0,0,1,2,1,0,0,0,0,0
+    db 0,0,0,1,2,1,2,1,0,0,0,0
+    db 0,0,1,2,2,2,2,2,1,0,0,0
+    db 0,0,1,2,2,1,2,2,1,0,0,0
+    db 0,1,2,2,1,2,1,2,2,1,0,0
+    db 0,1,2,1,2,1,2,1,2,1,0,0
+    db 0,1,1,2,1,2,1,2,1,1,0,0
+    db 1,2,2,2,2,2,2,2,2,2,1,0
+    db 1,1,1,1,1,1,1,1,1,1,1,0
+    db 0,0,0,0,0,0,0,0,0,0,0,0
+
+gfx_dirty_valid:  db 0
+gfx_dirty_x1:     dd 0
+gfx_dirty_y1:     dd 0
+gfx_dirty_x2:     dd 0
+gfx_dirty_y2:     dd 0
+ui_cursor_shape:  db 0
+boot_splash_done: db 0
