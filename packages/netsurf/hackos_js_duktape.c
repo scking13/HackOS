@@ -186,11 +186,28 @@ static void _sync_after_dom_mutation(jsthread *t) {
     hackos_ns_mark_dirty();
 }
 
+void hackos_js_cancel_relayout(struct browser_window *bw) {
+    if (!bw || g_js_relayout_bw == bw) {
+        g_js_relayout_pending = false;
+        g_js_relayout_bw = NULL;
+    }
+}
+
 void hackos_js_flush_relayout(void) {
     if (!g_js_relayout_pending || !g_js_relayout_bw) return;
     struct browser_window *bw = g_js_relayout_bw;
     g_js_relayout_pending = false;
     g_js_relayout_bw = NULL;
+    bool alive = false;
+    if (g_ns_app) {
+        for (int i = 0; i < g_ns_app->tab_count; i++) {
+            if (g_ns_app->tabs[i].gw && g_ns_app->tabs[i].gw->bw == bw) {
+                alive = true;
+                break;
+            }
+        }
+    }
+    if (!alive) return;
     int vw = 746, vh = 466;
     hackos_ns_get_view_size(&vw, &vh);
     browser_window_reformat(bw, false, vw, vh);
@@ -1596,7 +1613,7 @@ static duk_ret_t _xhr_send(duk_context *ctx) {
     const char *method = duk_safe_to_string(ctx, -1);
     duk_pop(ctx);
 
-    if (!g_os || !g_os->http_request || !raw_url || !raw_url[0]) {
+    if (!g_os || g_os->count < 53u || !g_os->http_request || !raw_url || !raw_url[0]) {
         duk_push_int(ctx, 0); duk_put_prop_string(ctx, -2, "status");
         duk_push_string(ctx, ""); duk_put_prop_string(ctx, -2, "responseText");
         duk_push_int(ctx, 4); duk_put_prop_string(ctx, -2, "readyState");

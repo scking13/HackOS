@@ -278,7 +278,6 @@ main_loop:
     cmp dword [async_net_active_cnt], 0
     je .do_hlt
     call sched_yield
-    jmp main_loop
 .do_hlt:
     call perf_enter_idle
     hlt

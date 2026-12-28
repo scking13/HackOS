@@ -818,6 +818,17 @@ pkg_dec_free:
 ; ============================================================================
 pkg_http_fetch:
     pushad
+    cmp byte [async_net_busy], 1
+    jne .an_ok
+    cmp byte [r3_in_user], 0
+    jne .err_nobufs
+.an_wait:
+    cmp byte [async_net_busy], 1
+    jne .an_ok
+    call sched_yield
+    hlt
+    jmp .an_wait
+.an_ok:
     call pkg_dl_alloc_http
     mov edi, PKW_URL
     mov ecx, 511
@@ -921,6 +932,7 @@ pkg_http_fetch:
 .err:
     call pkg_dl_free_bufs
     call ui_progress_end
+.err_nobufs:
     popad
     xor eax, eax
     clc
@@ -2241,8 +2253,8 @@ pkg_load_db_to_ring3:
     dec ecx
     jnz .mi_l
 
-    ; 5. Map initial 64 KB stack (16 pages: USER_STACK_INIT..USER_STACK_TOP)
-    mov ecx, 16
+    ; 5. Map initial 128 KB stack (32 pages: USER_STACK_INIT..USER_STACK_TOP)
+    mov ecx, 32
     mov edx, USER_STACK_INIT
 .ms_l:
     push ecx
@@ -2896,6 +2908,7 @@ pkg_kill_r3_slot:
     pop esi
     imul ebx, edi, PROC_SZ
     add ebx, PROC_TABLE_BASE
+    call async_http_cancel_owner
     mov eax, [ebx + PC_PD_PHYS]
     test eax, eax
     jz .no_pd
@@ -3273,6 +3286,7 @@ pkg_slot_close_common:
     ; Destroy Ring-3 Page Directory & reclaim all PMM pages
     cmp byte [ebx + PC_IS_RING3], 1
     jne .cl_kmod
+    call async_http_cancel_owner
     mov eax, [ebx + PC_PD_PHYS]
     test eax, eax
     jz .cl_pclr
@@ -3549,8 +3563,8 @@ pkg_launch_sysapp:
     dec ecx
     jnz .mi_l
 
-    ; Map initial 64 KB stack
-    mov ecx, 16
+    ; Map initial 128 KB stack
+    mov ecx, 32
     mov edx, USER_STACK_INIT
 .ms_l:
     push ecx

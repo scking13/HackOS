@@ -1133,7 +1133,10 @@ tcp_connect:
 .sa_h:
     call ac97_poll
     call sched_yield
+    cmp dword [sched_cur_tid], 0
+    jne .sa_nh
     hlt
+.sa_nh:
     jmp .wait_sa
 .fail:
     mov byte [tcp_eof], 1
@@ -1341,7 +1344,10 @@ tcp_recv_exact:
     jae .fail
     call ac97_poll
     call sched_yield
+    cmp dword [sched_cur_tid], 0
+    jne .rxe_nh
     hlt
+.rxe_nh:
     jmp .rl
 .drain:
     cmp eax, ecx
@@ -1401,7 +1407,10 @@ tcp_recv_some:
     jae .zero
     call ac97_poll
     call sched_yield
+    cmp dword [sched_cur_tid], 0
+    jne .rxs_nh
     hlt
+.rxs_nh:
     jmp .rl
 .have:
     cmp eax, ecx
@@ -1738,7 +1747,11 @@ net_http_request:
     jz .close_conn
     add [html_raw_len], eax
 .chk_dl:
-    ; Live progress bar update if a transfer toast is active
+    ; Live progress bar update if a transfer toast is active (Thread 0 only)
+    cmp byte [async_net_busy], 1
+    je .no_dl_pb
+    cmp dword [sched_cur_tid], 0
+    jne .no_dl_pb
     cmp byte [prog_active], 1
     jne .no_dl_pb
     pushad

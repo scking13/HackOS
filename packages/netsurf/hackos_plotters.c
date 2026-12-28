@@ -83,6 +83,8 @@ static int _tt_px_size(const plot_font_style_t *fstyle) {
 static const TtGlyph *_tt_get_glyph(uint32_t ucs4, int face, int px_size) {
     _tt_init();
     if (face < 0 || face >= TT_FACE_COUNT || !g_tt_ok[face]) return NULL;
+    if (px_size < 6) px_size = 6;
+    if (px_size > 64) px_size = 64;
 
     uint32_t h = (ucs4 * 2654435761u ^ ((uint32_t)face << 16) ^ ((uint32_t)px_size << 8));
     int start = (int)(h & (TT_CACHE_SIZE - 1));
@@ -134,7 +136,7 @@ static const TtGlyph *_tt_get_glyph(uint32_t ucs4, int face, int px_size) {
     if (ucs4 != ' ') {
         int w = 0, hgt = 0, xoff = 0, yoff = 0;
         uint8_t *bmp = stbtt_GetGlyphBitmap(&g_tt_info[face], scale, scale, gi, &w, &hgt, &xoff, &yoff);
-        if (bmp && w > 0 && hgt > 0) {
+        if (bmp && w > 0 && hgt > 0 && w <= 128 && hgt <= 128) {
             slot->w = w;
             slot->h = hgt;
             slot->xoff = xoff;
@@ -145,6 +147,19 @@ static const TtGlyph *_tt_get_glyph(uint32_t ucs4, int face, int px_size) {
         }
     }
     return slot;
+}
+
+void hackos_tt_shutdown(void) {
+    for (int i = 0; i < TT_CACHE_SIZE; i++) {
+        if (g_tt_cache[i].alpha) {
+            free(g_tt_cache[i].alpha);
+            g_tt_cache[i].alpha = NULL;
+        }
+    }
+    memset(g_tt_cache, 0, sizeof(g_tt_cache));
+    memset(g_tt_ok, 0, sizeof(g_tt_ok));
+    g_tt_inited = false;
+    g_tt_stamp = 1;
 }
 
 /* --- Canvas helpers --- */

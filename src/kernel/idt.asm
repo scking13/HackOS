@@ -335,6 +335,7 @@ isr_exception_common:
 .check_r3_pf:
 
     ; Auto-grow Ring-3 stack on not-present #PF inside [USER_STACK_MIN .. PC_STACK_LOW)
+    ; Map every page from cr2 & ~0xFFF up to old PC_STACK_LOW so >4 KB prologues never leave gaps.
     cmp dword [ebp + 32], 14            ; #PF
     jne .r3_kill
     test dword [ebp + 36], 1            ; protection violation (present=1)?
@@ -348,17 +349,32 @@ isr_exception_common:
     cmp eax, [ebx + PC_STACK_LOW]
     jae .r3_kill
     and eax, 0xFFFFF000
-    push eax
+    push eax                            ; save target_low
+    mov edx, eax                        ; cursor = target_low
+.grow_l:
+    cmp edx, [ebx + PC_STACK_LOW]
+    jae .grow_done
+    push edx
     call pmm_alloc_page
     pop edx
-    jnc .r3_kill
+    jnc .grow_fail
     mov esi, eax
     mov eax, [ebx + PC_PD_PHYS]
     mov ecx, 0x007                      ; PTE_P | PTE_RW | PTE_US
     push edx
     call vmm_map_user_page
     pop edx
-    jnc .r3_kill
+    jnc .grow_fail_free
+    add edx, 4096
+    jmp .grow_l
+.grow_fail_free:
+    mov eax, esi
+    call pmm_free_page
+.grow_fail:
+    pop eax                             ; discard target_low
+    jmp .r3_kill
+.grow_done:
+    pop edx                             ; target_low
     mov [ebx + PC_STACK_LOW], edx
     ; Restore Ring-3 data segments & resume faulting instruction
     popad

@@ -34,6 +34,7 @@ AHJ_CTYPE           equ 0x34            ; char[64]
 AHJ_LOCATION        equ 0x74            ; char[256]
 AHJ_URL             equ 0x174           ; char[512]
 AHJ_REQ_HDRS        equ 0x374           ; char[128]
+AHJ_OWNER           equ 0x3F4           ; dd owning ProcCtx* (0 = kernel)
 
 ASYNC_BODY_CAP      equ 0x00100000      ; 1 MB response body per job
 ASYNC_HDRS_CAP      equ 16384           ; 16 KB response headers per job
@@ -95,6 +96,31 @@ async_free_job_bufs:
     popad
     ret
 
+; async_val_uptr: EAX = ptr, ECX = len -> CF=1 if valid (or in Ring 0)
+async_val_uptr:
+    push eax
+    push ecx
+    cmp byte [r3_in_user], 0
+    je .ok
+    cmp eax, USER_VIRT_BASE
+    jb .bad
+    cmp eax, USER_ABI_ADDR
+    jae .bad
+    add eax, ecx
+    jc .bad
+    cmp eax, USER_ABI_ADDR
+    ja .bad
+.ok:
+    pop ecx
+    pop eax
+    stc
+    ret
+.bad:
+    pop ecx
+    pop eax
+    clc
+    ret
+
 ; async_http_start: ESI = HackHttpReq* -> EAX = job_id (0..7) or -1
 async_http_start:
     push ebx
@@ -109,6 +135,34 @@ async_http_start:
     mov eax, [esi + 4]                  ; req->url
     test eax, eax
     jz .fail
+    mov ecx, 1
+    call async_val_uptr
+    jnc .fail
+    mov eax, [esi + 0]                  ; req->method
+    test eax, eax
+    jz .vm_ok
+    mov ecx, 1
+    call async_val_uptr
+    jnc .fail
+.vm_ok:
+    mov eax, [esi + 8]                  ; req->req_headers
+    test eax, eax
+    jz .vh_ok
+    mov ecx, 1
+    call async_val_uptr
+    jnc .fail
+.vh_ok:
+    mov ecx, [esi + 16]                 ; req->req_body_len
+    mov eax, [esi + 12]                 ; req->req_body
+    test ecx, ecx
+    jz .vb_ok
+    test eax, eax
+    jz .vb_ok
+    cmp ecx, 65536
+    ja .fail
+    call async_val_uptr
+    jnc .fail
+.vb_ok:
 
     call sched_lock
     mov ebp, esi                        ; ebp = HackHttpReq*
@@ -134,6 +188,13 @@ async_http_start:
     rep stosd
     pop edi
     pop ecx
+
+    ; Record owning Ring-3 process for automatic cleanup on window close/kill
+    cmp byte [r3_in_user], 1
+    jne .no_own
+    mov eax, [r3_active_proc]
+    mov [edi + AHJ_OWNER], eax
+.no_own:
 
     ; Copy method (default "GET")
     mov esi, [ebp + 0]
@@ -280,6 +341,11 @@ async_http_poll:
     jz .cp_ct
     cmp dword [esi + AHJ_BODY_PTR], 0
     je .cp_ct
+    call async_val_uptr
+    jc .bd_uok
+    mov dword [ebp + 12], 0
+    jmp .done_err
+.bd_uok:
     push esi
     push edi
     push ecx
@@ -327,6 +393,14 @@ async_http_poll:
     mov ecx, edx
 .hc_ok:
     mov [ebp + 344], ecx
+    push ecx
+    inc ecx
+    call async_val_uptr
+    pop ecx
+    jc .hd_uok
+    mov dword [ebp + 344], 0
+    jmp .free_ok
+.hd_uok:
     push esi
     push edi
     push ecx
@@ -401,6 +475,30 @@ async_http_cancel:
 .c_done:
     xor eax, eax
     pop edi
+    ret
+
+; async_http_cancel_owner: EBX = ProcCtx* -> cancels all jobs owned by EBX
+async_http_cancel_owner:
+    pushad
+    test ebx, ebx
+    jz .co_done
+    xor ecx, ecx
+.co_l:
+    cmp ecx, ASYNC_HTTP_MAX
+    jae .co_done
+    imul edi, ecx, AHJ_SZ
+    add edi, ASYNC_NET_BASE
+    cmp byte [edi + AHJ_STATE], AHJ_FREE
+    je .co_nx
+    cmp [edi + AHJ_OWNER], ebx
+    jne .co_nx
+    mov eax, ecx
+    call async_http_cancel
+.co_nx:
+    inc ecx
+    jmp .co_l
+.co_done:
+    popad
     ret
 
 ; Persistent kernel worker thread (runs at Thread TID 1+)

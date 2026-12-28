@@ -2796,6 +2796,14 @@ iwi_tick_1hz:
     mov byte [iwi_rf_on], 1
     mov byte [wifi_rf_on], 1
 
+    cmp byte [async_net_busy], 1
+    jne .no_an_busy
+    mov eax, [uptime_secs]
+    mov [iwi_last_rx_sec], eax
+    mov [iwi_last_tx_sec], eax
+    jmp .done
+.no_an_busy:
+
     cmp byte [iwi_active], 1
     jne .try_reconn
 

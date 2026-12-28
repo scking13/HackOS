@@ -15,7 +15,7 @@
 #include <string.h>
 #include <stdio.h>
 
-#define NS_HTTP_BODY_CAP   (2u * 1024u * 1024u)
+#define NS_HTTP_BODY_CAP   (1u * 1024u * 1024u)
 #define NS_HTTP_HDR_CAP    16384u
 #define NS_DATA_CHUNK      65536u
 
@@ -35,6 +35,7 @@ struct hackos_fetch_ctx {
 
 static struct hackos_fetch_ctx *g_http_ring = NULL;
 static int g_async_inflight = 0;
+static bool g_hhf_polling = false;
 static uint8_t *g_poll_body = NULL;
 static char    *g_poll_hdrs = NULL;
 
@@ -227,9 +228,6 @@ static bool hhf_start(void *ctx) {
         int jid = g_os->http_async_start(&req);
         if (jid >= 0) {
             c->async_id = jid;
-            if (g_async_inflight == 0 && g_os->count >= 56u && g_os->progress_begin) {
-                g_os->progress_begin("NetSurf 3.11", nsurl_access(c->url), 0);
-            }
             g_async_inflight++;
         }
     }
@@ -239,9 +237,6 @@ static bool hhf_start(void *ctx) {
 static void _async_done_progress(void) {
     if (g_async_inflight > 0) {
         g_async_inflight--;
-        if (g_async_inflight == 0 && g_os && g_os->count >= 56u && g_os->progress_end) {
-            g_os->progress_end();
-        }
     }
 }
 
@@ -608,13 +603,21 @@ static void _finish_response(struct hackos_fetch_ctx *c, int rc, int status,
 
 static void hhf_poll(lwc_string *scheme) {
     (void)scheme;
-    if (!g_http_ring) return;
+    if (g_hhf_polling || !g_http_ring) return;
 
     struct hackos_fetch_ctx *c = g_http_ring;
     if (c->locked) return;
+    g_hhf_polling = true;
 
     /* Non-blocking async path (HackABI v3): never fall through to blocking _process_one */
     if (g_os && g_os->count >= 63u && g_os->http_async_start && g_os->http_async_poll) {
+        if (c->aborted && c->async_id < 0) {
+            RING_REMOVE(g_http_ring, c);
+            fetch_remove_from_queues(c->parent);
+            fetch_free(c->parent);
+            g_hhf_polling = false;
+            return;
+        }
         if (c->async_id < 0 && !c->aborted) {
             HackHttpReq req;
             memset(&req, 0, sizeof(req));
@@ -627,43 +630,57 @@ static void hhf_poll(lwc_string *scheme) {
             int jid = g_os->http_async_start(&req);
             if (jid >= 0) {
                 c->async_id = jid;
-                if (g_async_inflight == 0 && g_os->count >= 56u && g_os->progress_begin) {
-                    g_os->progress_begin("NetSurf", nsurl_access(c->url), 0);
-                }
                 g_async_inflight++;
             }
             if (c->r_next != c) g_http_ring = c->r_next;
+            g_hhf_polling = false;
             return;
         }
         if (c->async_id >= 0) {
             if (!g_poll_body) g_poll_body = (uint8_t *)malloc(NS_HTTP_BODY_CAP);
             if (!g_poll_hdrs) g_poll_hdrs = (char *)calloc(1, NS_HTTP_HDR_CAP);
-            if (g_poll_body) {
-                HackHttpResp resp;
-                memset(&resp, 0, sizeof(resp));
-                resp.body_buf = g_poll_body;
-                resp.body_cap = NS_HTTP_BODY_CAP;
-                resp.resp_headers_buf = g_poll_hdrs;
-                resp.resp_headers_cap = g_poll_hdrs ? NS_HTTP_HDR_CAP : 0;
-                int pr = g_os->http_async_poll(c->async_id, &resp);
-                if (pr == 0) {
-                    /* Still downloading on worker thread: rotate ring so other jobs poll too */
-                    if (c->r_next != c) g_http_ring = c->r_next;
-                    return;
-                }
+            if (!g_poll_body) {
+                if (g_os->http_async_cancel) g_os->http_async_cancel(c->async_id);
                 c->async_id = -1;
                 _async_done_progress();
                 RING_REMOVE(g_http_ring, c);
                 if (!c->aborted) {
-                    _finish_response(c, pr > 0 ? (int)resp.body_len : -1,
-                                     resp.status, g_poll_body, resp.body_len,
-                                     resp.content_type, resp.location,
-                                     g_poll_hdrs, resp.resp_headers_len);
+                    fetch_msg m;
+                    m.type = FETCH_ERROR;
+                    m.data.error = "Out of memory allocating async HTTP buffer";
+                    _send_cb(c, &m);
                 }
                 fetch_remove_from_queues(c->parent);
                 fetch_free(c->parent);
+                g_hhf_polling = false;
                 return;
             }
+            HackHttpResp resp;
+            memset(&resp, 0, sizeof(resp));
+            resp.body_buf = g_poll_body;
+            resp.body_cap = NS_HTTP_BODY_CAP;
+            resp.resp_headers_buf = g_poll_hdrs;
+            resp.resp_headers_cap = g_poll_hdrs ? NS_HTTP_HDR_CAP : 0;
+            int pr = g_os->http_async_poll(c->async_id, &resp);
+            if (pr == 0) {
+                /* Still downloading on worker thread: rotate ring so other jobs poll too */
+                if (c->r_next != c) g_http_ring = c->r_next;
+                g_hhf_polling = false;
+                return;
+            }
+            c->async_id = -1;
+            _async_done_progress();
+            RING_REMOVE(g_http_ring, c);
+            if (!c->aborted) {
+                _finish_response(c, pr > 0 ? (int)resp.body_len : -1,
+                                 resp.status, g_poll_body, resp.body_len,
+                                 resp.content_type, resp.location,
+                                 g_poll_hdrs, resp.resp_headers_len);
+            }
+            fetch_remove_from_queues(c->parent);
+            fetch_free(c->parent);
+            g_hhf_polling = false;
+            return;
         }
     }
 
@@ -675,6 +692,28 @@ static void hhf_poll(lwc_string *scheme) {
 
     fetch_remove_from_queues(c->parent);
     fetch_free(c->parent);
+    g_hhf_polling = false;
+}
+
+void hackos_http_fetcher_cleanup(void) {
+    if (g_http_ring) {
+        struct hackos_fetch_ctx *start = g_http_ring;
+        struct hackos_fetch_ctx *c = start;
+        do {
+            if (c->async_id >= 0 && g_os && g_os->count >= 63u && g_os->http_async_cancel) {
+                g_os->http_async_cancel(c->async_id);
+                c->async_id = -1;
+            }
+            c->aborted = true;
+            c = c->r_next;
+        } while (c && c != start);
+    }
+    free(g_poll_body);
+    g_poll_body = NULL;
+    free(g_poll_hdrs);
+    g_poll_hdrs = NULL;
+    g_async_inflight = 0;
+    g_hhf_polling = false;
 }
 
 nserror hackos_http_fetcher_register(void) {

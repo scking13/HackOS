@@ -1112,6 +1112,17 @@ abi_http_get:
     mov esi, [ebp + 8]
     test esi, esi
     jz .err
+    cmp byte [async_net_busy], 1
+    jne .hg_go
+    cmp byte [r3_in_user], 0
+    jne .err
+.hg_wait:
+    cmp byte [async_net_busy], 1
+    jne .hg_go
+    call sched_yield
+    hlt
+    jmp .hg_wait
+.hg_go:
     call pkg_http_fetch                 ; CF=1, EAX=body_len in [pkg_dl_body_ptr], [http_status_code]
     jnc .err
 
@@ -1668,7 +1679,10 @@ abi_http_request:
     test edi, edi
     jz .err
     cmp byte [r3_in_user], 0
-    jne .go_hr2
+    je .wait_an
+    cmp byte [async_net_busy], 1
+    je .err
+    jmp .go_hr2
 .wait_an:
     cmp byte [async_net_busy], 1
     jne .go_hr2

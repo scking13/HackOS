@@ -111,6 +111,8 @@ pmm_alloc_page:
     push ecx
     push edx
     push edi
+    pushfd
+    cli
     cmp byte [pmm_ready], 1
     jne .fail
     cmp dword [pmm_free_pages], 0
@@ -183,6 +185,7 @@ pmm_alloc_page:
     mov ecx, 1024
     rep stosd
     pop eax
+    popfd
     pop edi
     pop edx
     pop ecx
@@ -191,6 +194,7 @@ pmm_alloc_page:
     ret
 
 .fail:
+    popfd
     pop edi
     pop edx
     pop ecx
@@ -203,6 +207,8 @@ pmm_alloc_page:
 ; pmm_free_page: EAX = 4 KB-aligned physical page address
 ; ----------------------------------------------------------------------------
 pmm_free_page:
+    pushfd
+    cli
     pushad
     cmp byte [pmm_ready], 1
     jne .done
@@ -229,6 +235,7 @@ pmm_free_page:
     mov [pmm_alloc_hint], ebx
 .done:
     popad
+    popfd
     ret
 
 ; ============================================================================

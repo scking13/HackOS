@@ -10,7 +10,7 @@
 
 SCHED_MAX_THREADS   equ 8
 SCHED_TCB_SZ        equ 64
-SCHED_STACK_SZ      equ 16384           ; 16 KB per worker thread
+SCHED_STACK_SZ      equ 32768           ; 32 KB per worker thread
 
 TS_FREE             equ 0
 TS_READY            equ 1

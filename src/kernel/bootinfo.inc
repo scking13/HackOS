@@ -69,7 +69,7 @@
 ;   0x07000000 - RAM_END              PMM allocatable physical pages (Ring 3)
 ; ============================================================================
 
-%define HACKOS_VERSION "v0.22.0"
+%define HACKOS_VERSION "v0.22.1"
 
 FONT_ADDR          equ 0x00005000
 VBE_INFO_ADDR      equ 0x00006000
@@ -219,7 +219,7 @@ USER_VIRT_BASE     equ 0x40000000                ; ELF32/HXA1 image base (16 MB 
 USER_HEAP_BASE     equ 0x41000000                ; Per-process demand-paged heap
 USER_HEAP_MAX      equ 0x7FE00000                ; Max heap break
 USER_STACK_MIN     equ 0x7FF00000                ; Auto-grow stack floor (1 MB max)
-USER_STACK_INIT    equ 0x7FFEF000                ; Initial 64 KB mapped stack base
+USER_STACK_INIT    equ 0x7FFDF000                ; Initial 128 KB mapped stack base
 USER_STACK_TOP     equ 0x7FFFEFF0                ; Initial user ESP
 USER_ABI_ADDR      equ 0x7FFFF000                ; RO user HackABI table + stubs
 USER_RET_TRAMP     equ 0x7FFFFF00                ; RO `int 0x81; jmp $` return pad

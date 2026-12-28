@@ -1156,8 +1156,9 @@ def main():
         assert "http://example.test/" in fetched_urls, f"301 redirect not followed: {fetched_urls}"
         assert "http://example.test/style.css" in fetched_urls, f"missing CSS fetch: {fetched_urls}"
         assert "http://example.test/logo.png" in fetched_urls, f"missing PNG subresource fetch: {fetched_urls}"
-        ev_kinds = [e[0] for e in m.progress_events]
-        assert "begin" in ev_kinds and "end" in ev_kinds, f"missing progress events: {m.progress_events}"
+        assert len(m.progress_events) == 0, f"unexpected modal progress toast on async v3 path: {m.progress_events}"
+        assert len(m.async_jobs) == 0, f"leaked async jobs after navigation: {m.async_jobs}"
+        assert "/ns_hist.txt" not in m.vfs, "history should be buffered in RAM until close"
         assert m.blits, "expected viewport blit after navigation"
         assert any("HackOS Gzip Test" in t for t in m.win_titles), f"gzip HTML title not parsed: {m.win_titles}"
 
@@ -1207,17 +1208,73 @@ def main():
         elapsed = _time.monotonic() - t0
         assert elapsed < 5.0, f"JS infinite loop took too long: {elapsed:.2f}s"
 
-        # Multi-tab + zoom smoke test
+        # Multi-tab + zoom + tab-close during pending JS relayout (UAF regression test)
         vt.on_key(0, ord('t'), 2)  # Ctrl+T new tab
+        vt.on_click(0, 220, 14, 1)
+        for _ in range(40):
+            vt.on_key(0, 0x08, 0)
+        for ch in "http://example.test/js.html":
+            vt.on_key(0, ord(ch), 0)
+        vt.on_key(0, 0x0A, 0)
+        for _ in range(4):
+            m.ticks += 20
+            vt.on_poll(0, m.ticks)
         vt.on_key(0, ord('='), 2)  # Ctrl+= zoom in
         vt.on_key(0, ord('0'), 2)  # Ctrl+0 reset zoom
-        vt.on_key(0, ord('w'), 2)  # Ctrl+W close tab
+        vt.on_key(0, ord('w'), 2)  # Ctrl+W close tab while JS relayout/timer may be pending
+        m.ticks += 50
+        vt.on_poll(0, m.ticks)
+        vt.on_draw(0, 0, 0, 760, 520)
+
+        # Bookmarks / History heap-allocated data URLs + deferred history flush check
+        assert "/ns_hist.txt" not in m.vfs, "history should stay buffered in RAM mid-session"
+        vt.on_click(0, 220, 14, 1)
+        for _ in range(40):
+            vt.on_key(0, 0x08, 0)
+        for ch in "about:history":
+            vt.on_key(0, ord(ch), 0)
+        vt.on_key(0, 0x0A, 0)
+        vt.on_draw(0, 0, 0, 760, 520)
+        vt.on_key(0, ord('b'), 2)  # Ctrl+B -> about:bookmarks
+        vt.on_draw(0, 0, 0, 760, 520)
 
         # Hover (BTN_MOVE=16), scroll, and clean close
         vt.on_click(0, 40, 120, 16)
         vt.on_wheel(0, -1)
         vt.on_close(0)
-        return f"TTF(aa={aa_pixels})+Timeout({elapsed:.2f}s)+Tabs+Zoom+JS+301+gzip+CSS+PNG OK (urls={len(fetched_urls)} title={m.win_titles[-1]!r} leaked={len(m.allocs)})"
+        assert "/ns_hist.txt" in m.vfs and b"example.test" in bytes(m.vfs["/ns_hist.txt"]), \
+            f"history not flushed on close: {m.vfs.get('/ns_hist.txt')!r}"
+        assert len(m.async_jobs) == 0, f"leaked async jobs on close: {m.async_jobs}"
+
+        # Clean close & relaunch verification in a fresh subprocess (matches HackOS Ring-3 fresh image load)
+        import subprocess
+        hist_bytes = bytes(m.vfs["/ns_hist.txt"])
+        relaunch_code = (
+            "import ctypes, os, sys; "
+            f"sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r}); "
+            "import test_packages_host as t; "
+            "m2 = t.MockOS(); "
+            f"m2.vfs['/ns_hist.txt'] = bytearray({hist_bytes!r}); "
+            "lib2 = ctypes.CDLL(os.path.join(t.DLL_DIR, 'netsurf.dll')); "
+            "fn2 = lib2.app_init; "
+            "fn2.argtypes = [ctypes.POINTER(t.HackABI), ctypes.POINTER(t.HackAppVTable), ctypes.c_uint32]; "
+            "fn2.restype = ctypes.c_int; "
+            "vt2 = t.HackAppVTable(); "
+            "rc2 = fn2(ctypes.byref(m2.abi), ctypes.byref(vt2), 0); "
+            "assert rc2 == 0, f'relaunch app_init returned {rc2}'; "
+            "m2.ticks += 50; vt2.on_poll(0, m2.ticks); vt2.on_draw(0, 0, 0, 760, 520); "
+            "vt2.on_click(0, 220, 14, 1); "
+            "[vt2.on_key(0, 0x08, 0) for _ in range(40)]; "
+            "[vt2.on_key(0, ord(ch), 0) for ch in 'about:history']; "
+            "vt2.on_key(0, 0x0A, 0); "
+            "m2.ticks += 50; vt2.on_poll(0, m2.ticks); vt2.on_draw(0, 0, 0, 760, 520); "
+            "assert len(m2.blits) > 0, 'expected blit on relaunch'; "
+            "vt2.on_close(0); "
+            "assert len(m2.async_jobs) == 0, f'leaked async jobs on relaunch close: {m2.async_jobs}'"
+        )
+        rr = subprocess.run([sys.executable, "-c", relaunch_code], capture_output=True, text=True)
+        assert rr.returncode == 0, f"relaunch subprocess failed (rc={rr.returncode}): {rr.stderr or rr.stdout}"
+        return f"TTF(aa={aa_pixels})+Timeout({elapsed:.2f}s)+Tabs+UAF+Reopen+Hist+JS+301+gzip+CSS+PNG OK (urls={len(fetched_urls)} title={m.win_titles[-1]!r} leaked={len(m.allocs)})"
 
     print(f"Testing HackOS host DLLs in {DLL_DIR}...")
     for name, fn in [

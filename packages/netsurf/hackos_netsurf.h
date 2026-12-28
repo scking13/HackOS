@@ -129,6 +129,9 @@ void hackos_ns_set_status(const char *text);
 void hackos_ns_mark_dirty(void);
 void hackos_ns_get_view_size(int *w, int *h);
 void hackos_js_flush_relayout(void);
+void hackos_js_cancel_relayout(struct browser_window *bw);
+void hackos_tt_shutdown(void);
+void hackos_http_fetcher_cleanup(void);
 
 /* Inline color helper: NetSurf colour is 0x00BBGGRR -> HackOS 0x00RRGGBB.
  * Top byte stays 0x00 so pure black (#000000) never collides with the

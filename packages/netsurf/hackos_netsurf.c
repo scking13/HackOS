@@ -100,6 +100,7 @@ static int g_bmark_cnt = 0;
 static HackNSEntry g_hist[NS_MAX_HIST];
 static int g_hist_cnt = 0;
 static bool g_bh_loaded = false;
+static bool g_hist_dirty = false;
 
 static void _bh_save_list(const char *fname, const HackNSEntry *arr, int cnt) {
     if (!g_os || !g_os->fs_write) return;
@@ -185,7 +186,7 @@ static void _hist_record(const char *url, const char *title) {
     strncpy(g_hist[0].title, (title && title[0]) ? title : url, NS_TITLE_MAX - 1);
     g_hist[0].title[NS_TITLE_MAX - 1] = '\0';
     if (g_hist_cnt < NS_MAX_HIST) g_hist_cnt++;
-    _bh_save_list(NS_FN_HIST, g_hist, g_hist_cnt);
+    g_hist_dirty = true;
 }
 
 static bool _build_bh_data_url(const char *heading, const HackNSEntry *arr, int cnt, char *out, size_t cap) {
@@ -230,7 +231,13 @@ static struct gui_window *hgw_create(struct browser_window *bw,
 
 static void hgw_destroy(struct gui_window *gw) {
     if (!gw) return;
-    if (g_ns_app && g_ns_app->gw == gw) g_ns_app->gw = NULL;
+    hackos_js_cancel_relayout(gw->bw);
+    if (g_ns_app) {
+        if (g_ns_app->gw == gw) g_ns_app->gw = NULL;
+        for (int i = 0; i < g_ns_app->tab_count; i++) {
+            if (g_ns_app->tabs[i].gw == gw) g_ns_app->tabs[i].gw = NULL;
+        }
+    }
     free(gw);
 }
 
@@ -512,7 +519,9 @@ static void _new_tab(HackNSApp *a, const char *init_url) {
 static void _close_tab(HackNSApp *a, int idx) {
     if (!a || a->tab_count <= 1 || idx < 0 || idx >= a->tab_count) return;
     struct gui_window *tgw = a->tabs[idx].gw;
+    a->tabs[idx].gw = NULL;
     if (tgw && tgw->bw) {
+        hackos_js_cancel_relayout(tgw->bw);
         browser_window_destroy(tgw->bw);
     }
     for (int i = idx; i + 1 < a->tab_count; i++) {
@@ -526,21 +535,28 @@ static void _close_tab(HackNSApp *a, int idx) {
 
 static void _navigate_url(HackNSApp *a, const char *raw) {
     if (!a || !a->gw || !a->gw->bw || !raw || !raw[0]) return;
-    char norm[4096];
-    if (strcmp(raw, "about:bookmarks") == 0) {
-        _bh_ensure_loaded();
-        if (!_build_bh_data_url("Bookmarks", g_bmarks, g_bmark_cnt, norm, sizeof(norm))) return;
-    } else if (strcmp(raw, "about:history") == 0) {
-        _bh_ensure_loaded();
-        if (!_build_bh_data_url("History", g_hist, g_hist_cnt, norm, sizeof(norm))) return;
-    } else if (strstr(raw, "://") || strncmp(raw, "about:", 6) == 0 || strncmp(raw, "data:", 5) == 0) {
-        strncpy(norm, raw, sizeof(norm) - 1);
-        norm[sizeof(norm) - 1] = '\0';
-    } else {
-        snprintf(norm, sizeof(norm), "http://%s", raw);
-    }
     nsurl *url = NULL;
-    if (nsurl_create(norm, &url) == NSERROR_OK && url) {
+    if (strcmp(raw, "about:bookmarks") == 0 || strcmp(raw, "about:history") == 0) {
+        _bh_ensure_loaded();
+        char *dyn = (char *)malloc(4096);
+        if (!dyn) return;
+        bool ok = (strcmp(raw, "about:bookmarks") == 0)
+                  ? _build_bh_data_url("Bookmarks", g_bmarks, g_bmark_cnt, dyn, 4096)
+                  : _build_bh_data_url("History", g_hist, g_hist_cnt, dyn, 4096);
+        if (ok) nsurl_create(dyn, &url);
+        free(dyn);
+    } else {
+        char norm[NS_URL_MAX + 16];
+        if (strstr(raw, "://") || strncmp(raw, "about:", 6) == 0 || strncmp(raw, "data:", 5) == 0) {
+            strncpy(norm, raw, sizeof(norm) - 1);
+            norm[sizeof(norm) - 1] = '\0';
+        } else {
+            snprintf(norm, sizeof(norm), "http://%s", raw);
+        }
+        nsurl_create(norm, &url);
+    }
+    if (url) {
+        hackos_js_cancel_relayout(a->gw->bw);
         browser_window_navigate(a->gw->bw, url, NULL, BW_NAVIGATE_HISTORY, NULL, NULL, NULL);
         nsurl_unref(url);
         a->gw->dirty = true;
@@ -551,6 +567,7 @@ static void _navigate_url(HackNSApp *a, const char *raw) {
 static void _apply_zoom(HackNSApp *a, int delta_pct, bool reset) {
     if (!a || !a->gw || !a->gw->bw) return;
     int idx = a->active_tab;
+    if (idx < 0 || idx >= a->tab_count) return;
     int z = reset ? 100 : (a->tabs[idx].zoom_pct + delta_pct);
     if (z < 75) z = 75;
     if (z > 175) z = 175;
@@ -1046,18 +1063,31 @@ static void _on_close(uint32_t ctx) {
     HackNSApp *a = g_ns_app;
     if (!a) return;
 
+    if (g_hist_dirty) {
+        _bh_save_list(NS_FN_HIST, g_hist, g_hist_cnt);
+        g_hist_dirty = false;
+    }
+    hackos_js_cancel_relayout(NULL);
+
     for (int i = 0; i < a->tab_count; i++) {
-        if (a->tabs[i].gw && a->tabs[i].gw->bw) {
-            browser_window_destroy(a->tabs[i].gw->bw);
-            a->tabs[i].gw = NULL;
+        struct gui_window *tgw = a->tabs[i].gw;
+        a->tabs[i].gw = NULL;
+        if (tgw && tgw->bw) {
+            browser_window_destroy(tgw->bw);
         }
     }
     a->gw = NULL;
+    hackos_http_fetcher_cleanup();
     netsurf_exit();
     nsoption_finalise(nsoptions, nsoptions_default);
+    hackos_tt_shutdown();
     guit = NULL;
 
     for (int i = 0; i < MAX_SCHED_ITEMS; i++) g_sched[i].used = false;
+    g_bh_loaded = false;
+    g_hist_dirty = false;
+    g_bmark_cnt = 0;
+    g_hist_cnt = 0;
 
     free(a->fb);
     free(a);
