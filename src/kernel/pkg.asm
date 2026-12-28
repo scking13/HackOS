@@ -2314,6 +2314,8 @@ pkg_load_db_to_ring3:
     call pkg_dl_free_bufs
     mov al, [plr_stage]
     mov [str_plr_err + 12], al
+    mov al, [fs_last_err]
+    mov [str_plr_err + 16], al
     mov esi, str_plr_err
     mov al, 4
     call term_print
@@ -2323,7 +2325,7 @@ pkg_load_db_to_ring3:
     ret
 
 plr_stage:      db '0'
-str_plr_err:    db "[R3 LOAD] S=0 failed", 0
+str_plr_err:    db "[R3 LOAD] S=0 E=0 failed", 0
 
 plr_db_idx:     dd 0
 plr_proc:       dd 0

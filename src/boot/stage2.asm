@@ -348,16 +348,52 @@ fat32_boot_load:
     mov [f32_boot_clus], eax
 
     ; 2. Find & load /BOOT/KERNEL.LZ4 -> KERNEL_CLEAN_COPY (0x00A80000)
+    ;    Holding Left/Right Shift at boot forces fallback /BOOT/KERNEL.BAK.
+    ;    Missing or corrupt primary also falls back automatically.
+    mov ah, 0x02
+    int 0x16
+    test al, 0x03
+    jnz .try_bak
+
     mov eax, [f32_boot_clus]
     mov si, str_file_kern
     xor bl, bl                          ; regular file
     call f32_find_in_dir
-    jnc .err_nokern
-    mov [BOOTINFO_ADDR + BI_KERN_LZ4_SZ], ecx
+    jnc .try_bak
+    cmp ecx, 16
+    jb .try_bak
+    cmp ecx, 786432
+    ja .try_bak
     mov edi, KERNEL_CLEAN_COPY
     call f32_load_chain
-    jnc .err_disk
+    jnc .try_bak
+    call s2_verify_hlz4
+    jnc .try_bak
+    mov [BOOTINFO_ADDR + BI_KERN_LZ4_SZ], ecx
+    mov dword [BOOTINFO_ADDR + BI_BOOT_SLOT], 0
+    jmp .load_fw
 
+.try_bak:
+    mov si, msg_bak
+    call s2_print
+    mov eax, [f32_boot_clus]
+    mov si, str_file_kern_bak
+    xor bl, bl
+    call f32_find_in_dir
+    jnc .err_nokern
+    cmp ecx, 16
+    jb .err_nokern
+    cmp ecx, 786432
+    ja .err_nokern
+    mov edi, KERNEL_CLEAN_COPY
+    call f32_load_chain
+    jnc .err_nokern
+    call s2_verify_hlz4
+    jnc .err_nokern
+    mov [BOOTINFO_ADDR + BI_KERN_LZ4_SZ], ecx
+    mov dword [BOOTINFO_ADDR + BI_BOOT_SLOT], 1
+
+.load_fw:
     ; 3. Find & load /BOOT/IPW2200.FW -> IWI_FW_DMA (0x00700000) (optional if absent)
     mov eax, [f32_boot_clus]
     mov si, str_file_fw
@@ -635,6 +671,61 @@ f32_load_chain:
     clc
     ret
 
+; Verify HLZ4 header at KERNEL_CLEAN_COPY (0x00A80000) for loaded size ECX
+; Output: CF=1 valid HLZ4 kernel image, CF=0 corrupt/invalid
+s2_verify_hlz4:
+    pushad
+    push ds
+    push fs
+    cmp ecx, 16
+    jb .bad
+    cmp ecx, 786432
+    ja .bad
+    mov [s2_chk_sz], ecx
+    cli
+    lgdt [gdt_desc]
+    mov eax, cr0
+    or eax, 1
+    mov cr0, eax
+    jmp .vpm1
+.vpm1:
+    mov ax, 0x10
+    mov fs, ax
+    mov eax, cr0
+    and eax, 0xFFFFFFFE
+    mov cr0, eax
+    jmp .vrm1
+.vrm1:
+    xor ax, ax
+    mov ds, ax
+    mov fs, ax
+    a32 mov eax, [fs:KERNEL_CLEAN_COPY + 0]
+    cmp eax, 0x345A4C48                  ; "HLZ4"
+    jne .bad_sti
+    a32 mov ebx, [fs:KERNEL_CLEAN_COPY + 4] ; comp_size
+    add ebx, 12
+    cmp ebx, [s2_chk_sz]
+    jne .bad_sti
+    a32 mov edx, [fs:KERNEL_CLEAN_COPY + 8] ; raw_size
+    cmp edx, 4096
+    jb .bad_sti
+    cmp edx, 1048576
+    ja .bad_sti
+    pop fs
+    pop ds
+    sti
+    popad
+    stc
+    ret
+.bad_sti:
+    sti
+.bad:
+    pop fs
+    pop ds
+    popad
+    clc
+    ret
+
 ; BIOS-safe Unreal Mode copy: 0x1000:0000 -> [s2_hi_dst], ECX bytes
 ; Re-primes FS descriptor cache on EVERY call so BIOS INT 13h cannot break it.
 s2_copy_to_high:
@@ -898,14 +989,17 @@ msg_vbe:      db "Setting VBE graphics...", 13, 10, 0
 msg_novbe:    db "No VBE mode!", 13, 10, 0
 msg_badfat:   db "Bad FAT32 BPB!", 13, 10, 0
 msg_diskerr:  db "Disk read error!", 13, 10, 0
-msg_nokern:   db "Missing /BOOT/KERNEL.LZ4!", 13, 10, 0
+msg_nokern:       db "Missing /BOOT/KERNEL.LZ4!", 13, 10, 0
+msg_bak:          db "Fallback: Loading /BOOT/KERNEL.BAK...", 13, 10, 0
 
-str_dir_boot:  db "BOOT       "
-str_file_kern: db "KERNEL  LZ4"
-str_file_fw:   db "IPW2200 FW "
+str_dir_boot:     db "BOOT       "
+str_file_kern:    db "KERNEL  LZ4"
+str_file_kern_bak: db "KERNEL  BAK"
+str_file_fw:      db "IPW2200 FW "
 
 s2_mem_kb:      dd 0
 s2_fw_sz:       dd 0
+s2_chk_sz:      dd 0
 s2_hi_dst:      dd 0
 f32_part_lba:   dd 0
 f32_spc:        dd 0

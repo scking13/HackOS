@@ -3774,6 +3774,7 @@ net_http_request_v2:
     mov dword [edi + 12], 0             ; resp->body_len
     mov byte [edi + 16], 0              ; resp->content_type[0]
     mov byte [edi + 80], 0              ; resp->location[0]
+    mov dword [edi + 344], 0            ; resp->resp_headers_len
 
     mov eax, [esi + 4]                  ; req->url
     test eax, eax
@@ -3835,25 +3836,163 @@ net_http_request_v2:
     mov [http_req_body_len], eax
     mov dword [http_req_timeout], 800
     call net_http_request
-    pushfd
-    mov eax, [hr2_raw]
-    mov ecx, 0x00100000
-    call vmm_kfree
-    popfd
-    jnc .err_p
+    jnc .free_err
 
     mov edi, [hr2_resp]
     mov eax, [http_status_code]
     mov [edi + 0], eax                  ; resp->status
     mov ecx, [http_last_body_len]
     mov [edi + 12], ecx                 ; resp->body_len
+    mov byte [edi + 16], 0              ; clear per-hop content_type
+    mov byte [edi + 80], 0              ; clear per-hop location
+    mov dword [edi + 344], 0            ; clear per-hop resp_headers_len
+
+    ; Locate end of HTTP headers (\r\n\r\n or \n\n) inside [hr2_raw]
+    mov esi, [hr2_raw]
+    mov ecx, [html_raw_len]
+    cmp ecx, 16384
+    jbe .hlen_ok
+    mov ecx, 16384
+.hlen_ok:
+    lea ebx, [esi + ecx]                ; ebx = header scan limit
+.find_he:
+    cmp esi, ebx
+    jae .got_he
+    cmp dword [esi], 0x0A0D0A0D
+    je .got_he
+    cmp word [esi], 0x0A0A
+    je .got_he
+    inc esi
+    jmp .find_he
+.got_he:
+    mov edx, esi
+    sub edx, [hr2_raw]                  ; edx = hdr_len
+    mov [hr2_hdr_len], edx
+
+    ; Copy raw headers to resp->resp_headers_buf if requested
+    mov edi, [hr2_resp]
+    mov eax, [edi + 336]                ; resp->resp_headers_buf
+    test eax, eax
+    jz .hdr_parse
+    mov ecx, [edi + 340]                ; resp->resp_headers_cap
+    cmp ecx, 2
+    jb .hdr_parse
+    dec ecx
+    cmp edx, ecx
+    jbe .hcp_len
+    mov edx, ecx
+.hcp_len:
+    mov [edi + 344], edx                ; resp->resp_headers_len
+    mov esi, [hr2_raw]
+    mov edi, eax
+    mov ecx, edx
+    rep movsb
+    mov byte [edi], 0
+
+.hdr_parse:
+    ; Scan each header line in [hr2_raw]..[hr2_raw]+[hr2_hdr_len]
+    mov esi, [hr2_raw]
+    mov ebx, esi
+    add ebx, [hr2_hdr_len]
+.hp_ln:
+    cmp esi, ebx
+    jae .hp_done
+    cmp byte [esi], 10
+    jne .hp_nx
+    inc esi
+    cmp esi, ebx
+    jae .hp_done
+    ; Match Content-Type:
+    push esi
+    mov edi, str_hr2_ct
+    call net_prefix_ci
+    pop esi
+    jnc .hp_chk_loc
+    add esi, 13
+.hp_ct_sp:
+    cmp esi, ebx
+    jae .hp_done
+    cmp byte [esi], ' '
+    je .hp_ct_sk
+    cmp byte [esi], 9
+    jne .hp_ct_cp
+.hp_ct_sk:
+    inc esi
+    jmp .hp_ct_sp
+.hp_ct_cp:
+    mov edi, [hr2_resp]
+    add edi, 16                         ; resp->content_type
+    mov ecx, 63
+.hp_ct_l:
+    cmp esi, ebx
+    jae .hp_ct_e
+    lodsb
+    cmp al, 13
+    je .hp_ct_e
+    cmp al, 10
+    je .hp_ct_e
+    test al, al
+    jz .hp_ct_e
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .hp_ct_l
+.hp_ct_e:
+    mov byte [edi], 0
+    jmp .hp_ln
+
+.hp_chk_loc:
+    push esi
+    mov edi, str_hr2_loc
+    call net_prefix_ci
+    pop esi
+    jnc .hp_ln
+    add esi, 9
+.hp_lc_sp:
+    cmp esi, ebx
+    jae .hp_done
+    cmp byte [esi], ' '
+    je .hp_lc_sk
+    cmp byte [esi], 9
+    jne .hp_lc_cp
+.hp_lc_sk:
+    inc esi
+    jmp .hp_lc_sp
+.hp_lc_cp:
+    mov edi, [hr2_resp]
+    add edi, 80                         ; resp->location
+    mov ecx, 255
+.hp_lc_l:
+    cmp esi, ebx
+    jae .hp_lc_e
+    lodsb
+    cmp al, 13
+    je .hp_lc_e
+    cmp al, 10
+    je .hp_lc_e
+    test al, al
+    jz .hp_lc_e
+    mov [edi], al
+    inc edi
+    dec ecx
+    jnz .hp_lc_l
+.hp_lc_e:
+    mov byte [edi], 0
+    jmp .hp_ln
+
+.hp_nx:
+    inc esi
+    jmp .hp_ln
+.hp_done:
 
     ; Follow redirects unless HTTP_F_NO_REDIRECT (bit 0)
+    mov edi, [hr2_resp]
+    mov eax, [edi + 0]                  ; resp->status
     mov esi, [hr2_req]
     test dword [esi + 20], 1
-    jnz .done_ok
+    jnz .chk_gzip
     cmp dword [hr2_hops], 4
-    jae .done_ok
+    jae .chk_gzip
     cmp eax, 301
     je .redir
     cmp eax, 302
@@ -3865,8 +4004,46 @@ net_http_request_v2:
     cmp eax, 308
     je .redir
 
-.done_ok:
-    mov eax, [edi + 12]
+.chk_gzip:
+    ; Auto-decompress gzip body (0x1F 0x8B) using [hr2_raw] as scratch
+    mov edi, [hr2_resp]
+    mov ecx, [edi + 12]                 ; resp->body_len
+    cmp ecx, 18
+    jb .done_free
+    mov esi, [edi + 4]                  ; resp->body_buf
+    test esi, esi
+    jz .done_free
+    cmp word [esi], 0x8B1F
+    jne .done_free
+    mov edi, [hr2_raw]
+    mov edx, 0x000FFFFF
+    call img_gunzip
+    jnc .done_free
+    ; Clamp EAX to resp->body_cap and copy back into resp->body_buf
+    mov ebx, [hr2_resp]
+    mov ecx, [ebx + 8]                  ; resp->body_cap
+    cmp eax, ecx
+    jbe .gz_fit
+    mov eax, ecx
+.gz_fit:
+    mov [ebx + 12], eax                 ; resp->body_len
+    push eax
+    mov esi, [hr2_raw]
+    mov edi, [ebx + 4]                  ; resp->body_buf
+    mov ecx, eax
+    rep movsb
+    pop eax
+    cmp eax, [ebx + 8]
+    jae .done_free
+    mov byte [edi], 0
+
+.done_free:
+    mov eax, [hr2_raw]
+    mov ecx, 0x00100000
+    call vmm_kfree
+
+    mov edi, [hr2_resp]
+    mov eax, [edi + 12]                 ; return resp->body_len
     push eax
     mov esi, [hr2_req]
     test dword [esi + 20], 2
@@ -3879,11 +4056,62 @@ net_http_request_v2:
     ret
 
 .redir:
-    call pkg_extract_location
-    jnc .done_ok
+    ; Resolve resp->location ([hr2_resp]+80) into PKW_URL
+    mov esi, [hr2_resp]
+    add esi, 80
+    cmp byte [esi], 0
+    je .chk_gzip
+    cmp dword [esi], "http"
+    je .r_abs
+    cmp word [esi], "//"
+    je .r_proto
+    cmp byte [esi], '/'
+    jne .chk_gzip
+    ; Root-relative /path -> scheme://host + path
+    mov edi, PKW_URL
+    mov ebp, PKW_URL + 510
+    push esi
+    mov esi, str_pkg_http_p
+    cmp byte [http_req_use_tls], 1
+    jne .r_sc
+    mov esi, str_pkg_https_p
+.r_sc:
+    call sys_append_bounded
+    mov esi, PKW_HOST
+    call sys_append_bounded
+    pop esi
+    call sys_append_bounded
+    mov byte [edi], 0
+    jmp .r_go
+.r_proto:
+    mov edi, PKW_URL
+    mov ebp, PKW_URL + 510
+    push esi
+    mov esi, str_hr2_http
+    cmp byte [http_req_use_tls], 1
+    jne .rp_sc
+    mov esi, str_hr2_https
+.rp_sc:
+    call sys_append_bounded
+    pop esi
+    call sys_append_bounded
+    mov byte [edi], 0
+    jmp .r_go
+.r_abs:
+    mov edi, PKW_URL
+    mov ecx, 511
+    call sys_copy_bounded
+.r_go:
+    mov eax, [hr2_raw]
+    mov ecx, 0x00100000
+    call vmm_kfree
     inc dword [hr2_hops]
     jmp .loop
 
+.free_err:
+    mov eax, [hr2_raw]
+    mov ecx, 0x00100000
+    call vmm_kfree
 .err_p:
     mov esi, [hr2_req]
     test dword [esi + 20], 2
@@ -3914,4 +4142,9 @@ hr2_req:        dd 0
 hr2_resp:       dd 0
 hr2_raw:        dd 0
 hr2_hops:       dd 0
+hr2_hdr_len:    dd 0
 str_hr2_prog:   db "Fetching URL...", 0
+str_hr2_ct:     db "content-type:", 0
+str_hr2_loc:    db "location:", 0
+str_hr2_http:   db "http:", 0
+str_hr2_https:  db "https:", 0

@@ -173,3 +173,75 @@ nserror hackos_stb_image_register(void) {
     }
     return NSERROR_OK;
 }
+
+uint8_t *hackos_inflate_gzip(const uint8_t *src, size_t src_len, size_t *out_len) {
+    if (!src || src_len < 18 || !out_len) return NULL;
+    if (src[0] != 0x1Fu || src[1] != 0x8Bu || src[2] != 0x08u) return NULL;
+
+    uint8_t flg = src[3];
+    size_t off = 10u;
+    size_t end = src_len - 8u; /* strip 4B CRC32 + 4B ISIZE trailer */
+
+    if (flg & 0x04u) { /* FEXTRA */
+        if (off + 2u > end) return NULL;
+        uint16_t xlen = (uint16_t)src[off] | ((uint16_t)src[off + 1u] << 8);
+        off += 2u + (size_t)xlen;
+    }
+    if (flg & 0x08u) { /* FNAME */
+        while (off < end && src[off] != 0) off++;
+        if (off >= end) return NULL;
+        off++;
+    }
+    if (flg & 0x10u) { /* FCOMMENT */
+        while (off < end && src[off] != 0) off++;
+        if (off >= end) return NULL;
+        off++;
+    }
+    if (flg & 0x02u) { /* FHCRC */
+        off += 2u;
+    }
+    if (off >= end) return NULL;
+
+    uint32_t isize = (uint32_t)src[src_len - 4u] |
+                     ((uint32_t)src[src_len - 3u] << 8) |
+                     ((uint32_t)src[src_len - 2u] << 16) |
+                     ((uint32_t)src[src_len - 1u] << 24);
+    int guess = (int)isize;
+    if (guess < 4096) guess = 4096;
+    if (guess > 4 * 1024 * 1024) guess = 4 * 1024 * 1024;
+
+    int olen = 0;
+    char *dec = stbi_zlib_decode_malloc_guesssize_headerflag(
+        (const char *)(src + off), (int)(end - off), guess, &olen, 0);
+    if (!dec || olen < 0) {
+        if (dec) free(dec);
+        return NULL;
+    }
+    *out_len = (size_t)olen;
+    return (uint8_t *)dec;
+}
+
+uint8_t *hackos_inflate_deflate(const uint8_t *src, size_t src_len, size_t *out_len) {
+    if (!src || src_len < 2 || !out_len) return NULL;
+    int guess = (int)(src_len * 4u);
+    if (guess < 4096) guess = 4096;
+    if (guess > 4 * 1024 * 1024) guess = 4 * 1024 * 1024;
+
+    int olen = 0;
+    /* Try zlib-wrapped deflate (RFC 1950) first */
+    char *dec = stbi_zlib_decode_malloc_guesssize_headerflag(
+        (const char *)src, (int)src_len, guess, &olen, 1);
+    if (!dec || olen < 0) {
+        if (dec) free(dec);
+        /* Fallback to raw deflate (RFC 1951) */
+        olen = 0;
+        dec = stbi_zlib_decode_malloc_guesssize_headerflag(
+            (const char *)src, (int)src_len, guess, &olen, 0);
+    }
+    if (!dec || olen < 0) {
+        if (dec) free(dec);
+        return NULL;
+    }
+    *out_len = (size_t)olen;
+    return (uint8_t *)dec;
+}

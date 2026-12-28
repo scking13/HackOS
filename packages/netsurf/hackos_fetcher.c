@@ -15,7 +15,7 @@
 #include <string.h>
 #include <stdio.h>
 
-#define NS_HTTP_BODY_CAP   (1024u * 1024u)
+#define NS_HTTP_BODY_CAP   (2u * 1024u * 1024u)
 #define NS_HTTP_HDR_CAP    16384u
 #define NS_DATA_CHUNK      65536u
 
@@ -63,6 +63,100 @@ static void _send_hdr_line(struct hackos_fetch_ctx *c, const char *line, size_t 
     _send_cb(c, &msg);
 }
 
+static bool _should_skip_req_hdr(const char *h) {
+    if (!h) return true;
+    return (strncasecmp(h, "Host:", 5) == 0) ||
+           (strncasecmp(h, "Connection:", 11) == 0) ||
+           (strncasecmp(h, "Accept-Encoding:", 16) == 0) ||
+           (strncasecmp(h, "Content-Length:", 15) == 0);
+}
+
+static bool _hdr_value_contains_ci(const char *hdrs, uint32_t hdr_len,
+                                   const char *prefix, const char *needle) {
+    if (!hdrs || hdr_len == 0) return false;
+    size_t plen = strlen(prefix);
+    size_t nlen = strlen(needle);
+    const char *p = hdrs;
+    const char *end = hdrs + hdr_len;
+    while (p < end) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (llen >= plen && strncasecmp(p, prefix, plen) == 0) {
+            for (size_t i = plen; i + nlen <= llen; i++) {
+                if (strncasecmp(p + i, needle, nlen) == 0) return true;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return false;
+}
+
+static const char *_sniff_content_type(const uint8_t *body, uint32_t body_len, const char *url_str) {
+    if (body && body_len >= 8 &&
+        body[0] == 0x89 && body[1] == 'P' && body[2] == 'N' && body[3] == 'G' &&
+        body[4] == 0x0D && body[5] == 0x0A && body[6] == 0x1A && body[7] == 0x0A) {
+        return "image/png";
+    }
+    if (body && body_len >= 3 && body[0] == 0xFF && body[1] == 0xD8 && body[2] == 0xFF) {
+        return "image/jpeg";
+    }
+    if (body && body_len >= 4 && memcmp(body, "GIF8", 4) == 0) {
+        return "image/gif";
+    }
+    if (body && body_len >= 2 && body[0] == 'B' && body[1] == 'M') {
+        return "image/bmp";
+    }
+    if (body && body_len >= 4 &&
+        body[0] == 0x00 && body[1] == 0x00 && body[2] == 0x01 && body[3] == 0x00) {
+        return "image/x-icon";
+    }
+    if (url_str) {
+        const char *q = strchr(url_str, '?');
+        const char *f = strchr(url_str, '#');
+        const char *end = url_str + strlen(url_str);
+        if (q && q < end) end = q;
+        if (f && f < end) end = f;
+        size_t plen = (size_t)(end - url_str);
+        if (plen >= 4 && strncasecmp(end - 4, ".css", 4) == 0) return "text/css";
+        if (plen >= 3 && strncasecmp(end - 3, ".js", 3) == 0) return "application/javascript";
+        if (plen >= 4 && strncasecmp(end - 4, ".txt", 4) == 0) return "text/plain";
+        if (plen >= 5 && strncasecmp(end - 5, ".json", 5) == 0) return "application/json";
+        if (plen >= 4 && strncasecmp(end - 4, ".svg", 4) == 0) return "image/svg+xml";
+        if (plen >= 4 && strncasecmp(end - 4, ".png", 4) == 0) return "image/png";
+        if (plen >= 4 && strncasecmp(end - 4, ".jpg", 4) == 0) return "image/jpeg";
+        if (plen >= 5 && strncasecmp(end - 5, ".jpeg", 5) == 0) return "image/jpeg";
+        if (plen >= 4 && strncasecmp(end - 4, ".gif", 4) == 0) return "image/gif";
+        if (plen >= 4 && strncasecmp(end - 4, ".bmp", 4) == 0) return "image/bmp";
+        if (plen >= 4 && strncasecmp(end - 4, ".ico", 4) == 0) return "image/x-icon";
+    }
+    return "text/html";
+}
+
+static bool _extract_html_redirect_href(const uint8_t *body, uint32_t body_len,
+                                        char *out, size_t out_cap) {
+    if (!body || body_len == 0 || !out || out_cap < 8) return false;
+    for (uint32_t i = 0; i + 7 < body_len; i++) {
+        if (strncasecmp((const char *)(body + i), "href=", 5) != 0) continue;
+        char quote = (char)body[i + 5];
+        if (quote != '"' && quote != '\'') continue;
+        uint32_t s = i + 6;
+        uint32_t e = s;
+        while (e < body_len && (char)body[e] != quote && (e - s) < out_cap - 1) e++;
+        if (e <= s || e >= body_len) continue;
+        size_t len = (size_t)(e - s);
+        const char *u = (const char *)(body + s);
+        if ((len >= 7 && strncasecmp(u, "http://", 7) == 0) ||
+            (len >= 8 && strncasecmp(u, "https://", 8) == 0) ||
+            (len >= 1 && u[0] == '/')) {
+            memcpy(out, u, len);
+            out[len] = '\0';
+            return true;
+        }
+    }
+    return false;
+}
+
 static void *hhf_setup(struct fetch *parent_fetch, nsurl *url,
                        bool only_2xx, bool downgrade_tls,
                        const char *post_urlenc,
@@ -86,7 +180,10 @@ static void *hhf_setup(struct fetch *parent_fetch, nsurl *url,
     size_t hlen = 0;
     if (post_urlenc) hlen += 64;
     if (headers) {
-        for (size_t i = 0; headers[i]; i++) hlen += strlen(headers[i]) + 2;
+        for (size_t i = 0; headers[i]; i++) {
+            if (_should_skip_req_hdr(headers[i])) continue;
+            hlen += strlen(headers[i]) + 2;
+        }
     }
     if (hlen > 0) {
         c->req_headers = (char *)malloc(hlen + 1);
@@ -97,6 +194,7 @@ static void *hhf_setup(struct fetch *parent_fetch, nsurl *url,
             }
             if (headers) {
                 for (size_t i = 0; headers[i]; i++) {
+                    if (_should_skip_req_hdr(headers[i])) continue;
                     strcat(c->req_headers, headers[i]);
                     strcat(c->req_headers, "\r\n");
                 }
@@ -219,26 +317,52 @@ static void _process_one(struct hackos_fetch_ctx *c) {
         return;
     }
 
-    fetch_set_http_code(c->parent, status > 0 ? status : 200);
+    /* Detect Content-Encoding: deflate before stripping encoding headers */
+    bool has_deflate_hdr = _hdr_value_contains_ci(resp_hdrs, resp_hdrs_len, "Content-Encoding:", "deflate");
 
-    /* Handle HTTP redirects cleanly */
-    if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) &&
-        location[0] != '\0') {
-        char lh[300];
-        snprintf(lh, sizeof(lh), "Location: %s", location);
-        _send_hdr_line(c, lh, strlen(lh));
-        if (!c->aborted) {
-            fetch_msg rm;
-            rm.type = FETCH_REDIRECT;
-            rm.data.redirect = location;
-            _send_cb(c, &rm);
+    /* Decompress gzip/deflate body defensively even on older kernels */
+    if (body_len >= 18 && body[0] == 0x1Fu && body[1] == 0x8Bu && body[2] == 0x08u) {
+        size_t inf_len = 0;
+        uint8_t *inf = hackos_inflate_gzip(body, body_len, &inf_len);
+        if (inf) {
+            free(body);
+            body = inf;
+            body_len = (uint32_t)inf_len;
         }
-        free(resp_hdrs);
-        free(body);
-        return;
+    } else if (has_deflate_hdr && body_len >= 2) {
+        size_t inf_len = 0;
+        uint8_t *inf = hackos_inflate_deflate(body, body_len, &inf_len);
+        if (inf) {
+            free(body);
+            body = inf;
+            body_len = (uint32_t)inf_len;
+        }
     }
 
-    /* Emit status line and response headers */
+    fetch_set_http_code(c->parent, status > 0 ? status : 200);
+
+    /* Handle HTTP redirects cleanly (with HTML href fallback for unpatched kernels) */
+    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+        if (location[0] == '\0') {
+            _extract_html_redirect_href(body, body_len, location, sizeof(location));
+        }
+        if (location[0] != '\0') {
+            char lh[300];
+            snprintf(lh, sizeof(lh), "Location: %s", location);
+            _send_hdr_line(c, lh, strlen(lh));
+            if (!c->aborted) {
+                fetch_msg rm;
+                rm.type = FETCH_REDIRECT;
+                rm.data.redirect = location;
+                _send_cb(c, &rm);
+            }
+            free(resp_hdrs);
+            free(body);
+            return;
+        }
+    }
+
+    /* Emit status line and response headers (avoid duplicate HTTP/, Transfer-Encoding, Content-Encoding, Content-Length) */
     char sline[64];
     snprintf(sline, sizeof(sline), "HTTP/1.1 %d OK", status > 0 ? status : 200);
     _send_hdr_line(c, sline, strlen(sline));
@@ -251,8 +375,10 @@ static void _process_one(struct hackos_fetch_ctx *c) {
             size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
             while (llen > 0 && (p[llen - 1] == '\r' || p[llen - 1] == '\n')) llen--;
             if (llen > 0 &&
+                !(llen >= 5  && strncasecmp(p, "HTTP/", 5) == 0) &&
                 !(llen >= 18 && strncasecmp(p, "Transfer-Encoding:", 18) == 0) &&
-                !(llen >= 17 && strncasecmp(p, "Content-Encoding:", 17) == 0)) {
+                !(llen >= 17 && strncasecmp(p, "Content-Encoding:", 17) == 0) &&
+                !(llen >= 15 && strncasecmp(p, "Content-Length:", 15) == 0)) {
                 _send_hdr_line(c, p, llen);
             }
             if (!nl) break;
@@ -260,9 +386,16 @@ static void _process_one(struct hackos_fetch_ctx *c) {
         }
     }
 
+    if (!c->aborted) {
+        char clh[48];
+        snprintf(clh, sizeof(clh), "Content-Length: %u", (unsigned)body_len);
+        _send_hdr_line(c, clh, strlen(clh));
+    }
+
     if (!c->aborted && !_has_header_prefix(resp_hdrs, resp_hdrs_len, "Content-Type:")) {
         char ch[96];
-        snprintf(ch, sizeof(ch), "Content-Type: %s", ctype[0] ? ctype : "text/html");
+        const char *ct = ctype[0] ? ctype : _sniff_content_type(body, body_len, url_str);
+        snprintf(ch, sizeof(ch), "Content-Type: %s", ct);
         _send_hdr_line(c, ch, strlen(ch));
     }
 

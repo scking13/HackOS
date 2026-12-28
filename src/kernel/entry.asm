@@ -87,7 +87,9 @@ kernel_entry:
     call gcal_init
     call gcal_selftest
     call fs_init
+    call disk_mgr_init
     call fs_load_all_state
+    call ota_init
     mov eax, 85
     mov esi, str_bs_pkg
     call boot_splash_step
@@ -282,12 +284,14 @@ main_loop:
 %include "src/kernel/app_gemini.asm"
 %include "src/kernel/app_greenhouse.asm"
 %include "src/kernel/hdd_install.asm"
+%include "src/kernel/disk_mgr.asm"
 %include "src/kernel/sysapps_shim.asm"
 %include "src/kernel/abi.asm"
 %include "src/kernel/vmm.asm"
 %include "src/kernel/ring3.asm"
 %include "src/kernel/sched.asm"
 %include "src/kernel/pkg.asm"
+%include "src/kernel/ota.asm"
 %include "src/kernel/ui_kit.asm"
 %include "src/kernel/ui_progress.asm"
 %include "src/kernel/boot_splash.asm"

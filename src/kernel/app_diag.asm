@@ -6,38 +6,49 @@
 
 diag_handle_click:
     pushad
-    ; Check tab bar (y in [0..26)) - 5 tabs
+    ; Check tab bar (y in [0..26)) - 6 tabs
     cmp ebx, 26
     jge .tab_content
-    cmp eax, 92
+    cmp eax, 87
     jl .tab0
-    cmp eax, 186
+    cmp eax, 173
     jl .tab1
-    cmp eax, 280
+    cmp eax, 259
     jl .tab2
-    cmp eax, 372
+    cmp eax, 337
     jl .tab3
-    cmp eax, 476
+    cmp eax, 415
     jl .tab4
+    cmp eax, 500
+    jl .tab5
     jmp .done
 
 .tab0: mov byte [diag_tab], 0
        mov byte [btn_learn_mode], 0
+       call disk_mgr_disarm
        mov byte [gui_full_dirty], 1
        jmp .done
 .tab1: mov byte [diag_tab], 1
        mov byte [btn_learn_mode], 0
+       call disk_mgr_disarm
        mov byte [gui_full_dirty], 1
        jmp .done
 .tab2: mov byte [diag_tab], 2
        mov byte [btn_learn_mode], 0
+       call disk_mgr_disarm
        mov byte [gui_full_dirty], 1
        jmp .done
 .tab3: mov byte [diag_tab], 3
        mov byte [btn_learn_mode], 0
+       call disk_mgr_disarm
        mov byte [gui_full_dirty], 1
        jmp .done
 .tab4: mov byte [diag_tab], 4
+       call disk_mgr_disarm
+       mov byte [gui_full_dirty], 1
+       jmp .done
+.tab5: mov byte [diag_tab], 5
+       mov byte [btn_learn_mode], 0
        mov byte [gui_full_dirty], 1
        jmp .done
 
@@ -52,9 +63,14 @@ diag_handle_click:
     je .clk_pci
     cmp byte [diag_tab], 4
     je .clk_buttons
+    cmp byte [diag_tab], 5
+    je .clk_disks
     jmp .done
 .clk_buttons:
     call diag_buttons_click
+    jmp .done
+.clk_disks:
+    call diag_disks_click
     jmp .done
 
 .clk_overview:
@@ -73,12 +89,28 @@ diag_handle_click:
     cmp eax, 140
     jl .done
     cmp eax, 224
-    jge .done
+    jge .chk_disks_btn
     ; Pulse i8042 reset line (0xFE)
     cli
     mov al, 0xFE
     out 0x64, al
     hlt
+    jmp .done
+.chk_disks_btn:
+    cmp eax, 236
+    jl .done
+    cmp eax, 348
+    jge .chk_ota_btn
+    mov byte [diag_tab], 5
+    mov byte [gui_full_dirty], 1
+    jmp .done
+.chk_ota_btn:
+    cmp eax, 360
+    jl .done
+    cmp eax, 476
+    jge .done
+    call ota_do_update
+    mov byte [gui_full_dirty], 1
     jmp .done
 
 .clk_wacom:
@@ -311,40 +343,47 @@ draw_client_diag:
     mov esi, [thm_btn_bg]
     call gfx_fill_rect
 
-    ; Draw 5 tabs
+    ; Draw 6 tabs
     mov edi, 0
     mov esi, str_dt_ov
     mov eax, [cli_x]
     add eax, 2
-    mov ecx, 88
+    mov ecx, 84
     call draw_diag_tab
 
     mov edi, 1
     mov esi, str_dt_pen
     mov eax, [cli_x]
-    add eax, 94
-    mov ecx, 90
+    add eax, 88
+    mov ecx, 84
     call draw_diag_tab
 
     mov edi, 2
     mov esi, str_dt_wifi
     mov eax, [cli_x]
-    add eax, 188
-    mov ecx, 90
+    add eax, 174
+    mov ecx, 84
     call draw_diag_tab
 
     mov edi, 3
     mov esi, str_dt_pci
     mov eax, [cli_x]
-    add eax, 282
-    mov ecx, 88
+    add eax, 260
+    mov ecx, 76
     call draw_diag_tab
 
     mov edi, 4
     mov esi, str_dt_btn
     mov eax, [cli_x]
-    add eax, 374
-    mov ecx, 100
+    add eax, 338
+    mov ecx, 76
+    call draw_diag_tab
+
+    mov edi, 5
+    mov esi, str_dt_dsk
+    mov eax, [cli_x]
+    add eax, 416
+    mov ecx, 82
     call draw_diag_tab
 
     ; Horizontal separator under tabs
@@ -364,6 +403,8 @@ draw_client_diag:
     je draw_diag_wifi
     cmp byte [diag_tab], 4
     je draw_diag_buttons
+    cmp byte [diag_tab], 5
+    je draw_diag_disks
     jmp draw_diag_pci
 
 draw_diag_tab:
@@ -621,6 +662,50 @@ draw_diag_overview:
     call gfx_draw_string
     pop eax
 
+    ; Compact storage summary line
+    add ebx, 28
+    push eax
+    mov esi, str_do_disk
+    mov edi, [thm_panel_fg]
+    call gfx_draw_string
+    add eax, 56
+    mov edi, dm_line_buf
+    movzx eax, byte [ata_drive_count]
+    call fmt_dec
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov esi, str_do_d_cnt
+    call copy_z_adv
+    cmp byte [fs_mounted], 1
+    jne .ov_no_mnt
+    mov esi, str_do_d_mnt
+    call copy_z_adv
+    mov al, [fs_mounted_drive]
+    call dm_fmt_drive_tag
+    mov esi, str_do_d_op
+    call copy_z_adv
+    mov eax, [ata_size_mb]
+    call dm_fmt_size_mb
+    mov esi, edi
+    call str_len
+    add edi, eax
+    mov esi, str_do_d_cl
+    call copy_z_adv
+    jmp .ov_d_go
+.ov_no_mnt:
+    mov esi, str_do_d_none
+    call copy_z_adv
+.ov_d_go:
+    mov byte [edi], 0
+    pop eax
+    push eax
+    add eax, 56
+    mov esi, dm_line_buf
+    mov edi, [thm_accent]
+    call gfx_draw_string
+    pop eax
+
     ; Action buttons
     mov eax, 14
     mov ebx, 318
@@ -633,6 +718,99 @@ draw_diag_overview:
     mov ecx, 84
     mov esi, str_btn_reboot
     call diag_draw_btn
+
+    mov eax, 236
+    mov ebx, 318
+    mov ecx, 112
+    mov esi, str_btn_dskmgr
+    call diag_draw_btn
+
+    mov eax, 360
+    mov ebx, 318
+    mov ecx, 116
+    mov esi, str_btn_ota
+    call diag_draw_btn
+
+    ; Compact OTA Update Status Panel (y=352..412)
+    mov eax, 14
+    mov ebx, 352
+    mov ecx, [cli_w]
+    sub ecx, 28
+    mov edx, 60
+    call ui_draw_panel
+
+    mov eax, [cli_x]
+    add eax, 22
+    mov ebx, [cli_y]
+    add ebx, 357
+    mov esi, str_do_osboot
+    mov edi, [thm_panel_fg]
+    call gfx_draw_string
+    add eax, 72
+    mov esi, str_do_osver
+    mov edi, [thm_accent]
+    call gfx_draw_string
+    add eax, 128
+    mov esi, str_do_slot_pri
+    mov edi, 0x0050E890
+    cmp dword [BOOTINFO_ADDR + BI_BOOT_SLOT], 1
+    jne .ov_slot_ok
+    mov esi, str_do_slot_bak
+    mov edi, 0x00FFB800
+.ov_slot_ok:
+    call gfx_draw_string
+
+    mov eax, [cli_x]
+    add eax, 22
+    mov ebx, [cli_y]
+    add ebx, 375
+    mov esi, str_do_ota_url
+    mov edi, [thm_panel_fg]
+    call gfx_draw_string
+    add eax, 72
+    mov esi, ota_url_buf
+    mov ecx, [cli_w]
+    sub ecx, 124
+    shr ecx, 3
+    cmp ecx, 20
+    jge .ou_ok
+    mov ecx, 20
+.ou_ok:
+    mov edi, [thm_panel_fg]
+    call gfx_draw_string_trunc
+
+    mov eax, [cli_x]
+    add eax, 22
+    mov ebx, [cli_y]
+    add ebx, 393
+    mov esi, str_do_ota_st
+    mov edi, [thm_panel_fg]
+    call gfx_draw_string
+    add eax, 72
+    mov esi, ota_status_buf
+    mov edi, [thm_accent]
+    cmp byte [ota_status_lvl], 1
+    jne .ost_w
+    mov edi, 0x0050E890
+    jmp .ost_d
+.ost_w:
+    cmp byte [ota_status_lvl], 2
+    jne .ost_e
+    mov edi, 0x00FFB800
+    jmp .ost_d
+.ost_e:
+    cmp byte [ota_status_lvl], 3
+    jne .ost_d
+    mov edi, 0x00FF5050
+.ost_d:
+    mov ecx, [cli_w]
+    sub ecx, 124
+    shr ecx, 3
+    cmp ecx, 20
+    jge .os_mc_ok
+    mov ecx, 20
+.os_mc_ok:
+    call gfx_draw_string_trunc
 
     popad
     ret
@@ -942,6 +1120,11 @@ draw_diag_wacom:
 ; ----------------------------------------------------------------------------
 diag_handle_key:
     pushad
+    cmp byte [diag_tab], 5
+    jne .dhk_wf
+    call diag_disks_key
+    jmp .done
+.dhk_wf:
     cmp byte [diag_tab], 2
     jne .done
     cmp byte [diag_wf_focus], 0
@@ -1526,6 +1709,21 @@ str_dt_pen:     db "Pen/WACF", 0
 str_dt_wifi:    db "WiFi/Net", 0
 str_dt_pci:     db "PCI Bus", 0
 str_dt_btn:     db "Buttons", 0
+str_dt_dsk:     db "Disks", 0
+str_do_disk:    db "Disks:", 0
+str_do_d_cnt:   db " connected  |  ", 0
+str_do_d_mnt:   db "Mounted ", 0
+str_do_d_op:    db " (", 0
+str_do_d_cl:    db " FAT32)", 0
+str_do_d_none:  db "No volume mounted", 0
+str_btn_dskmgr:  db "Disk Manager", 0
+str_btn_ota:     db "OTA Update", 0
+str_do_osboot:   db "OS Boot:", 0
+str_do_osver:    db "HackOS ", HACKOS_VERSION, 0
+str_do_slot_pri: db "[Primary]", 0
+str_do_slot_bak: db "[FALLBACK .BAK]", 0
+str_do_ota_url:  db "OTA URL:", 0
+str_do_ota_st:   db "OTA:", 0
 
 str_do_hdr:     db "SYSTEM OVERVIEW (LIVE)", 0
 str_do_cpu:     db "Processor (CPUID):", 0

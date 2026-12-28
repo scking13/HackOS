@@ -38,6 +38,7 @@
 ;   0x00795000 - 0x00795FFF  (4 KB)   FAT32 cached FAT table sector
 ;   0x00796000 - 0x00799FFF  (16 KB)  FAT32 directory cluster scratch
 ;   0x0079A000 - 0x0079AFFF  (4 KB)   FAT32 CWD string + path walk scratch
+;   0x007C0000 - 0x007CFFFF  (64 KB)  Disk Info/Management cache & scratch
 ;   0x007D8000 - 0x007FFFFF           TLS 1.3 staging/transcript/record buffers
 ;   0x00880000 - 0x0089FFFF  (128 KB) Gemini AI chat transcript & JSON buffer
 ;   0x008A0000 - 0x008CFFFF  (192 KB) Notepad text/clip/undo buffers
@@ -64,7 +65,7 @@
 ;   0x07000000 - RAM_END              PMM allocatable physical pages (Ring 3)
 ; ============================================================================
 
-%define HACKOS_VERSION "v0.20.0"
+%define HACKOS_VERSION "v0.20.1"
 
 FONT_ADDR          equ 0x00005000
 VBE_INFO_ADDR      equ 0x00006000
@@ -104,6 +105,7 @@ FAT_DIR_SEC        equ 0x00796000    ; 16 KB (dir cluster scratch)
 FAT_PATH_BUF       equ 0x0079A000    ; 4 KB (CWD + path scratch)
 ATA_DMA_PRDT       equ 0x007A0000    ; 4 KB PCI Bus Master IDE PRDT (aligned)
 ATA_DMA_BUF        equ 0x007B0000    ; 64 KB DMA bounce buffer (64 KB-aligned!)
+DISK_RAM_BASE      equ 0x007C0000    ; 64 KB Disk Info/Management cache & scratch
 
 TLS_TX_BUF         equ 0x007D8000
 TLS_TRANSCRIPT     equ 0x007E0000
@@ -229,3 +231,4 @@ BI_FW_SIZE         equ 0x24    ; firmware size in bytes
 BI_MEM_KB          equ 0x28    ; total usable physical RAM in KB (E820/E801)
 BI_PART_LBA        equ 0x2C    ; FAT32 Partition 1 starting LBA
 BI_KERN_LZ4_SZ     equ 0x30    ; exact size of /BOOT/KERNEL.LZ4 in KERNEL_CLEAN_COPY
+BI_BOOT_SLOT       equ 0x34    ; 0 = primary /BOOT/KERNEL.LZ4, 1 = fallback /BOOT/KERNEL.BAK

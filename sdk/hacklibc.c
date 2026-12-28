@@ -1815,6 +1815,55 @@ double pow(double x, double y) {
 }
 float powf(float x, float y) { return (float)pow((double)x, (double)y); }
 
+double copysign(double x, double y) {
+    union { double d; uint64_t u; } ux = { x }, uy = { y };
+    ux.u = (ux.u & 0x7FFFFFFFFFFFFFFFULL) | (uy.u & 0x8000000000000000ULL);
+    return ux.d;
+}
+
+double cbrt(double x) {
+    if (x == 0.0 || isnan(x) || isinf(x)) return x;
+    int neg = (x < 0.0);
+    if (neg) x = -x;
+    int e = 0;
+    double m = frexp(x, &e);
+    int q = e / 3;
+    int r = e - q * 3;
+    double g = ldexp(m, r);
+    if (g < 0.5) g = 0.5;
+    g = 0.5 * (g + 1.0);
+    g = ldexp(g, q);
+    for (int i = 0; i < 12; i++) {
+        double g2 = g * g;
+        if (g2 == 0.0) break;
+        g = (2.0 * g + x / g2) / 3.0;
+    }
+    return neg ? -g : g;
+}
+
+double hypot(double x, double y) {
+    x = fabs(x);
+    y = fabs(y);
+    if (isinf(x) || isinf(y)) return HUGE_VAL;
+    if (isnan(x) || isnan(y)) return NAN;
+    if (x < y) { double t = x; x = y; y = t; }
+    if (x == 0.0) return 0.0;
+    double r = y / x;
+    return x * sqrt(1.0 + r * r);
+}
+
+double expm1(double x) {
+    if (fabs(x) < 1e-5) return x + 0.5 * x * x + (x * x * x) / 6.0;
+    return exp(x) - 1.0;
+}
+
+double log1p(double x) {
+    if (x < -1.0) return NAN;
+    if (x == -1.0) return -HUGE_VAL;
+    if (fabs(x) < 1e-5) return x - 0.5 * x * x + (x * x * x) / 3.0;
+    return log(1.0 + x);
+}
+
 /* --- 32-bit libgcc helpers (freestanding i386) --- */
 #if (!defined(__x86_64__) && !defined(_WIN64)) || defined(HACKLIBC_CHECK_LIBGCC32)
 uint64_t __udivmoddi4(uint64_t num, uint64_t den, uint64_t *rem_p) {

@@ -36,7 +36,7 @@ static inline void _blend_px(HackCanvas *cv, int x, int y, uint32_t src_argb) {
     uint32_t a = (src_argb >> 24) & 0xFFu;
     if (a == 0) return;
     if (a == 255) {
-        cv->pixels[y * cv->stride + x] = src_argb;
+        cv->pixels[y * cv->stride + x] = src_argb & 0x00FFFFFFu;
         return;
     }
     uint32_t dst = cv->pixels[y * cv->stride + x];
@@ -44,7 +44,7 @@ static inline void _blend_px(HackCanvas *cv, int x, int y, uint32_t src_argb) {
     uint32_t r = (((src_argb >> 16) & 0xFFu) * a + ((dst >> 16) & 0xFFu) * ia) / 255u;
     uint32_t g = (((src_argb >>  8) & 0xFFu) * a + ((dst >>  8) & 0xFFu) * ia) / 255u;
     uint32_t b = (( src_argb        & 0xFFu) * a + ( dst        & 0xFFu) * ia) / 255u;
-    cv->pixels[y * cv->stride + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+    cv->pixels[y * cv->stride + x] = (r << 16) | (g << 8) | b;
 }
 
 static void _fill_rect_raw(HackCanvas *cv, int x0, int y0, int x1, int y1, uint32_t argb) {
@@ -123,17 +123,25 @@ static int _font_scale(const plot_font_style_t *fstyle) {
     return (px >= 18) ? 2 : 1;
 }
 
+static bool _is_displayable(uint32_t ucs4) {
+    if (ucs4 < 0x20u) return false;
+    if (ucs4 >= 0x7Fu && ucs4 <= 0x9Fu) return false;
+    if (ucs4 == 0xADu || ucs4 == 0xFEFFu) return false;
+    if (ucs4 >= 0x200Bu && ucs4 <= 0x200Fu) return false;
+    return true;
+}
+
 static const uint8_t *_get_glyph(uint32_t ucs4, int style) {
     if (ucs4 > 0xFFFFu) ucs4 = 0xFFFDu;
     unsigned int sec, off;
-    uint16_t goff;
+    uint32_t goff;
 
     switch (style) {
     case HFONT_BOLD_IT:
         sec = fb_bold_italic_section_table[ucs4 / 256u];
         if (sec != 0 || (ucs4 / 256u) == 0) {
             off = sec * 256u + (ucs4 & 0xFFu);
-            goff = (uint16_t)(fb_bold_italic_sections[off] * 16u);
+            goff = (uint32_t)fb_bold_italic_sections[off] * 16u;
             if (goff != 0) return &font_glyph_data[goff];
         }
         /* fall through */
@@ -141,7 +149,7 @@ static const uint8_t *_get_glyph(uint32_t ucs4, int style) {
         sec = fb_bold_section_table[ucs4 / 256u];
         if (sec != 0 || (ucs4 / 256u) == 0) {
             off = sec * 256u + (ucs4 & 0xFFu);
-            goff = (uint16_t)(fb_bold_sections[off] * 16u);
+            goff = (uint32_t)fb_bold_sections[off] * 16u;
             if (goff != 0) return &font_glyph_data[goff];
         }
         /* fall through */
@@ -149,7 +157,7 @@ static const uint8_t *_get_glyph(uint32_t ucs4, int style) {
         sec = fb_italic_section_table[ucs4 / 256u];
         if (sec != 0 || (ucs4 / 256u) == 0) {
             off = sec * 256u + (ucs4 & 0xFFu);
-            goff = (uint16_t)(fb_italic_sections[off] * 16u);
+            goff = (uint32_t)fb_italic_sections[off] * 16u;
             if (goff != 0) return &font_glyph_data[goff];
         }
         /* fall through */
@@ -158,7 +166,7 @@ static const uint8_t *_get_glyph(uint32_t ucs4, int style) {
         sec = fb_regular_section_table[ucs4 / 256u];
         if (sec != 0 || (ucs4 / 256u) == 0) {
             off = sec * 256u + (ucs4 & 0xFFu);
-            goff = (uint16_t)(fb_regular_sections[off] * 16u);
+            goff = (uint32_t)fb_regular_sections[off] * 16u;
             if (goff != 0) return &font_glyph_data[goff];
         }
         break;
@@ -387,7 +395,7 @@ static void _blit_single_bmp(HackCanvas *cv, const HackBitmap *bm,
             if (sx < 0) sx = 0;
             if (sx >= bm->width) sx = bm->width - 1;
             uint32_t px = srow[sx];
-            if (bm->opaque) _put_px(cv, x, y, px | 0xFF000000u);
+            if (bm->opaque) _put_px(cv, x, y, px & 0x00FFFFFFu);
             else _blend_px(cv, x, y, px);
         }
     }
@@ -441,6 +449,7 @@ static nserror hp_text(const struct redraw_context *ctx, const plot_font_style_t
     while (off < length) {
         uint32_t ucs4 = utf8_to_ucs4(text + off, length - off);
         off = utf8_next(text, length, off);
+        if (!_is_displayable(ucs4)) continue;
         const uint8_t *g = _get_glyph(ucs4, style);
         for (int row = 0; row < GLYPH_LEN; row++) {
             uint8_t bits = g[row];
@@ -554,7 +563,7 @@ static nserror hb_render(struct bitmap *bitmap, struct hlcache_handle *content) 
         .plot              = &hackos_plotters,
         .priv              = &cv,
     };
-    _fill_rect_raw(&cv, 0, 0, bm->width, bm->height, 0xFFFFFFFFu);
+    _fill_rect_raw(&cv, 0, 0, bm->width, bm->height, 0x00FFFFFFu);
     struct content_redraw_data data = {
         .x = 0, .y = 0,
         .width = bm->width, .height = bm->height,
@@ -587,7 +596,9 @@ static nserror hl_width(const plot_font_style_t *fstyle, const char *string,
     int w = 0;
     size_t off = 0;
     while (off < length) {
+        uint32_t ucs4 = utf8_to_ucs4(string + off, length - off);
         off = utf8_next(string, length, off);
+        if (!_is_displayable(ucs4)) continue;
         w += adv;
     }
     *width = w;
@@ -600,7 +611,9 @@ static nserror hl_position(const plot_font_style_t *fstyle, const char *string,
     int cur_x = 0;
     size_t off = 0;
     while (off < length && cur_x + adv / 2 < x) {
+        uint32_t ucs4 = utf8_to_ucs4(string + off, length - off);
         off = utf8_next(string, length, off);
+        if (!_is_displayable(ucs4)) continue;
         cur_x += adv;
     }
     *char_offset = off;
@@ -622,15 +635,18 @@ static nserror hl_split(const plot_font_style_t *fstyle, const char *string,
     int last_space_x = 0;
 
     while (off < length) {
+        uint32_t ucs4 = utf8_to_ucs4(string + off, length - off);
         size_t next = utf8_next(string, length, off);
         if (string[off] == ' ') {
             last_space_off = off;
             last_space_x = cur_x;
         }
-        if (cur_x + adv > x && off > 0) {
-            break;
+        if (_is_displayable(ucs4)) {
+            if (cur_x + adv > x && off > 0) {
+                break;
+            }
+            cur_x += adv;
         }
-        cur_x += adv;
         off = next;
     }
 

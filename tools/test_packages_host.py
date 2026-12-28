@@ -245,6 +245,9 @@ class MockOS:
         self.ticks = 1000
         self.allocs = {}
         self.blits = []
+        self.btns = []
+        self.blit_transparent_black_hits = 0
+        self.blit_opaque_black_hits = 0
         self.strings = []
         self.rects = 0
         self._keep = []
@@ -301,7 +304,7 @@ class MockOS:
         a.gfx_draw_string_trunc = self._k(F_STR_T(lambda x, y, s, fg, mc: self._draw_str(x, y, s, fg)))
         a.gfx_blit_argb = self._k(F_BLIT(self._blit))
         a.gfx_blit_argb_scaled = self._k(F_BLIT_S(lambda src, sw, sh, dx, dy, dw, dh: self.blits.append((dx, dy, dw, dh))))
-        a.ui_draw_btn = self._k(F_BTN(lambda *args: None))
+        a.ui_draw_btn = self._k(F_BTN(lambda x, y, w, h, lbl, fl: self.btns.append((x, y, w, h, lbl.decode("latin1", "replace") if lbl else "", fl))))
         a.ui_draw_panel = self._k(F_PANEL(lambda *args: None))
         a.ui_draw_status_bar = self._k(F_STATUS(lambda *args: None))
         a.win_get_client = self._k(F_WCLIENT(lambda slot, cx, cy, cw, ch: 0))
@@ -361,7 +364,12 @@ class MockOS:
         resp = ctypes.cast(resp_p, ctypes.POINTER(HackHttpResp)).contents
         u = req.url.decode("latin1", "replace") if req.url else ""
         res = self.http_handler(u)
-        if len(res) == 3:
+        hdrs_b = b""
+        if len(res) == 4:
+            code, data, ctype, hdrs = res
+            ctype_b = ctype.encode("latin1", "replace") if isinstance(ctype, str) else ctype
+            hdrs_b = hdrs.encode("latin1", "replace") if isinstance(hdrs, str) else hdrs
+        elif len(res) == 3:
             code, data, ctype = res
             ctype_b = ctype.encode("latin1", "replace") if isinstance(ctype, str) else ctype
         else:
@@ -372,6 +380,18 @@ class MockOS:
                 ctype_b = b"text/html"
         resp.status = code
         resp.content_type = ctype_b
+        resp.location = b""
+        if hdrs_b and resp.resp_headers_buf and resp.resp_headers_cap > 1:
+            hn = min(len(hdrs_b), resp.resp_headers_cap - 1)
+            ctypes.memmove(resp.resp_headers_buf, hdrs_b[:hn], hn)
+            ctypes.memset(resp.resp_headers_buf + hn, 0, 1)
+            resp.resp_headers_len = hn
+            for line in hdrs_b.splitlines():
+                if line.lower().startswith(b"location:"):
+                    resp.location = line.split(b":", 1)[1].strip()[:255]
+                    break
+        else:
+            resp.resp_headers_len = 0
         if data is None:
             resp.body_len = 0
             return -1
@@ -528,6 +548,15 @@ class MockOS:
 
     def _blit(self, dx, dy, w, h, src):
         self.blits.append((dx, dy, w, h))
+        if src and w > 0 and h > 0:
+            n = int(w) * int(h)
+            arr = (ctypes.c_uint32 * n).from_address(src)
+            for i in range(0, n, 1):
+                px = arr[i]
+                if px == 0xFF000000:
+                    self.blit_transparent_black_hits += 1
+                elif px == 0x00000000:
+                    self.blit_opaque_black_hits += 1
 
     def _term_print(self, s, col):
         if s is not None:
@@ -971,27 +1000,59 @@ def main():
         return f"art+chunk+connect OK (blits={len(m.blits)} mp3={len(fake_mp3)}B leaked=0)"
 
     def t_netsurf():
+        import gzip
         m = MockOS()
         fetched_urls = []
         tiny_png = make_tiny_png(4, 3)
         page_html = (
-            b"<!DOCTYPE html><html><head><title>HackOS Test</title>"
-            b"<style>body{background:#102030;color:#ffffff;} h1{color:#38bdf8;}</style>"
+            b"<!DOCTYPE html><html><head><title>HackOS Gzip Test</title>"
+            b"<link rel=\"stylesheet\" href=\"http://example.test/style.css\">"
             b"</head><body><h1>Hello NetSurf 3.11</h1>"
             b"<p><a href=\"http://example.test/page2\">Go Page 2</a></p>"
             b"<img src=\"http://example.test/logo.png\" width=\"4\" height=\"3\">"
             b"</body></html>"
         )
-        page2_html = b"<html><head><title>Page Two</title></head><body><p>Navigated!</p></body></html>"
+        page_gz = gzip.compress(page_html)
+        style_css = b"body{background:#102030;color:#ffffff;} h1{color:#38bdf8;}"
+        redir_html = b"<html><body><a href=\"http://example.test/\">here</a></body></html>"
+        js_page_html = (
+            b"<!DOCTYPE html><html><head><title>JS Init</title>"
+            b"<script src=\"http://example.test/app.js\"></script>"
+            b"</head><body>"
+            b"<p id=\"msg\">before</p>"
+            b"<div id=\"dyn\"></div>"
+            b"<button id=\"btn\" onclick=\"document.title='JS Click Title'\">Click</button>"
+            b"<script>"
+            b"document.write('<p id=\"wr\">Written OK</p>');"
+            b"document.getElementById('msg').textContent = 'JS OK';"
+            b"document.getElementById('dyn').innerHTML = '<span>HTML OK</span>';"
+            b"console.log('hi from duktape');"
+            b"setTimeout(function(){ document.title = 'JS Timer Title'; }, 100);"
+            b"</script>"
+            b"</body></html>"
+        )
+        app_js = b"window.__extLoaded = true; document.title = 'JS External Title';"
 
         def router(url):
             fetched_urls.append(url)
+            if url == "http://google.test/":
+                return 301, redir_html, "text/html", "HTTP/1.1 301 Moved Permanently\r\nLocation: http://example.test/\r\nContent-Type: text/html\r\n"
             if url == "http://example.test/":
-                return 200, page_html, "text/html"
+                hdrs = (
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/html; charset=ISO-8859-1\r\n"
+                    "Content-Encoding: gzip\r\n"
+                    f"Content-Length: {len(page_gz)}\r\n"
+                )
+                return 200, page_gz, "text/html; charset=ISO-8859-1", hdrs
+            if url == "http://example.test/style.css":
+                return 200, style_css, ""
             if url == "http://example.test/logo.png":
                 return 200, tiny_png, "image/png"
-            if url == "http://example.test/page2":
-                return 200, page2_html, "text/html"
+            if url == "http://example.test/js.html":
+                return 200, js_page_html, "text/html"
+            if url == "http://example.test/app.js":
+                return 200, app_js, "application/javascript"
             return 404, b"Not found", "text/plain"
 
         m.http_handler = router
@@ -1000,41 +1061,84 @@ def main():
         fn.argtypes = [ctypes.POINTER(HackABI), ctypes.POINTER(HackAppVTable), ctypes.c_uint32]
         fn.restype = ctypes.c_int
 
-        # Pass 1: init -> about:welcome -> navigate http://example.test/ -> hover/scroll -> close
+        # Pass 1: init -> about:welcome -> draw with non-zero window client offset (120, 90)
         vt = HackAppVTable()
         rc = fn(ctypes.byref(m.abi), ctypes.byref(vt), 0)
         assert rc == 0, f"netsurf app_init returned {rc}"
         for _ in range(4):
             m.ticks += 50
             vt.on_poll(0, m.ticks)
-        vt.on_draw(0, 0, 0, 760, 520)
+        m.btns.clear()
+        m.blit_transparent_black_hits = 0
+        m.blit_opaque_black_hits = 0
+        vt.on_draw(0, 120, 90, 760, 520)
         assert m.blits, "expected initial about:welcome blit"
 
-        # Click URL bar, backspace existing URL, type http://example.test/ + Enter
+        # Verify all toolbar buttons use client-relative coords inside (0..760, 0..32)
+        btn_labels = {b[4] for b in m.btns}
+        for lbl in ("<", ">", "R", "X", "H", "Go", "JS"):
+            assert lbl in btn_labels, f"missing toolbar btn {lbl!r}: {m.btns}"
+        for x, y, w, h, lbl, fl in m.btns:
+            assert 0 <= x and x + w <= 760 and 0 <= y and y + h <= 32, \
+                f"toolbar btn {lbl!r} out of client-relative bounds: {(x, y, w, h)}"
+
+        # Verify pure black (#000000) is NOT emitted as 0xFF000000 transparent sentinel
+        assert m.blit_transparent_black_hits == 0, \
+            f"saw {m.blit_transparent_black_hits} 0xFF000000 transparent-black pixels!"
+
+        # Click URL bar, backspace existing URL, type http://google.test/ + Enter
         vt.on_click(0, 200, 14, 1)
         for _ in range(24):
             vt.on_key(0, 0x08, 0)
-        for ch in "http://example.test/":
+        for ch in "http://google.test/":
             vt.on_key(0, ord(ch), 0)
         vt.on_key(0, 0x0A, 0)
-        for _ in range(20):
+        for _ in range(25):
             m.ticks += 50
             vt.on_poll(0, m.ticks)
         m.blits.clear()
         vt.on_draw(0, 0, 0, 760, 520)
 
-        assert "http://example.test/" in fetched_urls, f"missing main fetch: {fetched_urls}"
+        assert "http://google.test/" in fetched_urls, f"missing initial redirect fetch: {fetched_urls}"
+        assert "http://example.test/" in fetched_urls, f"301 redirect not followed: {fetched_urls}"
+        assert "http://example.test/style.css" in fetched_urls, f"missing CSS fetch: {fetched_urls}"
         assert "http://example.test/logo.png" in fetched_urls, f"missing PNG subresource fetch: {fetched_urls}"
         ev_kinds = [e[0] for e in m.progress_events]
         assert "begin" in ev_kinds and "end" in ev_kinds, f"missing progress events: {m.progress_events}"
         assert m.blits, "expected viewport blit after navigation"
-        assert any("HackOS Test" in t for t in m.win_titles), f"expected title update, got {m.win_titles}"
+        assert any("HackOS Gzip Test" in t for t in m.win_titles), f"gzip HTML title not parsed: {m.win_titles}"
+
+        # Pass 2: navigate to JS test page (external script + inline DOM + console + setTimeout)
+        m.win_titles.clear()
+        m.blit_transparent_black_hits = 0
+        m.blit_opaque_black_hits = 0
+        vt.on_click(0, 200, 14, 1)
+        for _ in range(32):
+            vt.on_key(0, 0x08, 0)
+        for ch in "http://example.test/js.html":
+            vt.on_key(0, ord(ch), 0)
+        vt.on_key(0, 0x0A, 0)
+        for _ in range(15):
+            m.ticks += 30
+            vt.on_poll(0, m.ticks)
+        vt.on_draw(0, 0, 0, 760, 520)
+
+        assert m.blit_transparent_black_hits == 0, \
+            f"saw {m.blit_transparent_black_hits} 0xFF000000 transparent-black pixels on JS page!"
+        assert m.blit_opaque_black_hits > 0, \
+            "expected opaque black (0x00000000) pixels on default-styled HTML JS page!"
+
+        assert "http://example.test/app.js" in fetched_urls, f"external JS not fetched: {fetched_urls}"
+        lib.hackos_js_last_console.restype = ctypes.c_char_p
+        last_con = (lib.hackos_js_last_console() or b"").decode("latin1", "replace")
+        assert "hi from duktape" in last_con, f"expected console.log from Duktape, got {last_con!r}"
+        assert any("JS Timer Title" in t for t in m.win_titles), f"setTimeout did not update title: {m.win_titles}"
 
         # Hover (BTN_MOVE=16), scroll, and clean close
         vt.on_click(0, 40, 120, 16)
         vt.on_wheel(0, -1)
         vt.on_close(0)
-        return f"HTML5+CSS+PNG OK (urls={len(fetched_urls)} title={m.win_titles[-1]!r} prog={len(m.progress_events)} leaked={len(m.allocs)})"
+        return f"UI+black+JS(ext+DOM+timer)+301+gzip+CSS+PNG OK (urls={len(fetched_urls)} title={m.win_titles[-1]!r} con={last_con!r} leaked={len(m.allocs)})"
 
     print(f"Testing HackOS host DLLs in {DLL_DIR}...")
     for name, fn in [

@@ -100,12 +100,21 @@ extern struct gui_layout_table hackos_layout_table;
 /* Custom HackABI v2 HTTP/HTTPS fetcher (hackos_fetcher.c) */
 nserror hackos_http_fetcher_register(void);
 
-/* stb_image PNG/JPEG content handlers (hackos_stb_image.c) */
+/* stb_image PNG/JPEG content handlers & gzip/deflate inflation (hackos_stb_image.c) */
 nserror hackos_stb_image_register(void);
+uint8_t *hackos_inflate_gzip(const uint8_t *src, size_t src_len, size_t *out_len);
+uint8_t *hackos_inflate_deflate(const uint8_t *src, size_t src_len, size_t *out_len);
 
-/* Inline color helper: NetSurf colour is 0x00BBGGRR -> HackOS 0xAARRGGBB */
+/* Frontend helpers for JS bridge (hackos_netsurf.c) */
+void hackos_ns_set_status(const char *text);
+void hackos_ns_mark_dirty(void);
+void hackos_ns_get_view_size(int *w, int *h);
+
+/* Inline color helper: NetSurf colour is 0x00BBGGRR -> HackOS 0x00RRGGBB.
+ * Top byte stays 0x00 so pure black (#000000) never collides with the
+ * kernel blitter's 0xFF000000 transparency sentinel (gfx.asm). */
 static inline uint32_t ns_col_to_argb(colour c) {
-    return 0xFF000000u | colour_rb_swap(c & 0x00FFFFFFu);
+    return colour_rb_swap(c & 0x00FFFFFFu);
 }
 
 #endif /* HACKOS_NETSURF_H */

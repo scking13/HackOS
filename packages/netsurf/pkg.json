@@ -1,13 +1,13 @@
 {
   "name": "netsurf",
   "title": "NetSurf 3.11",
-  "version": "3.11",
+  "version": "3.11.1",
   "abi": 2,
   "type": "gui",
   "lang": "c",
   "format": "elf32",
   "license": "GPL-2.0",
-  "summary": "Real upstream NetSurf 3.11 C99 web browser (HTML5/CSS2.1/BMP/GIF/PNG/JPEG) over HackABI v2",
+  "summary": "Real upstream NetSurf 3.11 C99 web browser (HTML5/CSS2.1/JS Duktape 2.x/BMP/GIF/PNG/JPEG) over HackABI v2",
   "opt": "-Os",
   "def_w": 760,
   "def_h": 520,
@@ -236,7 +236,7 @@
         "netsurf/content/handlers/html/textselection.c",
         "netsurf/content/handlers/text/textplain.c",
         "netsurf/content/handlers/javascript/fetcher.c",
-        "netsurf/content/handlers/javascript/none/none.c",
+        "netsurf/content/handlers/javascript/content.c",
         "netsurf/content/handlers/image/image.c",
         "netsurf/content/handlers/image/image_cache.c",
         "netsurf/content/handlers/image/bmp.c",
@@ -333,6 +333,78 @@
         "-DNETSURF_LOG_LEVEL=ERROR",
         "-DNETSURF_BUILTIN_LOG_FILTER=\"(level:ERROR)\"",
         "-DNETSURF_BUILTIN_VERBOSE_FILTER=\"(level:ERROR)\""
+      ]
+    },
+    {
+      "name": "duktape",
+      "sources": [
+        "netsurf/content/handlers/javascript/duktape/duktape.c"
+      ],
+      "include_dirs": [
+        "netsurf/content/handlers/javascript/duktape",
+        "netsurf",
+        "netsurf/include"
+      ],
+      "cflags": [
+        "-U__linux__",
+        "-U__linux",
+        "-Ulinux",
+        "-U__unix__",
+        "-U__unix",
+        "-Uunix",
+        "-U__posix",
+        "-U_WIN32",
+        "-U_WIN64",
+        "-UWIN32",
+        "-UWIN64",
+        "-U__MINGW32__",
+        "-U__MINGW64__",
+        "-Wno-unused-variable",
+        "-Wno-unused-but-set-variable",
+        "-Wno-shadow"
+      ]
+    },
+    {
+      "name": "hackos_js_bridge",
+      "sources": [
+        "$PKG/hackos_js_duktape.c"
+      ],
+      "include_dirs": [
+        "$PKG",
+        "$GEN",
+        ".",
+        "netsurf/content/handlers/javascript/duktape",
+        "netsurf",
+        "netsurf/include",
+        "netsurf/content/handlers",
+        "libwapcaplet/include",
+        "libparserutils/include",
+        "libhubbub/include",
+        "libcss/include",
+        "libdom/include",
+        "libnsutils/include",
+        "libnspsl/include",
+        "libnsbmp/include",
+        "libnsgif/include",
+        "libutf8proc/include"
+      ],
+      "cflags": [
+        "-U__linux__",
+        "-U__linux",
+        "-Ulinux",
+        "-U__unix__",
+        "-U__unix",
+        "-Uunix",
+        "-U__posix",
+        "-U_WIN32",
+        "-U_WIN64",
+        "-UWIN32",
+        "-UWIN64",
+        "-U__MINGW32__",
+        "-U__MINGW64__",
+        "-Wno-unused-variable",
+        "-Wno-unused-but-set-variable",
+        "-Wno-shadow"
       ]
     },
     {

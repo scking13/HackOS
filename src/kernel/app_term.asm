@@ -2991,76 +2991,35 @@ cmd_edit:
 ; HackFS Disk & File Commands (upgraded for v0.11)
 ; ----------------------------------------------------------------------------
 cmd_diskinfo:
-    mov edi, term_tmp_line
-    mov esi, str_dk_ata_l
-    call copy_z_adv
-    mov esi, ata_model_str
-    call copy_z_adv
-    mov byte [edi], 0
-    mov esi, term_tmp_line
-    mov al, 1
-    call term_print
-    mov edi, term_tmp_line
-    mov esi, str_dk_sz_l
-    call copy_z_adv
-    mov eax, [ata_size_mb]
-    call fmt_dec
-    mov esi, edi
-    call str_len
-    add edi, eax
-    mov esi, str_dk_mb_l
-    call copy_z_adv
-    mov byte [edi], 0
-    mov esi, term_tmp_line
-    xor al, al
-    call term_print
-    mov esi, str_dk_mnt_y
+    call disk_mgr_term_list
+    ret
+
+cmd_mount:
+    mov al, [esi]
+    cmp al, '0'
+    jb .m_usage
+    cmp al, '3'
+    ja .m_usage
+    sub al, '0'
+    movzx eax, al
+    call disk_mgr_mount_drive
+    pushfd
+    mov esi, dm_status_buf
+    popfd
     mov al, 2
-    cmp byte [fs_mounted], 1
-    je .di_mnt
-    mov esi, str_dk_mnt_n
+    jc .m_pr
+    mov al, 4
+.m_pr:
+    call term_print
+    ret
+.m_usage:
+    mov esi, str_mnt_usage
     mov al, 3
     call term_print
     ret
-.di_mnt:
-    call term_print
-    ; Print FAT32 partition LBA, free MB, CWD, entry count
-    mov edi, term_tmp_line
-    mov esi, str_dk_f32_p
-    call copy_z_adv
-    mov eax, [fat_part_lba]
-    call fmt_dec
-    mov esi, edi
-    call str_len
-    add edi, eax
-    mov esi, str_dk_f32_f
-    call copy_z_adv
-    mov eax, [fat_free_clus]
-    imul eax, [fat_spc]
-    shr eax, 1                          ; free KB
-    call fmt_dec
-    mov esi, edi
-    call str_len
-    add edi, eax
-    mov esi, str_dk_f32_c
-    call copy_z_adv
-    mov eax, [fs_file_count]
-    call fmt_dec
-    mov esi, edi
-    call str_len
-    add edi, eax
-    mov byte [edi], 0
-    mov esi, term_tmp_line
-    xor al, al
-    call term_print
-    mov edi, term_tmp_line
-    mov esi, str_dk_cwd_l
-    call copy_z_adv
-    mov ecx, 80
-    call fs_get_cwd
-    mov esi, term_tmp_line
-    mov al, 1
-    call term_print
+
+cmd_ota:
+    call ota_cmd_term
     ret
 
 cmd_cd:
@@ -3930,7 +3889,7 @@ cmd_install:
     mov al, [esi]
     cmp al, '0'
     jb .list_drives
-    cmp al, '2'
+    cmp al, '3'
     ja .list_drives
     sub al, '0'
     movzx ebx, al
@@ -3997,6 +3956,12 @@ cmd_install:
     call copy_z_adv
     mov word [edi], ' ('
     add edi, 2
+    cmp byte [ebx + AD_TYPE], ATA_TYPE_ATAPI
+    jne .ld_hdd_sz
+    mov esi, str_dm_opt_sz
+    call copy_z_adv
+    jmp .ld_sz_d
+.ld_hdd_sz:
     mov eax, [ebx + 12]
     call fmt_dec
     mov esi, edi
@@ -4004,6 +3969,11 @@ cmd_install:
     add edi, eax
     mov dword [edi], ' MB)'
     mov byte [edi + 4], 0
+    jmp .ld_pr
+.ld_sz_d:
+    mov word [edi], ')'
+    mov byte [edi + 1], 0
+.ld_pr:
     pop esi
     push esi
     push ecx
@@ -4902,6 +4872,9 @@ term_cmd_table:
     dd str_c_paint,   cmd_paint,     str_h_paint
     dd str_c_edit,    cmd_edit,      str_h_edit
     dd str_c_disk,    cmd_diskinfo,  str_h_disk
+    dd str_c_lsblk,   cmd_diskinfo,  str_h_lsblk
+    dd str_c_mount,   cmd_mount,     str_h_mount
+    dd str_c_ota,     cmd_ota,       str_h_ota
     dd str_c_fmt,     cmd_format,    str_h_fmt
     dd str_c_ls,      cmd_ls,        str_h_ls
     dd str_c_cd,      cmd_cd,        str_h_cd
@@ -6514,6 +6487,13 @@ str_c_edit:     db "edit", 0
 str_h_edit:     db "[file] Notepad", 0
 str_edit_ok:    db "Opened in Notepad.", 0
 str_c_disk:     db "diskinfo", 0
+str_c_lsblk:    db "lsblk", 0
+str_h_lsblk:    db "List all connected storage drives", 0
+str_c_mount:    db "mount", 0
+str_h_mount:    db "Mount FAT32 drive (mount <0..3>)", 0
+str_mnt_usage:  db "Usage: mount <0..3>", 0
+str_c_ota:      db "ota", 0
+str_h_ota:      db "Over-the-air OS updater (status|url|check|update|rollback)", 0
 str_h_disk:     db "ATA/HackFS", 0
 str_c_fmt:      db "format", 0
 str_h_fmt:      db "YES", 0

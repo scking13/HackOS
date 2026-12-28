@@ -75,6 +75,7 @@ ACT_OPEN_PERF       equ 27
 ACT_OPEN_BUTTONS    equ 28
 ACT_OPEN_MEDIA      equ 29
 ACT_OPEN_DOOM       equ 50
+ACT_OPEN_DISKS      equ 51
 ACT_SAVE_ALL        equ 30
 ACT_CLOSE_ACT       equ 31
 ACT_THEME_CYBER     equ 32
@@ -1931,6 +1932,8 @@ gui_exec_menu_action:
     je .a_doom
     cmp eax, ACT_OPEN_BUTTONS
     je .a_buttons
+    cmp eax, ACT_OPEN_DISKS
+    je .a_disks
     cmp eax, ACT_CALIBRATE
     je .a_calib
     cmp eax, ACT_DLG_DISPLAY
@@ -2071,6 +2074,13 @@ gui_exec_menu_action:
           ret
 .a_buttons:
           mov byte [diag_tab], 4
+          mov edi, WIN_DIAG
+          call win_restore_and_focus
+          mov byte [gui_full_dirty], 1
+          popad
+          ret
+.a_disks:
+          mov byte [diag_tab], 5
           mov edi, WIN_DIAG
           call win_restore_and_focus
           mov byte [gui_full_dirty], 1
@@ -3824,6 +3834,15 @@ dlg_run_execute:
     mov edi, str_al_keys
     call run_str_eq
     jc .re_buttons
+    mov edi, str_al_disk
+    call run_str_eq
+    jc .re_disks
+    mov edi, str_al_disks
+    call run_str_eq
+    jc .re_disks
+    mov edi, str_al_diskmgr
+    call run_str_eq
+    jc .re_disks
     mov edi, str_al_media
     call run_str_eq
     jc .re_media
@@ -3899,6 +3918,10 @@ dlg_run_execute:
           jmp .re_open
 .re_buttons:
           mov byte [diag_tab], 4
+          mov edi, WIN_DIAG
+          jmp .re_open
+.re_disks:
+          mov byte [diag_tab], 5
           mov edi, WIN_DIAG
           jmp .re_open
 
@@ -4034,11 +4057,12 @@ menu_prog_items:
     dd 0, 0, 0
 
 menu_set_items:
-    dd str_st_disp, 11, ACT_DLG_DISPLAY
-    dd str_st_btn,   2, ACT_OPEN_BUTTONS
-    dd str_st_wifi,  2, ACT_OPEN_WIFI
-    dd str_st_pen,   2, ACT_OPEN_PEN
-    dd str_st_cal,   2, ACT_CALIBRATE
+    dd str_st_disp,  11, ACT_DLG_DISPLAY
+    dd str_st_disks,  2, ACT_OPEN_DISKS
+    dd str_st_btn,    2, ACT_OPEN_BUTTONS
+    dd str_st_wifi,   2, ACT_OPEN_WIFI
+    dd str_st_pen,    2, ACT_OPEN_PEN
+    dd str_st_cal,    2, ACT_CALIBRATE
     dd 0, 0, 0
 
 menu_file_items:
@@ -4142,6 +4166,7 @@ str_mp_diag:        db "System Diagnostics", 0
 str_mp_hub:         db "App Hub", 0
 
 str_st_disp:        db "Display Properties..", 0
+str_st_disks:       db "Disk Management...", 0
 str_st_btn:         db "Hardware Buttons...", 0
 str_st_wifi:        db "Wi-Fi & Network", 0
 str_st_pen:         db "Wacom Pen Setup", 0
@@ -4235,6 +4260,9 @@ str_al_top:         db "top", 0
 str_al_taskmgr:     db "taskmgr", 0
 str_al_buttons:     db "buttons", 0
 str_al_keys:        db "keys", 0
+str_al_disk:        db "disk", 0
+str_al_disks:       db "disks", 0
+str_al_diskmgr:     db "diskmgr", 0
 str_al_media:       db "media", 0
 str_al_mp3:         db "mp3", 0
 str_al_play:        db "play", 0

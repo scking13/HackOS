@@ -44,13 +44,17 @@ FAT_NEW_CWD     equ (FAT_PATH_BUF + 0x540) ; 256 B candidate CWD string
 ; fs_init: non-destructive FAT32 mount at boot
 ; ============================================================================
 fs_init:
+    call ata_init
+    ; fall through into fs_mount_active
+
+fs_mount_active:
     pushad
     mov byte [fs_mounted], 0
+    mov byte [fs_mounted_drive], 0xFF
     mov dword [fat_cached_sec], 0xFFFFFFFF
     mov byte [fat_sec_dirty], 0
     mov dword [FAT_CWD_STR], 0x0000002F ; "/"
 
-    call ata_init
     cmp byte [ata_present], 1
     jne .done
     cmp dword [ata_sectors], 4096
@@ -174,6 +178,8 @@ fs_init:
     mov eax, [fat_free_clus]
     mov [fs_next_free], eax
     mov byte [fs_mounted], 1
+    mov al, [ata_cur_drive]
+    mov [fs_mounted_drive], al
     call fs_scan_dir_cache
 
 .done:
@@ -1140,14 +1146,15 @@ fs_find_file:
 fs_read_file:
 fs_read_large:
     pushad
+    mov byte [fs_last_err], '0'
     mov [fs_tmp_dst], edi
     mov [fs_tmp_max], ecx
     cmp byte [fs_mounted], 1
-    jne .fail
+    jne .fail_e1
     call fs_find_file
-    jnc .fail
+    jnc .fail_e2
     cmp byte [edi + FSE_FLAGS], FSE_FLAG_DIR
-    je .fail
+    je .fail_e3
 
     mov eax, [edi + FSE_SIZE]
     cmp eax, [fs_tmp_max]
@@ -1165,9 +1172,9 @@ fs_read_large:
     jz .done_ok
     mov eax, [fr_clus]
     cmp eax, 2
-    jb .fail
+    jb .fail_e4
     cmp eax, 0x0FFFFFF8
-    jae .fail
+    jae .fail_e4
     call fat_clus_to_lba
     mov [fr_sec_lba], eax
     mov eax, [fat_spc]
@@ -1184,7 +1191,7 @@ fs_read_large:
     push edx
     call ata_read_sectors
     pop edx
-    jnc .fail
+    jnc .fail_e5
     add edi, 512
     sub edx, 512
     jmp .nx_sc
@@ -1197,7 +1204,7 @@ fs_read_large:
     call ata_read_sectors
     pop edx
     pop edi
-    jnc .fail
+    jnc .fail_e5
     mov esi, FS_IO_BUF
     mov ecx, edx
     rep movsb
@@ -1209,7 +1216,7 @@ fs_read_large:
     jnz .sc_l
     mov eax, [fr_clus]
     call fat_get_entry
-    jnc .fail
+    jnc .fail_e6
     mov [fr_clus], eax
     jmp .cl_l
 
@@ -1224,6 +1231,23 @@ fs_read_large:
     popad
     stc
     ret
+.fail_e1:
+    mov byte [fs_last_err], '1'
+    jmp .fail
+.fail_e2:
+    mov byte [fs_last_err], '2'
+    jmp .fail
+.fail_e3:
+    mov byte [fs_last_err], '3'
+    jmp .fail
+.fail_e4:
+    mov byte [fs_last_err], '4'
+    jmp .fail
+.fail_e5:
+    mov byte [fs_last_err], '5'
+    jmp .fail
+.fail_e6:
+    mov byte [fs_last_err], '6'
 .fail:
     popad
     xor eax, eax
@@ -1418,6 +1442,29 @@ fat_find_free_dir_slots:
     add ebp, 32
     jmp .en_l
 .nx_sc:
+    ; Convert any trailing 0x00 end-of-dir sentinels in this skipped sector
+    ; to 0xE5 (deleted) so FAT32 readers keep scanning into later sectors/clusters.
+    xor ebp, ebp
+    xor edx, edx                        ; dirty flag
+.nx_pad:
+    cmp ebp, 512
+    jae .nx_pad_done
+    cmp byte [FAT_DIR_SEC + ebp], 0x00
+    jne .nx_pad_c
+    mov byte [FAT_DIR_SEC + ebp], 0xE5
+    mov edx, 1
+.nx_pad_c:
+    add ebp, 32
+    jmp .nx_pad
+.nx_pad_done:
+    test edx, edx
+    jz .nx_adv
+    mov eax, [ff_sec_lba]
+    mov ecx, 1
+    mov esi, FAT_DIR_SEC
+    call ata_write_sectors
+    jnc .fail
+.nx_adv:
     inc dword [ff_sec_lba]
     dec dword [ff_sec_rem]
     jnz .sc_l
@@ -1428,35 +1475,6 @@ fat_find_free_dir_slots:
     jmp .cl_l
 
 .extend_dir:
-    ; Mark any trailing 0x00 slots in the previous sector as 0xE5 (deleted) so
-    ; FAT32 readers (Windows/Linux/Stage2/fs.asm) continue into the new cluster!
-    mov eax, [ff_sec_lba]
-    dec eax
-    mov ecx, 1
-    mov edi, FAT_DIR_SEC
-    call ata_read_sectors
-    jnc .ext_alloc
-    xor ebp, ebp
-    xor edx, edx                        ; dirty flag
-.pad_e5:
-    cmp ebp, 512
-    jae .pad_done
-    cmp byte [FAT_DIR_SEC + ebp], 0x00
-    jne .pad_nx
-    mov byte [FAT_DIR_SEC + ebp], 0xE5
-    mov edx, 1
-.pad_nx:
-    add ebp, 32
-    jmp .pad_e5
-.pad_done:
-    test edx, edx
-    jz .ext_alloc
-    mov eax, [ff_sec_lba]
-    dec eax
-    mov ecx, 1
-    mov esi, FAT_DIR_SEC
-    call ata_write_sectors
-
 .ext_alloc:
     call fat_alloc_cluster
     jnc .fail
@@ -1549,6 +1567,19 @@ fat_create_dir_entry:
     mov edi, FAT_DIR_SEC
     call ata_read_sectors
     jnc .fail
+
+    ; Defensively convert any 0x00 slot before fcd_off into 0xE5
+    xor ebp, ebp
+.pad_pre:
+    cmp ebp, [fcd_off]
+    jae .pad_pre_d
+    cmp byte [FAT_DIR_SEC + ebp], 0x00
+    jne .pad_pre_n
+    mov byte [FAT_DIR_SEC + ebp], 0xE5
+.pad_pre_n:
+    add ebp, 32
+    jmp .pad_pre
+.pad_pre_d:
 
     ; Compute 8.3 checksum
     mov esi, FAT_SHORT_BUF
@@ -2308,6 +2339,8 @@ fs_format:
 
     mov word [FAT_CWD_STR], 0x002F
     mov byte [fs_mounted], 1
+    mov al, [ata_cur_drive]
+    mov [fs_mounted_drive], al
 
     ; Create /BOOT and copy kernel + Wi-Fi firmware so drive remains 100% bootable!
     mov esi, str_dir_boot_mk
@@ -2357,6 +2390,7 @@ fs_format:
     call ui_progress_end
 .fail:
     mov byte [fs_mounted], 0
+    mov byte [fs_mounted_drive], 0xFF
     popad
     clc
     ret
@@ -2799,6 +2833,8 @@ fs_load_all_state:
 ; FAT32 State & Seed Data
 ; ============================================================================
 fs_mounted:       db 0
+fs_last_err:      db '0'
+fs_mounted_drive: db 0xFF
 fs_next_free:     dd 0
 fs_file_count:    dd 0
 

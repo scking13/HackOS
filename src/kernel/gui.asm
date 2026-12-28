@@ -129,8 +129,10 @@ gui_init:
     jge .layout_ok
     mov dword [win_table + WIN_CALENDAR*WIN_STRUCT_SZ + WF_X], 112
     mov dword [win_table + WIN_CALENDAR*WIN_STRUCT_SZ + WF_Y], 8
-    mov dword [win_table + WIN_DIAG*WIN_STRUCT_SZ     + WF_X], 172
-    mov dword [win_table + WIN_DIAG*WIN_STRUCT_SZ     + WF_Y], 16
+    mov dword [win_table + WIN_DIAG*WIN_STRUCT_SZ     + WF_X], 96
+    mov dword [win_table + WIN_DIAG*WIN_STRUCT_SZ     + WF_Y], 12
+    mov dword [win_table + WIN_DIAG*WIN_STRUCT_SZ     + WF_W], 532
+    mov dword [win_table + WIN_DIAG*WIN_STRUCT_SZ     + WF_H], 436
     mov dword [win_table + WIN_DIAG*WIN_STRUCT_SZ     + WF_STATE], 0
     mov dword [win_table + WIN_PAINT*WIN_STRUCT_SZ    + WF_X], 40
     mov dword [win_table + WIN_PAINT*WIN_STRUCT_SZ    + WF_Y], 32
@@ -1476,6 +1478,7 @@ media_on_close_hook:
 
 diag_on_close_hook:
     mov byte [btn_learn_mode], 0
+    call disk_mgr_disarm
     ret
 
 paint_on_close_hook:
@@ -1614,6 +1617,11 @@ gem_handle_wheel:
     ret
 
 diag_handle_wheel:
+    cmp byte [diag_tab], 5
+    jne .wd_btn
+    call diag_disks_wheel
+    ret
+.wd_btn:
     cmp byte [diag_tab], 4
     jne .wd_pci
     call diag_buttons_wheel
@@ -1988,7 +1996,7 @@ win_table:
     db 1, 0, 0, 0
     dd str_title_cal, 0, 0
     ; 2: System Diagnostics (open, frontmost right-lower)
-    dd 520, 188, 488, 470
+    dd 460, 170, 548, 496
     db 1, 0, 0, 0
     dd str_title_diag, 0, 0
     ; 3: Notepad
@@ -2081,7 +2089,7 @@ app_descs:
     dd 510, 470, WIN_CALENDAR, ADF_EDIT_CTX
     dd draw_client_calendar, cal_handle_key, cal_handle_click, cal_handle_wheel, 0, cal_clear_input, 0, 0
     ; 2: WIN_DIAG
-    dd 488, 470, WIN_DIAG, ADF_EDIT_CTX
+    dd 508, 476, WIN_DIAG, ADF_EDIT_CTX
     dd draw_client_diag, diag_handle_key, diag_handle_click, diag_handle_wheel, diag_on_close_hook, diag_clear_input, 0, 0
     ; 3: WIN_NOTEPAD
     dd 568, 220, WIN_NOTEPAD, ADF_EDIT_CTX

@@ -18,7 +18,7 @@
 HackNSApp *g_ns_app = NULL;
 
 /* --- Cooperative scheduler --- */
-#define MAX_SCHED_ITEMS 64
+#define MAX_SCHED_ITEMS 128
 typedef struct {
     bool     used;
     uint32_t due_ms;
@@ -304,10 +304,25 @@ static nserror hackos_set_defaults(struct nsoption_s *defaults) {
     nsoption_setnull_charp(homepage_url, strdup("about:welcome"));
     nsoption_setnull_charp(accept_language, strdup("en"));
     nsoption_set_bool(core_select_menu, true);
-    nsoption_set_bool(enable_javascript, false);
+    nsoption_set_bool(enable_javascript, true);
+    nsoption_set_int(script_timeout, 5);
     nsoption_set_int(memory_cache_size, 4 * 1024 * 1024);
     nsoption_set_uint(disc_cache_size, 0);
     return NSERROR_OK;
+}
+
+void hackos_ns_set_status(const char *text) {
+    if (g_ns_app && g_ns_app->gw) hgw_set_status(g_ns_app->gw, text);
+}
+
+void hackos_ns_mark_dirty(void) {
+    if (g_ns_app && g_ns_app->gw) g_ns_app->gw->dirty = true;
+    if (g_os && g_os->request_redraw) g_os->request_redraw();
+}
+
+void hackos_ns_get_view_size(int *w, int *h) {
+    if (w) *w = (g_ns_app && g_ns_app->gw && g_ns_app->gw->view_w > 0) ? g_ns_app->gw->view_w : 746;
+    if (h) *h = (g_ns_app && g_ns_app->gw && g_ns_app->gw->view_h > 0) ? g_ns_app->gw->view_h : 466;
 }
 
 static void _navigate_url(HackNSApp *a, const char *raw) {
@@ -355,32 +370,52 @@ static void _draw_toolbar(HackNSApp *a, int cx, int cy, int cw) {
     g_os->gfx_fill_rect(cx, cy, cw, NS_TOPBAR_H, bg);
     g_os->gfx_hline(cx, cy + NS_TOPBAR_H - 1, cw, border);
 
-    /* Buttons: [<] [>] [R] [X] [H] */
-    g_os->ui_draw_btn(cx + 4,   cy + 4, 24, 24, "<", 0);
-    g_os->ui_draw_btn(cx + 30,  cy + 4, 24, 24, ">", 0);
-    g_os->ui_draw_btn(cx + 56,  cy + 4, 24, 24, "R", 0);
-    g_os->ui_draw_btn(cx + 82,  cy + 4, 24, 24, "X", 0);
-    g_os->ui_draw_btn(cx + 108, cy + 4, 24, 24, "H", 0);
+    bool js_on = nsoption_bool(enable_javascript);
+    int stop_flags = (a->gw && a->gw->throbber) ? 2 : 0;
 
-    /* URL bar */
+    /* Buttons use CLIENT-RELATIVE coords because kernel ui_draw_btn adds [cli_x]/[cli_y] */
+    g_os->ui_draw_btn(4,   4, 24, 24, "<", 0);
+    g_os->ui_draw_btn(30,  4, 24, 24, ">", 0);
+    g_os->ui_draw_btn(56,  4, 24, 24, "R", 0);
+    g_os->ui_draw_btn(82,  4, 24, 24, "X", stop_flags);
+    g_os->ui_draw_btn(108, 4, 24, 24, "H", 0);
+
+    int js_x = cw - 38;
+    int go_x = cw - 78;
     int ux = 138;
-    int uw = cw - ux - 48;
+    int uw = go_x - ux - 4;
     if (uw < 60) uw = 60;
-    g_os->gfx_fill_rect(cx + ux, cy + 5, uw, 22, 0x000B0F17u);
-    g_os->gfx_rect_outline(cx + ux, cy + 5, uw, 22, a->url_focused ? accent : border);
-    int max_ch = (uw - 12) / 8;
-    if (max_ch < 1) max_ch = 1;
-    g_os->gfx_draw_string_trunc(cx + ux + 6, cy + 8, a->url_edit, 0x00F0F6FCu, max_ch);
 
-    /* [Go] button */
-    g_os->ui_draw_btn(cx + ux + uw + 4, cy + 4, 38, 24, "Go", 0);
+    /* URL bar uses SCREEN-ABSOLUTE coords (gfx_* primitives) */
+    g_os->gfx_fill_rect(cx + ux, cy + 4, uw, 24, 0x000B0F17u);
+    g_os->gfx_rect_outline(cx + ux, cy + 4, uw, 24, a->url_focused ? accent : border);
+    int max_ch = (uw - 14) / 8;
+    if (max_ch < 1) max_ch = 1;
+    const char *disp = a->url_edit;
+    int disp_len = a->url_len;
+    if (a->url_focused && disp_len > max_ch) {
+        disp = a->url_edit + (disp_len - max_ch);
+        disp_len = max_ch;
+    }
+    g_os->gfx_draw_string_trunc(cx + ux + 6, cy + 8, disp, 0x00F0F6FCu, max_ch);
+    if (a->url_focused && (((_now_ms() / 500u) & 1u) == 0u)) {
+        int caret_x = cx + ux + 6 + disp_len * 8;
+        if (caret_x < cx + ux + uw - 4) {
+            g_os->gfx_fill_rect(caret_x, cy + 7, 2, 18, accent);
+        }
+    }
+
+    /* [Go] and [JS] buttons (client-relative) */
+    g_os->ui_draw_btn(go_x, 4, 36, 24, "Go", 1);
+    g_os->ui_draw_btn(js_x, 4, 34, 24, "JS", js_on ? 1 : 0);
 }
 
 static void _draw_scrollbar(HackNSApp *a, int cx, int cy, int cw, int vh) {
     int sx = cx + cw - NS_SCROLLBAR_W;
     int sy = cy + NS_TOPBAR_H;
-    g_os->gfx_fill_rect(sx, sy, NS_SCROLLBAR_W, vh, 0x000D1117u);
-    g_os->gfx_vline(sx, sy, vh, g_os->theme_color(THM_GRID_LINE));
+    uint32_t border = g_os->theme_color(THM_GRID_LINE);
+    g_os->gfx_fill_rect(sx, sy, NS_SCROLLBAR_W, vh, 0x00161B22u);
+    g_os->gfx_vline(sx, sy, vh, border);
 
     if (!a->gw || a->gw->content_h <= vh || vh <= 8) return;
     int thumb_h = (int)((long long)vh * vh / a->gw->content_h);
@@ -390,6 +425,7 @@ static void _draw_scrollbar(HackNSApp *a, int cx, int cy, int cw, int vh) {
     int max_ty = vh - thumb_h;
     int ty = (max_scroll > 0) ? (int)((long long)a->gw->scroll_y * max_ty / max_scroll) : 0;
     g_os->gfx_fill_rect(sx + 2, sy + ty, NS_SCROLLBAR_W - 4, thumb_h, g_os->theme_color(THM_ACCENT));
+    g_os->gfx_rect_outline(sx + 2, sy + ty, NS_SCROLLBAR_W - 4, thumb_h, 0x00E2E8F0u);
 }
 
 static void _on_draw(uint32_t ctx, int cx, int cy, int cw, int ch) {
@@ -422,8 +458,8 @@ static void _on_draw(uint32_t ctx, int cx, int cy, int cw, int ch) {
                 .plot              = &hackos_plotters,
                 .priv              = &cv,
             };
-            /* White default document backdrop */
-            for (int i = 0; i < a->fb_w * a->fb_h; i++) a->fb[i] = 0xFFFFFFFFu;
+            /* White default document backdrop (0x00RRGGBB so black stays opaque) */
+            for (int i = 0; i < a->fb_w * a->fb_h; i++) a->fb[i] = 0x00FFFFFFu;
             browser_window_redraw(a->gw->bw, -a->gw->scroll_x, -a->gw->scroll_y, &cv.clip, &rctx);
             a->gw->dirty = false;
         }
@@ -440,17 +476,44 @@ static void _on_draw(uint32_t ctx, int cx, int cy, int cw, int ch) {
     g_os->gfx_draw_string_trunc(cx + 8, sy + 4, st, 0x00CBD5E1u, (cw - 140) / 8);
     if (a->gw && a->gw->throbber && g_os->count >= 57u && g_os->ui_draw_progress) {
         g_os->ui_draw_progress(cx + cw - 120, sy + 3, 112, 16, 0, 0, "Loading");
+    } else {
+        bool js_on = nsoption_bool(enable_javascript);
+        g_os->gfx_draw_string(cx + cw - 58, sy + 4, js_on ? "JS:ON" : "JS:OFF",
+                              js_on ? 0x0034D399u : 0x0094A3B8u);
     }
 }
 
 static void _on_key(uint32_t ctx, uint32_t ch, uint32_t mods) {
     (void)ctx;
-    (void)mods;
     HackNSApp *a = g_ns_app;
     if (!a || !a->gw || !a->gw->bw) return;
+    bool ctrl = (mods & 2u) != 0;
+
+    if (ctrl && (ch == 'l' || ch == 'L' || ch == 12)) {
+        a->url_focused = true;
+        if (g_os && g_os->request_redraw) g_os->request_redraw();
+        return;
+    }
 
     if (a->url_focused) {
-        if (ch == KEY_ESC) {
+        if (ctrl && (ch == 'u' || ch == 'U' || ch == 21 || ch == 'a' || ch == 'A' || ch == 1)) {
+            a->url_edit[0] = '\0';
+            a->url_len = 0;
+        } else if (ctrl && (ch == 'c' || ch == 'C' || ch == 3)) {
+            if (g_os && g_os->clip_set) g_os->clip_set(a->url_edit);
+        } else if (ctrl && (ch == 'v' || ch == 'V' || ch == 22)) {
+            if (g_os && g_os->clip_get) {
+                char tmp[NS_URL_MAX];
+                int n = g_os->clip_get(tmp, sizeof(tmp) - 1);
+                if (n > 0) {
+                    for (int i = 0; i < n && a->url_len < NS_URL_MAX - 2; i++) {
+                        unsigned char c = (unsigned char)tmp[i];
+                        if (c >= 32 && c < 127) a->url_edit[a->url_len++] = (char)c;
+                    }
+                    a->url_edit[a->url_len] = '\0';
+                }
+            }
+        } else if (ch == KEY_ESC) {
             a->url_focused = false;
             strncpy(a->url_edit, a->gw->url, NS_URL_MAX - 1);
             a->url_edit[NS_URL_MAX - 1] = '\0';
@@ -464,6 +527,14 @@ static void _on_key(uint32_t ctx, uint32_t ch, uint32_t mods) {
             a->url_edit[a->url_len++] = (char)ch;
             a->url_edit[a->url_len] = '\0';
         }
+        if (g_os && g_os->request_redraw) g_os->request_redraw();
+        return;
+    }
+
+    if (ctrl && (ch == 'r' || ch == 'R' || ch == 18)) {
+        browser_window_reload(a->gw->bw, false);
+        _sched_pump(_now_ms(), 8);
+        a->gw->dirty = true;
         if (g_os && g_os->request_redraw) g_os->request_redraw();
         return;
     }
@@ -493,8 +564,10 @@ static void _on_click(uint32_t ctx, int rx, int ry, uint32_t buttons) {
     int ch = a->last_ch > 0 ? a->last_ch : 520;
     int vw = cw - NS_SCROLLBAR_W;
     int vh = ch - NS_TOPBAR_H - NS_STATUS_H;
+    int js_x = cw - 38;
+    int go_x = cw - 78;
     int ux = 138;
-    int uw = cw - ux - 48;
+    int uw = go_x - ux - 4;
     if (uw < 60) uw = 60;
 
     bool is_move = (buttons & BTN_MOVE) != 0;
@@ -529,9 +602,16 @@ static void _on_click(uint32_t ctx, int rx, int ry, uint32_t buttons) {
             _navigate_url(a, "about:welcome");
         } else if (rx >= ux && rx < ux + uw) {
             a->url_focused = true;
-        } else if (rx >= ux + uw + 4 && rx < ux + uw + 42) {
+        } else if (rx >= go_x && rx < go_x + 36) {
             a->url_focused = false;
             _navigate_url(a, a->url_edit);
+        } else if (rx >= js_x && rx < js_x + 34) {
+            a->url_focused = false;
+            bool next_js = !nsoption_bool(enable_javascript);
+            nsoption_set_bool(enable_javascript, next_js);
+            hgw_set_status(a->gw, next_js ? "JavaScript enabled" : "JavaScript disabled");
+            browser_window_reload(a->gw->bw, false);
+            _sched_pump(_now_ms(), 8);
         }
         a->gw->dirty = true;
         if (g_os && g_os->request_redraw) g_os->request_redraw();
